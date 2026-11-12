@@ -31,6 +31,7 @@ import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.XrLanguag
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.toLocale
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.viewmodels.TAG
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.viewmodels.XrLanguageTeacherViewModel
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.viewmodels.notifyLessonObservers
 import com.google.ai.edge.gallery.data.SpeechEngineErrorCause
 import com.google.ai.edge.gallery.proto.DictionaryEntry
 import com.google.ai.edge.gallery.proto.Language
@@ -54,9 +55,11 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -288,9 +291,33 @@ internal fun XrLanguageTeacherViewModel.startStreamingTts(
   persona: CharacterPersona = selectedPersona.value
 ) {
   val channel = Channel<MultilingualTtsSegment>(capacity = 64)
-  launchTtsPlayback(persona, channel, source = TtsPlaybackSource.DIALOGUE) {
+  launchTtsPlayback(persona, channel, source = TtsPlaybackSource.DIALOGUE) { playbackEpoch ->
     val segments = channel.receiveAsFlow()
-    streamPipelinedSegments(segments, persona)
+    streamPipelinedSegments(
+      segments,
+      persona,
+      onSegmentStarted = { segment ->
+        synchronized(lessonObserverLock) {
+          if (ttsPlaybackEpoch.get() == playbackEpoch) {
+            notifyLessonObservers {
+              it.onTurnSpeechSegmentStarted(
+                text = segment.text,
+                languageCode = segment.languageCode,
+                isFiller = segment.isFiller,
+                isPresynthesized = segment.presynthesizedFiller != null,
+              )
+            }
+          }
+        }
+      },
+    )
+    // A stop cancels this job, so speech that was stopped isn't reported as done.
+    currentCoroutineContext().ensureActive()
+    synchronized(lessonObserverLock) {
+      if (ttsPlaybackEpoch.get() == playbackEpoch) {
+        notifyLessonObservers { it.onTurnSpeechDone() }
+      }
+    }
   }
 }
 
@@ -348,7 +375,7 @@ internal fun XrLanguageTeacherViewModel.launchTtsPlayback(
   persona: CharacterPersona,
   channel: Channel<MultilingualTtsSegment>? = null,
   source: TtsPlaybackSource = TtsPlaybackSource.DIALOGUE,
-  block: suspend () -> Unit,
+  block: suspend (playbackEpoch: Long) -> Unit,
 ) {
   val trackPlaybackUiState = source != TtsPlaybackSource.GAME_PROMPT
   if (isAsrRecordingOrPending) {
@@ -363,7 +390,7 @@ internal fun XrLanguageTeacherViewModel.launchTtsPlayback(
   cancelVocabGamePrewarm()
   ttsChannel = channel
   ttsPlaybackJob =
-    viewModelScope.launch(ioDispatcher) {
+    pendingWork.launch(viewModelScope, ioDispatcher) {
       // Tear down the previous turn, and wait for any pending stop, before this one speaks, so an
       // engine stop() cannot land after (and flush) this turn's first queued utterance.
       previousPlaybackJob?.cancelAndJoin()
@@ -386,7 +413,7 @@ internal fun XrLanguageTeacherViewModel.launchTtsPlayback(
           Log.d(TAG, "Skipping TTS playback because the TTS engine failed")
           return@launch
         }
-        block()
+        block(playbackEpoch)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -404,8 +431,9 @@ internal fun XrLanguageTeacherViewModel.launchTtsPlayback(
           )
         }
       } finally {
-        if (ttsPlaybackEpoch.get() == playbackEpoch) {
-          withContext(NonCancellable) {
+        val currentJob = coroutineContext[Job]
+        withContext(NonCancellable) {
+          if (ttsPlaybackEpoch.get() == playbackEpoch) {
             pcmAudioStreamPlayer.stopAndFlush()
             if (trackPlaybackUiState) {
               updateUiState {
@@ -419,13 +447,13 @@ internal fun XrLanguageTeacherViewModel.launchTtsPlayback(
               }
             }
           }
+          // Synthesize the thinking fillers once the teacher stops speaking.
+          if (trackPlaybackUiState) {
+            schedulePresynthesizeFillers(awaitJob = currentJob)
+          }
         }
       }
     }
-  // Synthesize the thinking fillers once the teacher stops speaking.
-  if (trackPlaybackUiState) {
-    ttsPlaybackJob?.invokeOnCompletion { schedulePresynthesizeFillers() }
-  }
 }
 
 private sealed interface PreparedTtsSegment {
@@ -440,6 +468,8 @@ private sealed interface PreparedTtsSegment {
     override val isFiller: Boolean,
     val pcmChannel: Channel<ByteArray>,
     val playbackDone: CompletableDeferred<Unit> = CompletableDeferred(),
+    /** Called once, when the segment's first audio is handed to the audio track. */
+    val onAudioStarted: () -> Unit = {},
   ) : PreparedTtsSegment
 
   data class Direct(
@@ -479,11 +509,15 @@ internal suspend fun collectDirectPlayback(
  *       while draining any prior active utterance first only on cross-engine transitions.
  * - **Stage 2 (Single Ordered Consumer)**: Streams buffered PCM into a single uninterrupted
  *   [PcmAudioStreamPlayer] track or awaits direct-playback completion in strict FIFO order.
+ *
+ * Calls [onSegmentStarted] when each segment starts playing: when its first audio is handed to the
+ * audio track, or when the engine that plays audio itself starts it.
  */
 internal suspend fun XrLanguageTeacherViewModel.streamPipelinedSegments(
   segmentsFlow: Flow<MultilingualTtsSegment>,
   persona: CharacterPersona,
   source: TtsPlaybackSource = TtsPlaybackSource.DIALOGUE,
+  onSegmentStarted: (MultilingualTtsSegment) -> Unit = {},
 ) = coroutineScope {
   val trackPlaybackUiState = source != TtsPlaybackSource.GAME_PROMPT
   val preparedQueue = Channel<PreparedTtsSegment>(capacity = Channel.UNLIMITED)
@@ -549,6 +583,7 @@ internal suspend fun XrLanguageTeacherViewModel.streamPipelinedSegments(
                   isFiller = true,
                   pcmChannel = pcmChannel,
                   playbackDone = playbackDone,
+                  onAudioStarted = { onSegmentStarted(segment) },
                 )
               )
             return@collect
@@ -643,6 +678,7 @@ internal suspend fun XrLanguageTeacherViewModel.streamPipelinedSegments(
                     isFiller = segment.isFiller,
                     pcmChannel = pcmChannel,
                     playbackDone = playbackDone,
+                    onAudioStarted = { onSegmentStarted(segment) },
                   )
                 )
               val streamJob =
@@ -741,6 +777,7 @@ internal suspend fun XrLanguageTeacherViewModel.streamPipelinedSegments(
                           onStarted = {
                             playbackStarted = true
                             started.complete(Unit)
+                            onSegmentStarted(segment)
                             if (trackPlaybackUiState) {
                               updateUiState { it.copy(activeSpokenText = segment.text) }
                               markPhrasePlaybackStarted()
@@ -822,8 +859,15 @@ internal suspend fun XrLanguageTeacherViewModel.streamPipelinedSegments(
           markPhrasePlaybackStarted()
         }
         try {
-          val wroteAudio =
-            pcmAudioStreamPlayer.playStream(pcmFlow = prepared.pcmChannel.receiveAsFlow())
+          var audioStarted = false
+          val pcmFlow =
+            prepared.pcmChannel.receiveAsFlow().onEach {
+              if (!audioStarted) {
+                audioStarted = true
+                prepared.onAudioStarted()
+              }
+            }
+          val wroteAudio = pcmAudioStreamPlayer.playStream(pcmFlow = pcmFlow)
           if (wroteAudio) {
             usedStreamingTrack = true
             if (trackPlaybackUiState) {
@@ -893,7 +937,7 @@ fun XrLanguageTeacherViewModel.stopTtsPlayback() {
     Log.w(TAG, "Error stopping TtsService", e)
   }
   ttsStopJob =
-    applicationScope.launch(ioDispatcher) {
+    pendingWork.launch(applicationScope, ioDispatcher) {
       previousPlaybackJob?.cancelAndJoin()
       previousStopJob?.join()
       stopTtsEnginesAndFlushAudio()
@@ -913,11 +957,13 @@ internal fun XrLanguageTeacherViewModel.resetTtsPlaybackState(
   source: TtsPlaybackSource = TtsPlaybackSource.DIALOGUE
 ) {
   val trackPlaybackUiState = source != TtsPlaybackSource.GAME_PROMPT
-  ttsPlaybackEpoch.incrementAndGet()
-  ttsChannel?.close()
-  ttsChannel = null
+  synchronized(lessonObserverLock) { ttsPlaybackEpoch.incrementAndGet() }
+  // Cancel the playback job before closing its channel: closing first would let the job see a
+  // normal end of the stream and report the stopped speech as done.
   ttsPlaybackJob?.cancel()
   ttsPlaybackJob = null
+  ttsChannel?.close()
+  ttsChannel = null
   val state = _uiState.value
   val hasActivePlaybackState =
     state.personaPreviewState !is PersonaPreviewState.Idle ||

@@ -40,6 +40,7 @@ import com.google.ai.edge.gallery.services.tts.TtsTextNormalizer
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -97,7 +98,7 @@ fun XrLanguageTeacherViewModel.playPersonaPreview(
   cancelFillerPresynthesis()
   cancelVocabGamePrewarm()
   ttsPlaybackJob =
-    viewModelScope.launch(ioDispatcher) {
+    pendingWork.launch(viewModelScope, ioDispatcher) {
       val mlKitEngine = ttsServiceProvider.serviceOrNull(TtsModelIdentifier.ML_KIT)
       stopTtsEnginesAndFlushAudio(exceptEngine = mlKitEngine)
       previousPlaybackJob?.cancelAndJoin()
@@ -201,8 +202,9 @@ fun XrLanguageTeacherViewModel.playPersonaPreview(
         // greeting, and the lesson try the engine again.
         Log.w(TAG, "TTS persona preview failed for ${persona.displayName}", e)
       } finally {
-        if (ttsPlaybackEpoch.get() == playbackEpoch) {
-          withContext(NonCancellable) {
+        val currentJob = coroutineContext[Job]
+        withContext(NonCancellable) {
+          if (ttsPlaybackEpoch.get() == playbackEpoch) {
             pcmAudioStreamPlayer.stopAndFlush()
             setPersonaPreviewState(PersonaPreviewState.Idle)
             updateUiState {
@@ -214,10 +216,10 @@ fun XrLanguageTeacherViewModel.playPersonaPreview(
               )
             }
           }
+          schedulePresynthesizeFillers(awaitJob = currentJob)
         }
       }
     }
-  ttsPlaybackJob?.invokeOnCompletion { schedulePresynthesizeFillers() }
 }
 
 // MARK: - Thinking fillers
@@ -284,7 +286,7 @@ internal fun XrLanguageTeacherViewModel.isIdleForFillerPresynthesis(): Boolean {
     !hudController.pendingGreeting &&
     // Pass 2 keeps decoding after its job returns, and after isExtractingCard clears on a null
     // card.
-    !isPass2InFlight &&
+    pass2InFlightEpoch.get() == 0L &&
     // These jobs only cover the inference set-up; the flags above cover native generation.
     activeInferenceJob?.isActive != true &&
     activePass2Job?.isActive != true &&
@@ -319,8 +321,12 @@ internal fun XrLanguageTeacherViewModel.cancelFillerPresynthesis() {
 /**
  * Tries [presynthesizeFillersIfIdle] soon, for example once a job that kept the teacher busy ends.
  */
-internal fun XrLanguageTeacherViewModel.schedulePresynthesizeFillers() {
-  viewModelScope.launch { presynthesizeFillersIfIdle() }
+internal fun XrLanguageTeacherViewModel.schedulePresynthesizeFillers(awaitJob: Job? = null) {
+  val unused =
+    pendingWork.launch(viewModelScope) {
+      awaitJob?.join()
+      presynthesizeFillersIfIdle()
+    }
 }
 
 /**
@@ -347,7 +353,7 @@ internal fun XrLanguageTeacherViewModel.presynthesizeFillersIfIdle() {
   if (!preparedTtsKeys.isPrepared(config, service.isModelLoaded(config.modelId))) return
   fillerPresynthesisService = service
   fillerPresynthesisJob =
-    viewModelScope.launch(ioDispatcher) {
+    pendingWork.launch(viewModelScope, ioDispatcher) {
       fun isStillWanted(): Boolean =
         isIdleForFillerPresynthesis() &&
           resolveFillerVoice(mainLanguage.value, selectedPersona.value).config.toFillerVoiceKey() ==
