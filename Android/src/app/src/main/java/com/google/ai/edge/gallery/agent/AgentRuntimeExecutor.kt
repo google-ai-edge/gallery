@@ -20,21 +20,25 @@ import android.content.Context
 import kotlinx.coroutines.flow.Flow
 
 /**
- * Main entry point for executing the continuous Agent ReAct loop.
+ * Turn-execution facade for running model inference turns with session state and tool context.
  *
- * The [AgentRuntimeExecutor] coordinates the lifecycle of agent execution, including model
- * initialization, task execution with streaming or synchronous outputs, session interruption, and
- * resource cleanup. It manages context assembly, system prompt injection, LiteRT-LM model
- * inference, tool execution, and event streaming.
+ * [AgentRuntimeExecutor] coordinates model and session initialization, tool execution context
+ * setup, single-turn inference delegation, [AgentEvent] streaming, interruption, and resource
+ * cleanup. Despite legacy `Loop*` event names on [AgentEvent], this interface does not implement an
+ * outer ReAct or multi-step agent loop itself; each [executeStream] or [execute] call delegates a
+ * single turn to the session manager, and any multi-step tool-calling loop during generation is
+ * driven by the underlying model runtime (for example, LiteRT-LM's `Conversation` invoking
+ * registered `ToolProvider` callbacks).
  *
  * ### Lifecycle
  * 1. **Initialization:** Call [initialize] with the target [Context] and [AgentRuntimeConfig] to
  *    configure the model engine, prompt context, system instructions, and tool dispatchers prior to
  *    execution.
- * 2. **Execution:** Use [executeStream] for real-time reactive event streaming (tokens, loop
- *    state), or [execute] for a suspending call that collects the stream and returns the final
- *    [AgentResponse].
- * 3. **Interruption:** Call [interrupt] at any time to halt ongoing inference or tool execution.
+ * 2. **Execution:** Use [executeStream] for real-time reactive event streaming (tokens and turn
+ *    lifecycle events), or [execute] for a suspending call that collects the stream and returns the
+ *    final [AgentResponse].
+ * 3. **Interruption:** Call [interrupt] at any time to stop ongoing response generation on the
+ *    active session.
  * 4. **Cleanup:** Call [cleanUp] when the executor or session is no longer needed to release model
  *    weights and system resources.
  *
@@ -72,9 +76,10 @@ interface AgentRuntimeExecutor {
   )
 
   /**
-   * Initiates or resumes the ReAct loop for a given session, streaming lifecycle events and tokens.
+   * Executes a single turn on the active session, streaming turn lifecycle events and generated
+   * tokens.
    *
-   * Returns a cold [Flow] that emits [AgentEvent]s as loop progresses.
+   * Returns a cold [Flow] that emits [AgentEvent]s as the turn progresses.
    *
    * Flow collection can be cancelled to abort downstream processing.
    *
@@ -82,17 +87,15 @@ interface AgentRuntimeExecutor {
    *   execution turn
    * @param request the [AgentRequest] containing the task objective, optional attachments, and
    *   request metadata
-   * @return a [Flow] emitting continuous [AgentEvent]s describing the agent turn lifecycle and
-   *   generated outputs
+   * @return a [Flow] emitting [AgentEvent]s describing the turn lifecycle and generated outputs
    */
   fun executeStream(context: AgentExecutionContext, request: AgentRequest): Flow<AgentEvent>
 
   /**
-   * Synchronously executes the ReAct loop until objective completion, returning the terminal
-   * response.
+   * Executes a single turn to completion and returns the consolidated terminal response.
    *
    * This is a suspending convenience wrapper over [executeStream] that collects all streamed events
-   * until the loop terminates or encounters an error, returning a consolidated [AgentResponse].
+   * until the turn completes or encounters an error, returning a consolidated [AgentResponse].
    *
    * @param context the [AgentExecutionContext] containing metadata and operational state for this
    *   execution turn
@@ -104,12 +107,9 @@ interface AgentRuntimeExecutor {
   suspend fun execute(context: AgentExecutionContext, request: AgentRequest): AgentResponse
 
   /**
-   * Actively interrupts an ongoing agent execution run, halting active tool executions and model
-   * inference.
+   * Signals the active session to stop ongoing response generation.
    *
-   * Calling this method signals the underlying model engine to stop response generation and cancels
-   * any active jobs. Safe to call from any thread while [execute] or [executeStream] is actively
-   * running.
+   * Safe to call from any thread while [execute] or [executeStream] is actively running.
    */
   fun interrupt()
 

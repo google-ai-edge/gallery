@@ -17,7 +17,7 @@
 package com.google.ai.edge.gallery.agent
 
 /**
- * Represents an incoming request or command dispatched into the Agent Loop.
+ * Represents an incoming user or task request for a single [AgentRuntimeExecutor] turn.
  *
  * @property query The task objective or instruction prompt for this agent turn.
  * @property attachments Optional multimedia files added to this request turn.

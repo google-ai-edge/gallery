@@ -17,13 +17,16 @@
 package com.google.ai.edge.gallery.agent
 
 /**
- * Sealed hierarchy representing all lifecycle and streaming events emitted by
+ * Sealed hierarchy representing turn lifecycle and streaming events emitted by
  * [AgentRuntimeExecutor].
+ *
+ * Note: The [LoopInitiated], [LoopTerminated], and [LoopCancelled] names are historical; each
+ * [AgentRuntimeExecutor.executeStream] invocation bounds a single executor turn.
  */
 sealed interface AgentEvent {
 
   /**
-   * Emitted when an agent turn or execution loop begins.
+   * Emitted when an agent turn begins.
    *
    * @property request The request payload containing the user query, attachments, and metadata.
    */
@@ -43,7 +46,7 @@ sealed interface AgentEvent {
   ) : AgentEvent
 
   /**
-   * Emitted when an agent turn or execution loop completes naturally and successfully.
+   * Emitted when an agent turn completes naturally and successfully.
    *
    * @property finalResponse The complete, accumulated response text produced during the turn.
    */

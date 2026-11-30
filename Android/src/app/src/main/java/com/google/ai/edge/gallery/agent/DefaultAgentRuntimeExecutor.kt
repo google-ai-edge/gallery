@@ -39,8 +39,12 @@ import kotlinx.coroutines.flow.callbackFlow
 private const val TAG = "AGDefaultAgentRuntimeExecutor"
 
 /**
- * Default implementation of [AgentRuntimeExecutor] orchestrating context assembly, execution
- * context injection, LiteRT-LM inference turns, and event streaming.
+ * Default implementation of [AgentRuntimeExecutor] that binds [ToolExecutionContext] onto
+ * [ToolDispatcher], delegates single-turn generation to [LlmSessionManager.generateResponse], and
+ * adapts its callbacks into a cold [Flow] of [AgentEvent]s.
+ *
+ * Does not implement an outer agent loop; multi-step tool-calling loops only occur when supported
+ * natively by the underlying model runtime.
  *
  * This implementation is thread-safe and lock-free. Internal session state such as the active model
  * and tool execution context is encapsulated within an immutable structure managed by an atomic
