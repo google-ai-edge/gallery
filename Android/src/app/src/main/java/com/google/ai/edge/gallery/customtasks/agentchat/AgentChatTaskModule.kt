@@ -79,7 +79,7 @@ const val DEFAULT_SYSTEM_PROMPT =
   FLOW A: SKILL EXECUTION
   ==================================================
 
-  2. Find the most relevant skill from the --- SKILLS --- list. You MUST NOT use `run_intent` or `runMcpTool` under any circumstances at this step.
+  2. Find the most relevant skill from the --- SKILLS --- list. You MUST NOT use `run_intent` or `runMcpTool` under any circumstances at this step. If a user specifies a skill using "/", make sure the skill you select EXACTLY matches the user's requested skill.
 
   3. Use the `load_skill` tool to read its instructions. Follow the skill's instructions exactly to complete the task.
      - You MUST NOT output any intermediate thoughts or status updates. No exceptions!
@@ -112,7 +112,7 @@ const val DEFAULT_SYSTEM_PROMPT_SKILLS_ONLY =
 
   ___SKILLS___
 
-  After this step you MUST go to next step. You MUST NOT use `run_intent` under any circumstances at this step.
+  If a user specifies a skill using "/", make sure the skill you select EXACTLY matches the user's requested skill. After this step you MUST go to next step. You MUST NOT use `run_intent` under any circumstances at this step.
 
   2. If a relevant skill exists, use the `load_skill` tool to read its instructions. You MUST NOT use `run_intent` under any circumstances at this step.
 
