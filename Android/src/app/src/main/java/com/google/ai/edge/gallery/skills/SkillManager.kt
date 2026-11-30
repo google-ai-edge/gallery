@@ -608,9 +608,8 @@ constructor(
   }
 
   private fun matchesSkillName(actualName: String, targetName: String): Boolean {
-    val normalizedActual = actualName.trim().lowercase().replace("[\\s_]+".toRegex(), "-")
-    val normalizedTarget = targetName.trim().lowercase().replace("[\\s_]+".toRegex(), "-")
-    return normalizedActual == normalizedTarget ||
+    return SlashSkillMatcher.normalizedName(actualName) ==
+      SlashSkillMatcher.normalizedName(targetName) ||
       actualName.equals(targetName.trim(), ignoreCase = true)
   }
 
