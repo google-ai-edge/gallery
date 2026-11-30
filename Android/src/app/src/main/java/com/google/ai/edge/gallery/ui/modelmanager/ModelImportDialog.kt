@@ -73,7 +73,7 @@ import com.google.ai.edge.gallery.data.ConfigKey
 import com.google.ai.edge.gallery.data.ConfigKeys
 import com.google.ai.edge.gallery.data.IMPORTS_DIR
 import com.google.ai.edge.gallery.data.ModelUtils
-import com.google.ai.edge.gallery.huggingface.HfUrlInfo
+import com.google.ai.edge.gallery.data.PreparedModelImport
 import com.google.ai.edge.gallery.huggingface.HuggingFaceApiClient
 import com.google.ai.edge.gallery.huggingface.extractHfUrlInfo
 import com.google.ai.edge.gallery.proto.ImportedModel
@@ -115,9 +115,22 @@ fun ModelImportDialog(
   defaultValues: Map<ConfigKey, Any> = emptyMap(),
   accessToken: String? = null,
   accessTokenProvider: suspend () -> String? = { accessToken },
-  existingModelNames: Set<String> = emptySet(),
-  existingDisplayNames: Set<String> = emptySet(),
-  existingImportedModels: List<ImportedModel> = emptyList(),
+  prepareModelImport:
+    (
+      rawUriOrUrl: String,
+      rawFileName: String,
+      rawDisplayFileName: String,
+      defaultFallbackDisplayName: String,
+    ) -> PreparedModelImport =
+    { rawUriOrUrl, rawFileName, rawDisplayFileName, defaultFallbackDisplayName ->
+      ModelUtils.prepareModelImport(
+        rawUriOrUrl = rawUriOrUrl,
+        rawFileName = rawFileName,
+        rawDisplayFileName = rawDisplayFileName,
+        defaultFallbackDisplayName = defaultFallbackDisplayName,
+        existingModels = emptyList(),
+      )
+    },
   ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
   val context = LocalContext.current
@@ -126,48 +139,24 @@ fun ModelImportDialog(
   var fileSize by remember(uri) { mutableLongStateOf(info.first) }
   val rawFileName = remember(info) { ensureValidFileName(info.second) }
   val downloadUrl = remember(uri) { getDownloadUrl(uri) }
-  val existingMatch =
-    remember(uri, downloadUrl, rawFileName, existingImportedModels) {
-      if (isHttpOrHttps(uri)) {
-        val canonical = HfUrlInfo.canonicalizeModelUrl(downloadUrl)
-        if (canonical.isNotEmpty()) {
-          existingImportedModels.firstOrNull { HfUrlInfo.canonicalizeModelUrl(it.url) == canonical }
-        } else {
-          null
-        }
-      } else if (rawFileName.isNotEmpty()) {
-        existingImportedModels.firstOrNull {
-          it.url.isEmpty() && it.fileName.equals(rawFileName, ignoreCase = true)
-        }
-      } else {
-        null
-      }
+  val preparedImport =
+    remember(
+      uri,
+      downloadUrl,
+      rawFileName,
+      info.second,
+      defaultFallbackDisplayName,
+      prepareModelImport,
+    ) {
+      prepareModelImport(
+        if (isHttpOrHttps(uri)) downloadUrl else "",
+        rawFileName,
+        info.second,
+        defaultFallbackDisplayName,
+      )
     }
-  val fileName =
-    remember(uri, rawFileName, existingModelNames, existingMatch) {
-      existingMatch?.fileName
-        ?: ModelUtils.deriveUniqueImportedFileName(
-          rawUriOrUrl = if (isHttpOrHttps(uri)) downloadUrl else "",
-          fallbackFileName = rawFileName,
-          existingNames = existingModelNames,
-        )
-    }
-  val defaultDisplayName =
-    remember(uri, rawFileName, existingDisplayNames, existingMatch, defaultFallbackDisplayName) {
-      existingMatch?.displayName?.takeIf { it.isNotBlank() }
-        ?: ModelUtils.deriveDefaultImportedDisplayName(
-          rawUriOrUrl = if (isHttpOrHttps(uri)) downloadUrl else "",
-          fallbackFileName = info.second.ifEmpty { rawFileName },
-          existingDisplayNames =
-            if (existingMatch != null) {
-              existingDisplayNames -
-                setOf(existingMatch.displayName.ifEmpty { existingMatch.fileName })
-            } else {
-              existingDisplayNames
-            },
-          defaultFallbackName = defaultFallbackDisplayName,
-        )
-    }
+  val fileName = preparedImport.fileName
+  val defaultDisplayName = preparedImport.defaultDisplayName
   val importConfigs =
     remember(uri) {
       Config.createLlmImportConfigs(

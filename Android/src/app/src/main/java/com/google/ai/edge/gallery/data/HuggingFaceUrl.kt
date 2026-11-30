@@ -17,6 +17,7 @@
 package com.google.ai.edge.gallery.data
 
 import androidx.core.net.toUri
+import java.util.Locale
 
 /**
  * Hugging Face URL helpers.
@@ -25,6 +26,19 @@ import androidx.core.net.toUri
  * client's dependencies already depend on the worker, so the worker can't depend on the client.
  */
 object HuggingFaceUrls {
+  private const val HF_HOST = "huggingface.co"
+  private const val HF_SUBDOMAIN_SUFFIX = ".huggingface.co"
+
+  /** Returns whether [host] is `huggingface.co` or a valid subdomain of `huggingface.co`. */
+  fun isHuggingFaceHost(host: String?): Boolean {
+    val raw = host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return false
+    if (raw.startsWith(".") || ".." in raw) return false
+    val normalized = raw.removeSuffix(".")
+    if (normalized == HF_HOST) return true
+    return normalized.endsWith(HF_SUBDOMAIN_SUFFIX) &&
+      normalized.length > HF_SUBDOMAIN_SUFFIX.length
+  }
+
   /**
    * Returns whether [url] is served by Hugging Face: its host is `huggingface.co` or a subdomain. A
    * URL without a scheme is treated as `https://`.
@@ -32,8 +46,7 @@ object HuggingFaceUrls {
   fun isHuggingFaceUrl(url: String): Boolean {
     val trimmed = url.trim()
     if (trimmed.isEmpty()) return false
-    val uri = (if (trimmed.contains("://")) trimmed else "https://$trimmed").toUri()
-    val host = uri.host?.lowercase()
-    return host == "huggingface.co" || host?.endsWith(".huggingface.co") == true
+    val uri = (if ("://" in trimmed) trimmed else "https://$trimmed").toUri()
+    return isHuggingFaceHost(uri.host)
   }
 }

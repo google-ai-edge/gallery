@@ -19,10 +19,12 @@ package com.google.ai.edge.gallery.huggingface
 import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
+import com.google.ai.edge.gallery.data.HuggingFaceUrls
 import com.google.ai.edge.gallery.data.SOC
 import com.google.ai.edge.gallery.proto.HfModelItemProto
 import com.google.ai.edge.gallery.proto.HfSortOptionProto
 import java.net.URI
+import java.util.Locale
 
 /**
  * Extracts the simple display model name from the full repository ID (e.g., extracting
@@ -39,6 +41,18 @@ fun HfModelItemProto.hasCompatibleModelFiles(): Boolean {
 /** Gets all LiteRT model files in this model card. */
 fun HfModelItemProto.getCompatibleModelFiles(): List<String> {
   return siblingsList.map { it.rfilename }.filter { isLiteRtLmFileName(it) }
+}
+
+/**
+ * Gets LiteRT model files in this model card that are compatible with the current device hardware
+ * and within the device's RAM threshold ([deviceRamBytes]).
+ */
+fun HfModelItemProto.getCompatibleDeviceModelFiles(deviceRamBytes: Long? = null): List<String> {
+  return getCompatibleModelFiles().filter { fileName ->
+    val fileSize = siblingsList.firstOrNull { it.rfilename == fileName }?.size ?: 0L
+    isFileCompatibleWithDevice(fileName) &&
+      !isFileTooLarge(sizeBytes = fileSize, deviceRamBytes = deviceRamBytes)
+  }
 }
 
 /** Checks if the model card has at least one file compatible with current device hardware. */
@@ -190,7 +204,8 @@ data class HfUrlInfo(
   fun toResolveDownloadUrl(fallbackUrl: String): String {
     if (isDirectModelFile && modelId != null && fileName != null) {
       val resolvedRevision = revision?.takeIf { it.isNotEmpty() } ?: "main"
-      return "https://huggingface.co/$modelId/resolve/$resolvedRevision/$fileName?download=true"
+      val encodedFile = percentEncodeFilePath(fileName)
+      return "https://huggingface.co/$modelId/resolve/$resolvedRevision/$encodedFile?download=true"
     }
     return fallbackUrl
   }
@@ -203,13 +218,28 @@ data class HfUrlInfo(
       endsWith(it, ignoreCase = true)
     }
 
-    private fun String.isSafeHfPathSegment(): Boolean =
+    private fun String.isSafeHfPathSegment(allowSpaces: Boolean = false): Boolean =
       isNotEmpty() &&
         this != "." &&
         this != ".." &&
         none { ch ->
-          ch == '/' || ch == '\\' || ch == '?' || ch == '#' || ch == '%' || ch.isWhitespace()
+          ch == '/' ||
+            ch == '\\' ||
+            ch == '?' ||
+            ch == '#' ||
+            ch == '%' ||
+            ch.code < 0x20 ||
+            ch.code == 0x7F ||
+            (ch.isWhitespace() && !(allowSpaces && ch == ' '))
         }
+
+    /** Percent-encodes each path segment of a Hugging Face file path while preserving `/`. */
+    fun percentEncodeFilePath(path: String): String =
+      path.split("/").joinToString("/") { segment ->
+        URI(/* scheme= */ null, /* host= */ null, "/$segment", /* fragment= */ null)
+          .rawPath
+          ?.removePrefix("/") ?: segment
+      }
 
     /**
      * Parses a Hugging Face URL or model ID string into an [HfUrlInfo]. Handles formats such as:
@@ -223,13 +253,11 @@ data class HfUrlInfo(
       if (trimmed.isEmpty()) return HfUrlInfo()
 
       val uri =
-        runCatching { URI(if (trimmed.contains("://")) trimmed else "https://$trimmed") }
-          .getOrNull()
+        runCatching { URI(if ("://" in trimmed) trimmed else "https://$trimmed") }.getOrNull()
 
-      val host = uri?.host?.lowercase().orEmpty()
-      val isBareId = !trimmed.contains("://") && !host.contains(".")
-      val isHfDomain =
-        host.isEmpty() || host == "huggingface.co" || host.endsWith(".huggingface.co") || isBareId
+      val host = uri?.host?.lowercase(Locale.ROOT).orEmpty()
+      val isBareId = "://" !in trimmed && "." !in host
+      val isHfDomain = host.isEmpty() || HuggingFaceUrls.isHuggingFaceHost(host) || isBareId
 
       val rawEncodedPath = if (isBareId) trimmed.substringBefore("?") else uri?.rawPath.orEmpty()
       val path = if (isBareId) trimmed.substringBefore("?") else uri?.path.orEmpty()
@@ -245,24 +273,34 @@ data class HfUrlInfo(
 
       if (
         rawEncodedPath.contains("%2f", ignoreCase = true) ||
-          rawEncodedPath.contains("%5c", ignoreCase = true) ||
-          segments.any { !it.substringBefore("?").isSafeHfPathSegment() }
+          rawEncodedPath.contains("%5c", ignoreCase = true)
       ) {
         return HfUrlInfo()
       }
 
-      val actionIdx = segments.indexOfFirst { it.lowercase() in HF_ACTION_KEYWORDS }
+      val actionIdx = segments.indexOfFirst { it.lowercase(Locale.ROOT) in HF_ACTION_KEYWORDS }
       if (actionIdx > 0) {
         if (actionIdx > 2) return HfUrlInfo()
-        val modelId = segments.subList(0, actionIdx).joinToString("/")
+        val modelIdSegments = segments.subList(0, actionIdx).map { it.substringBefore("?") }
+        if (modelIdSegments.any { !it.isSafeHfPathSegment(allowSpaces = false) }) {
+          return HfUrlInfo()
+        }
+        val modelId = modelIdSegments.joinToString("/")
         val revision =
           segments.getOrNull(actionIdx + 1)?.substringBefore("?")?.takeIf { it.isNotEmpty() }
-        val fileSegment =
+        if (revision != null && !revision.isSafeHfPathSegment(allowSpaces = false)) {
+          return HfUrlInfo()
+        }
+        val fileParts =
           if (actionIdx + 2 < segments.size) {
-            segments.subList(actionIdx + 2, segments.size).joinToString("/").substringBefore("?")
+            segments.subList(actionIdx + 2, segments.size).map { it.substringBefore("?") }
           } else {
-            null
+            emptyList()
           }
+        if (fileParts.any { !it.isSafeHfPathSegment(allowSpaces = true) }) {
+          return HfUrlInfo()
+        }
+        val fileSegment = fileParts.takeIf { it.isNotEmpty() }?.joinToString("/")
         val isFile = fileSegment?.isModelFileName() == true
         return HfUrlInfo(
           modelId = modelId,
@@ -272,7 +310,16 @@ data class HfUrlInfo(
         )
       }
 
-      val modelId = segments.take(2).joinToString("/")
+      val modelIdSegmentCount = minOf(segments.size, 2)
+      val modelIdSegments = segments.take(modelIdSegmentCount).map { it.substringBefore("?") }
+      val trailingSegments = segments.drop(modelIdSegmentCount).map { it.substringBefore("?") }
+      if (
+        modelIdSegments.any { !it.isSafeHfPathSegment(allowSpaces = false) } ||
+          trailingSegments.any { !it.isSafeHfPathSegment(allowSpaces = true) }
+      ) {
+        return HfUrlInfo()
+      }
+      val modelId = modelIdSegments.joinToString("/")
       return HfUrlInfo(
         modelId = modelId,
         fileName = if (isDirectFile) rawLastSegment else null,
@@ -286,7 +333,7 @@ data class HfUrlInfo(
      */
     fun isValidModelId(modelId: String): Boolean {
       val parts = modelId.trim().split("/")
-      return parts.size in 1..2 && parts.all { it.isSafeHfPathSegment() }
+      return parts.size in 1..2 && parts.all { it.isSafeHfPathSegment(allowSpaces = false) }
     }
 
     /**
@@ -303,18 +350,21 @@ data class HfUrlInfo(
       val trimmed = rawUrl.trim()
       if (trimmed.isEmpty()) return ""
       val uri = runCatching { URI(trimmed) }.getOrNull() ?: return ""
-      val scheme = uri.scheme?.lowercase() ?: return ""
+      val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return ""
       if (scheme != "http" && scheme != "https") return ""
-      val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return ""
+      val rawHost = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return ""
+      if (rawHost.startsWith(".") || ".." in rawHost) return ""
+      val host = rawHost.removeSuffix(".").takeIf { it.isNotEmpty() } ?: return ""
 
-      if (host == "huggingface.co" || host.endsWith(".huggingface.co")) {
+      if (HuggingFaceUrls.isHuggingFaceHost(host)) {
         val info = parse(trimmed)
         if (info.isDirectModelFile && info.modelId != null && info.fileName != null) {
           val rev = info.revision?.takeIf { it.isNotEmpty() } ?: "main"
-          return "https://huggingface.co/${info.modelId.lowercase()}/resolve/$rev/${info.fileName}"
+          val encodedFile = percentEncodeFilePath(info.fileName)
+          return "https://huggingface.co/${info.modelId.lowercase(Locale.ROOT)}/resolve/$rev/$encodedFile"
         }
         if (info.modelId != null && info.fileName == null) {
-          return "https://huggingface.co/${info.modelId.lowercase()}"
+          return "https://huggingface.co/${info.modelId.lowercase(Locale.ROOT)}"
         }
         return ""
       }

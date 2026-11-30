@@ -72,11 +72,12 @@ import androidx.navigation.navArgument
 import com.google.ai.edge.gallery.GalleryEvent
 import com.google.ai.edge.gallery.customtasks.common.CustomTaskData
 import com.google.ai.edge.gallery.customtasks.common.CustomTaskDataForBuiltinTask
+import com.google.ai.edge.gallery.data.GalleryDeepLink
+import com.google.ai.edge.gallery.data.GalleryDeepLinkTarget
 import com.google.ai.edge.gallery.data.Model
-import com.google.ai.edge.gallery.data.ModelDeepLinkResolution
 import com.google.ai.edge.gallery.data.ModelDownloadStatusType
+import com.google.ai.edge.gallery.data.ModelManagerEntry
 import com.google.ai.edge.gallery.data.ModelSelectionTarget
-import com.google.ai.edge.gallery.data.ModelUtils
 import com.google.ai.edge.gallery.data.Task
 import com.google.ai.edge.gallery.data.isLegacyTasks
 import com.google.ai.edge.gallery.firebaseAnalytics
@@ -107,9 +108,11 @@ private const val ROUTE_MODEL = "route_model"
 private const val ROUTE_BENCHMARK = "benchmark"
 private const val ROUTE_MODEL_MANAGER = "model_manager"
 private const val ARG_IMPORT_URL = "import_url"
+private const val ARG_IMPORT_REPO_ID = "import_repo_id"
+private const val ARG_IMPORT_REPO_TASK = "import_repo_task"
+private const val ARG_IMPORT_REPO_QUERY = "import_repo_query"
 private const val ARG_FOCUS_MODEL = "focus_model"
 private const val ARG_OPEN_TRY_IT = "open_try_it"
-private val SUPPORTED_CUSTOM_SCHEMES = setOf("com.google.ai.edge.gallery", "aiedgegallery")
 private const val ROUTE_NOTIFICATIONS = "notifications"
 private const val ENTER_ANIMATION_DURATION_MS = 500
 private val ENTER_ANIMATION_EASING = EaseOutExpo
@@ -450,10 +453,25 @@ fun GalleryNavHost(
     // Global model manager page.
     composable(
       route =
-        "$ROUTE_MODEL_MANAGER?$ARG_IMPORT_URL={$ARG_IMPORT_URL}&$ARG_FOCUS_MODEL={$ARG_FOCUS_MODEL}&$ARG_OPEN_TRY_IT={$ARG_OPEN_TRY_IT}",
+        "$ROUTE_MODEL_MANAGER?$ARG_IMPORT_URL={$ARG_IMPORT_URL}&$ARG_IMPORT_REPO_ID={$ARG_IMPORT_REPO_ID}&$ARG_IMPORT_REPO_TASK={$ARG_IMPORT_REPO_TASK}&$ARG_IMPORT_REPO_QUERY={$ARG_IMPORT_REPO_QUERY}&$ARG_FOCUS_MODEL={$ARG_FOCUS_MODEL}&$ARG_OPEN_TRY_IT={$ARG_OPEN_TRY_IT}",
       arguments =
         listOf(
           navArgument(ARG_IMPORT_URL) {
+            type = NavType.StringType
+            nullable = true
+            defaultValue = null
+          },
+          navArgument(ARG_IMPORT_REPO_ID) {
+            type = NavType.StringType
+            nullable = true
+            defaultValue = null
+          },
+          navArgument(ARG_IMPORT_REPO_TASK) {
+            type = NavType.StringType
+            nullable = true
+            defaultValue = null
+          },
+          navArgument(ARG_IMPORT_REPO_QUERY) {
             type = NavType.StringType
             nullable = true
             defaultValue = null
@@ -486,14 +504,28 @@ fun GalleryNavHost(
       },
     ) { backStackEntry ->
       val importUrl = backStackEntry.arguments?.getString(ARG_IMPORT_URL)
+      val importRepoId = backStackEntry.arguments?.getString(ARG_IMPORT_REPO_ID)
+      val importRepoTaskSlug = backStackEntry.arguments?.getString(ARG_IMPORT_REPO_TASK)
+      val importRepoQuery = backStackEntry.arguments?.getString(ARG_IMPORT_REPO_QUERY)
       val focusModelName = backStackEntry.arguments?.getString(ARG_FOCUS_MODEL)
       val openTryIt = backStackEntry.arguments?.getBoolean(ARG_OPEN_TRY_IT) ?: false
+      val entry =
+        when {
+          !importUrl.isNullOrBlank() -> ModelManagerEntry.ImportDirectFile(importUrl)
+          !importRepoId.isNullOrBlank() ->
+            ModelManagerEntry.ImportHuggingFaceRepo(
+              modelId = importRepoId,
+              requestedTaskSlug = importRepoTaskSlug?.takeIf { it.isNotBlank() },
+              query = importRepoQuery?.takeIf { it.isNotEmpty() },
+            )
+          !focusModelName.isNullOrBlank() ->
+            ModelManagerEntry.FocusModel(modelName = focusModelName, openTryIt = openTryIt)
+          else -> ModelManagerEntry.Default
+        }
       GlobalModelManager(
         viewModel = modelManagerViewModel,
         tosViewModel = tosViewModel,
-        initialImportUrl = importUrl,
-        initialFocusModelName = focusModelName,
-        initialOpenTryIt = openTryIt,
+        entry = entry,
         supplementaryModelsViewModel = hiltViewModel(),
         navigateUp = {
           enableHomeScreenAnimation = false
@@ -501,6 +533,9 @@ fun GalleryNavHost(
         },
         onModelSelected = { task, model ->
           navController.navigate("$ROUTE_MODEL/${task.id}/${model.name}")
+        },
+        onOpenTask = { taskId, modelName, query ->
+          navController.navigate(modelRoute(taskId, modelName, query))
         },
         onBenchmarkClicked = { model ->
           firebaseAnalytics?.logEvent(
@@ -568,118 +603,64 @@ fun GalleryNavHost(
     // Wait until the model manager has been initialized and the tasks are available.
     if (data != null && modelManagerUiState.tasks.isNotEmpty()) {
       intent.data = null
-      val scheme = data.scheme?.lowercase()
-      Log.d(TAG, "navigation link clicked: $data")
-      when {
-        // 1. Precise model deep links: com.google.ai.edge.gallery://model/<taskId>/<modelName>
-        scheme in SUPPORTED_CUSTOM_SCHEMES && data.host?.lowercase() == "model" -> {
-          if (data.pathSegments.size >= 2) {
-            val taskId = data.pathSegments[data.pathSegments.size - 2]
-            val modelName = data.pathSegments.last()
-            val queryStr = data.getQueryParameter("query")
-            modelManagerViewModel.getModelByName(name = modelName)?.let { model ->
-              val encodedTaskId = Uri.encode(taskId)
-              val encodedModelName = Uri.encode(model.name)
-              val route =
-                if (!queryStr.isNullOrEmpty()) {
-                  "$ROUTE_MODEL/$encodedTaskId/$encodedModelName?query=${Uri.encode(queryStr)}"
-                } else {
-                  "$ROUTE_MODEL/$encodedTaskId/$encodedModelName"
-                }
-              navController.navigate(route)
+      Log.d(TAG, "navigation link clicked: scheme=${data.scheme}, host=${data.host}")
+      when (
+        val target =
+          GalleryDeepLink.resolve(
+            uri = data,
+            models = modelManagerViewModel.getAllModels(),
+            tasks = modelManagerUiState.tasks,
+            downloadStatuses = modelManagerUiState.modelDownloadStatus,
+            supplementaryModels = modelManagerUiState.supplementaryModels,
+          )
+      ) {
+        is GalleryDeepLinkTarget.OpenModelManager -> {
+          navController.navigate(modelManagerRoute(target.entry)) {
+            popUpTo(ROUTE_HOMESCREEN) { inclusive = false }
+          }
+        }
+        is GalleryDeepLinkTarget.OpenTask -> {
+          if (target.keepManagerOnStack) {
+            navController.navigate(
+              modelManagerRoute(ModelManagerEntry.FocusModel(modelName = target.modelName))
+            ) {
+              popUpTo(ROUTE_HOMESCREEN) { inclusive = false }
             }
+            navController.navigate(modelRoute(target.taskId, target.modelName, target.query))
           } else {
-            Log.e(TAG, "Malformed deep link URI received: $data")
-          }
-        }
-        isModelManagerOrImportDeepLink(data) -> {
-          val importUrl =
-            (data.getQueryParameter(ARG_IMPORT_URL) ?: data.getQueryParameter("url"))?.trim()
-          val requestedTaskId = data.getQueryParameter("task")?.trim()
-          when (
-            val resolution =
-              ModelUtils.resolveModelDeepLink(
-                rawImportUrl = importUrl,
-                models = modelManagerViewModel.getAllModels(),
-                tasks = modelManagerUiState.tasks,
-                downloadStatuses = modelManagerUiState.modelDownloadStatus,
-                requestedTaskId = requestedTaskId,
-              )
-          ) {
-            ModelDeepLinkResolution.OpenModelManagerDefault -> {
-              navController.navigate(ROUTE_MODEL_MANAGER)
-            }
-            is ModelDeepLinkResolution.OpenImportFlow -> {
-              navController.navigate(
-                "$ROUTE_MODEL_MANAGER?$ARG_IMPORT_URL=${Uri.encode(resolution.importUrl)}"
-              )
-            }
-            is ModelDeepLinkResolution.FocusModelInManager -> {
-              navController.navigate(
-                "$ROUTE_MODEL_MANAGER?$ARG_FOCUS_MODEL=${Uri.encode(resolution.modelName)}&$ARG_OPEN_TRY_IT=${resolution.openTryIt}"
-              )
-            }
-            is ModelDeepLinkResolution.NavigateToTask -> {
-              navController.navigate(
-                "$ROUTE_MODEL_MANAGER?$ARG_FOCUS_MODEL=${Uri.encode(resolution.modelName)}"
-              )
-              navController.navigate(
-                "$ROUTE_MODEL/${Uri.encode(resolution.taskId)}/${Uri.encode(resolution.modelName)}"
-              )
+            navController.navigate(modelRoute(target.taskId, target.modelName, target.query)) {
+              popUpTo(ROUTE_HOMESCREEN) { inclusive = false }
             }
           }
         }
-        scheme in SUPPORTED_CUSTOM_SCHEMES -> {
-          // 2. Dynamic task-level deep links: com.google.ai.edge.gallery://<taskId>
-          val host = data.host
-          if (host != null) {
-            val queryStr = data.getQueryParameter("query")
-            val task = modelManagerUiState.tasks.find { it.id == host }
-            if (task != null) {
-              // Pick the first successfully downloaded model or the default active model for this
-              // task
-              val defaultModel =
-                task.models.firstOrNull { model ->
-                  modelManagerUiState.modelDownloadStatus[model.name]?.status ==
-                    ModelDownloadStatusType.SUCCEEDED
-                } ?: task.models.firstOrNull()
-
-              if (defaultModel != null) {
-                val encodedTaskId = Uri.encode(task.id)
-                val encodedModelName = Uri.encode(defaultModel.name)
-                val route =
-                  if (!queryStr.isNullOrEmpty()) {
-                    "$ROUTE_MODEL/$encodedTaskId/$encodedModelName?query=${Uri.encode(queryStr)}"
-                  } else {
-                    "$ROUTE_MODEL/$encodedTaskId/$encodedModelName"
-                  }
-                navController.navigate(route)
-              } else {
-                Log.e(TAG, "No available model found for task: $host")
-              }
-            }
-          }
-        }
+        null -> Log.d(TAG, "Ignored deep link URI: scheme=${data.scheme}, host=${data.host}")
       }
     }
   }
 }
 
-private fun isModelManagerOrImportDeepLink(data: Uri): Boolean {
-  val scheme = data.scheme?.lowercase()
-  val host = data.host?.lowercase()
-  if (scheme in SUPPORTED_CUSTOM_SCHEMES && (host == "global_model_manager" || host == "import")) {
-    return true
+private fun modelManagerRoute(entry: ModelManagerEntry = ModelManagerEntry.Default): String =
+  when (entry) {
+    ModelManagerEntry.Default -> ROUTE_MODEL_MANAGER
+    is ModelManagerEntry.ImportDirectFile ->
+      "$ROUTE_MODEL_MANAGER?$ARG_IMPORT_URL=${Uri.encode(entry.url)}"
+    is ModelManagerEntry.ImportHuggingFaceRepo ->
+      buildString {
+        append("$ROUTE_MODEL_MANAGER?$ARG_IMPORT_REPO_ID=${Uri.encode(entry.modelId)}")
+        if (!entry.requestedTaskSlug.isNullOrBlank()) {
+          append("&$ARG_IMPORT_REPO_TASK=${Uri.encode(entry.requestedTaskSlug)}")
+        }
+        if (!entry.query.isNullOrEmpty()) {
+          append("&$ARG_IMPORT_REPO_QUERY=${Uri.encode(entry.query)}")
+        }
+      }
+    is ModelManagerEntry.FocusModel ->
+      "$ROUTE_MODEL_MANAGER?$ARG_FOCUS_MODEL=${Uri.encode(entry.modelName)}&$ARG_OPEN_TRY_IT=${entry.openTryIt}"
   }
-  val path = data.path
-  if (
-    scheme == "https" &&
-      host == "developers.google.com" &&
-      (path == "/edge/gallery/open" || path?.startsWith("/edge/gallery/open/") == true)
-  ) {
-    return true
-  }
-  return false
+
+private fun modelRoute(taskId: String, modelName: String, query: String? = null): String {
+  val base = "$ROUTE_MODEL/${Uri.encode(taskId)}/${Uri.encode(modelName)}"
+  return if (!query.isNullOrEmpty()) "$base?query=${Uri.encode(query)}" else base
 }
 
 @Composable

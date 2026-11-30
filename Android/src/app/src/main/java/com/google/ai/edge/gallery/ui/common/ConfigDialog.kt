@@ -50,6 +50,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -111,6 +112,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -505,10 +507,22 @@ fun LabelRow(config: LabelConfig, values: SnapshotStateMap<String, Any>) {
   }
 }
 
-private class LastDispatchedTextValue(
-  var map: SnapshotStateMap<String, Any>? = null,
-  var text: String? = null,
-)
+private class TextFieldSyncState(var lastSyncedText: String)
+
+private val SingleLineNewlineStripper = InputTransformation {
+  if (asCharSequence().none { it == '\n' || it == '\r' }) return@InputTransformation
+  var selStart = selection.start
+  var selEnd = selection.end
+  for (index in length - 1 downTo 0) {
+    val ch = charAt(index)
+    if (ch == '\n' || ch == '\r') {
+      replace(index, index + 1, "")
+      if (index < selStart) selStart--
+      if (index < selEnd) selEnd--
+    }
+  }
+  selection = TextRange(selStart.coerceIn(0, length), selEnd.coerceIn(0, length))
+}
 
 /**
  * Single-line text editor row backed by [TextInputConfig], updating [values] keyed by
@@ -519,32 +533,26 @@ fun TextInputRow(config: TextInputConfig, values: SnapshotStateMap<String, Any>)
   val focusManager = LocalFocusManager.current
   var isFocused by remember { mutableStateOf(false) }
   val key = config.key.label
-  val currentValue = ((values[key] as? String) ?: config.defaultValue).replace("\n", "")
-  val textFieldState = remember(key) { TextFieldState(initialText = currentValue) }
-  val lastDispatched = remember(key) { LastDispatchedTextValue(map = values, text = currentValue) }
+  val currentValue =
+    ((values[key] as? String) ?: config.defaultValue).filterNot { it == '\n' || it == '\r' }
+  val textFieldState = remember(key, values) { TextFieldState(initialText = currentValue) }
+  val syncState = remember(key, values) { TextFieldSyncState(lastSyncedText = currentValue) }
 
-  LaunchedEffect(values, key, currentValue) {
-    val isEchoFromTextField = lastDispatched.map === values && lastDispatched.text == currentValue
-    if (!isEchoFromTextField) {
-      lastDispatched.map = values
-      lastDispatched.text = currentValue
+  LaunchedEffect(textFieldState, values, key, currentValue) {
+    if (currentValue != syncState.lastSyncedText) {
+      syncState.lastSyncedText = currentValue
       if (textFieldState.text.toString() != currentValue) {
         textFieldState.setTextAndPlaceCursorAtEnd(currentValue)
       }
     }
   }
 
-  LaunchedEffect(textFieldState, key, values) {
+  LaunchedEffect(textFieldState, values, key) {
     snapshotFlow { textFieldState.text.toString() }
-      .collect { rawText ->
-        val sanitized = rawText.replace("\n", "")
-        if (sanitized != rawText) {
-          textFieldState.setTextAndPlaceCursorAtEnd(sanitized)
-        }
-        lastDispatched.map = values
-        lastDispatched.text = sanitized
-        if (values[key] != sanitized) {
-          values[key] = sanitized
+      .collect { text ->
+        syncState.lastSyncedText = text
+        if (values[key] != text) {
+          values[key] = text
         }
       }
   }
@@ -553,6 +561,7 @@ fun TextInputRow(config: TextInputConfig, values: SnapshotStateMap<String, Any>)
     Text(stringResource(config.key.labelRes), style = MaterialTheme.typography.titleSmall)
     BasicTextField(
       state = textFieldState,
+      inputTransformation = SingleLineNewlineStripper,
       lineLimits = TextFieldLineLimits.SingleLine,
       keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
       onKeyboardAction = { focusManager.clearFocus() },

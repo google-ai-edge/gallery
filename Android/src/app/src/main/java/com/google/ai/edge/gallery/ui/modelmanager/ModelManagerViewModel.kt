@@ -65,6 +65,7 @@ import com.google.ai.edge.gallery.data.NetworkStateProvider
 import com.google.ai.edge.gallery.data.NumberSliderConfig
 import com.google.ai.edge.gallery.data.OssModelImportLogger
 import com.google.ai.edge.gallery.data.PendingDownload
+import com.google.ai.edge.gallery.data.PreparedModelImport
 import com.google.ai.edge.gallery.data.RuntimeType
 import com.google.ai.edge.gallery.data.SOC
 import com.google.ai.edge.gallery.data.SystemPromptRepository
@@ -261,59 +262,13 @@ data class ModelManagerUiState(
    * Only populated for models whose runtime installs language packs separately.
    */
   val languagePackStatus: Map<String, Map<String, ModelDownloadStatus>> = mapOf(),
-  /** Stored user-imported model definitions loaded from DataStore. */
-  val importedModels: List<ImportedModel> = listOf(),
 ) {
-  /** Existing model storage IDs and download filenames across [tasks] and [supplementaryModels]. */
-  val existingModelNames: Set<String> by
-    lazy(LazyThreadSafetyMode.PUBLICATION) { deriveExistingModelNames(tasks, supplementaryModels) }
-
-  /** Existing model display titles across [tasks] and [supplementaryModels]. */
-  val existingDisplayNames: Set<String> by
-    lazy(LazyThreadSafetyMode.PUBLICATION) {
-      deriveExistingDisplayNames(tasks, supplementaryModels)
-    }
-
   fun isDownloadOptionalComponentsEnabled(modelName: String): Boolean {
     return downloadOptionalComponents[modelName] ?: true
   }
 
   fun getExtraDataDownloadStatus(modelName: String): ModelDownloadStatus? {
     return extraDataDownloadStatus[modelName]
-  }
-}
-
-private fun deriveExistingModelNames(
-  tasks: List<Task>,
-  supplementaryModels: List<Model>,
-): Set<String> = buildSet {
-  for (task in tasks) {
-    for (model in task.models) {
-      add(model.name)
-      if (model.downloadInfo.downloadFileName.isNotEmpty()) {
-        add(model.downloadInfo.downloadFileName)
-      }
-    }
-  }
-  for (model in supplementaryModels) {
-    add(model.name)
-    if (model.downloadInfo.downloadFileName.isNotEmpty()) {
-      add(model.downloadInfo.downloadFileName)
-    }
-  }
-}
-
-private fun deriveExistingDisplayNames(
-  tasks: List<Task>,
-  supplementaryModels: List<Model>,
-): Set<String> = buildSet {
-  for (task in tasks) {
-    for (model in task.models) {
-      add(model.displayName.ifEmpty { model.name })
-    }
-  }
-  for (model in supplementaryModels) {
-    add(model.displayName.ifEmpty { model.name })
   }
 }
 
@@ -725,6 +680,10 @@ constructor(
 
   fun getTasksByIds(ids: Set<String>): List<Task> {
     return uiState.value.tasks.filter { it.id in ids }
+  }
+
+  fun getTasksForModel(modelName: String): List<Task> {
+    return uiState.value.tasks.filter { task -> task.models.any { it.name == modelName } }
   }
 
   fun getCustomTaskByTaskId(id: String): CustomTask? {
@@ -1511,7 +1470,6 @@ constructor(
     // Delete model from the list if model is imported as a local model and
     // removeImportedFromModelList is
     // true.
-    var updatedImportedModels: List<ImportedModel>? = null
     if (model.downloadInfo.imported && removeImportedFromModelList) {
       for (curTask in uiState.value.tasks) {
         val index = curTask.models.indexOf(model)
@@ -1528,7 +1486,6 @@ constructor(
         importedModels.removeAt(importedModelIndex)
       }
       dataStoreRepository.saveImportedModels(importedModels = importedModels)
-      updatedImportedModels = importedModels.toList()
     }
     _uiState.update { currentState ->
       val curModelDownloadStatus = currentState.modelDownloadStatus.toMutableMap()
@@ -1556,7 +1513,6 @@ constructor(
         downloadOptionalComponents = updatedDownloadOptionalComponents,
         extraDataDownloadStatus = curExtraDownloadStatus,
         tasks = currentState.tasks.toList(),
-        importedModels = updatedImportedModels ?: currentState.importedModels,
         modelImportingUpdateTrigger = System.currentTimeMillis(),
       )
     }
@@ -1975,15 +1931,13 @@ constructor(
 
     // Save updated imported models list to DataStore before publishing updated UI state.
     importedModels.add(info)
-    val updatedImportedModels = importedModels.toList()
-    dataStoreRepository.saveImportedModels(importedModels = updatedImportedModels)
+    dataStoreRepository.saveImportedModels(importedModels = importedModels.toList())
 
     // Update ui state.
     _uiState.update {
       it.copy(
         tasks = it.tasks.toList(),
         modelDownloadStatus = modelDownloadStatus,
-        importedModels = updatedImportedModels,
         modelImportingUpdateTrigger = System.currentTimeMillis(),
       )
     }
@@ -1991,6 +1945,28 @@ constructor(
     if (origin != null) {
       ossModelImportLogger.logImportSuccess(source = origin.source, modelId = origin.modelId)
     }
+  }
+
+  /**
+   * Resolves the storage filename and initial UI display name for a model being imported from
+   * [rawUriOrUrl], preserving an existing imported model's storage filename and display name on
+   * re-import and disambiguating collisions against all loaded models.
+   */
+  fun prepareModelImport(
+    rawUriOrUrl: String,
+    rawFileName: String,
+    rawDisplayFileName: String = rawFileName,
+    defaultFallbackDisplayName: String,
+  ): PreparedModelImport {
+    val state = uiState.value
+    val existingModels = state.tasks.flatMap { it.models }.distinct() + state.supplementaryModels
+    return ModelUtils.prepareModelImport(
+      rawUriOrUrl = rawUriOrUrl,
+      rawFileName = rawFileName,
+      rawDisplayFileName = rawDisplayFileName,
+      defaultFallbackDisplayName = defaultFallbackDisplayName,
+      existingModels = existingModels,
+    )
   }
 
   /** Reads the stored Hugging Face access token on [ioDispatcher], or `null` if none is stored. */
@@ -2649,7 +2625,6 @@ constructor(
       extraDataDownloadStatus = extraDataDownloadStatus,
       supplementaryModels = _supplementaryModels.toList(),
       lastMainModelByTaskId = lastMainModelByTaskId,
-      importedModels = storedImportedModels,
     )
   }
 
