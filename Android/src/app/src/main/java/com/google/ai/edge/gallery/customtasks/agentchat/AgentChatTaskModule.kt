@@ -35,9 +35,11 @@ import com.google.ai.edge.gallery.data.Category
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.Task
 import com.google.ai.edge.gallery.proto.McpServers
+import com.google.ai.edge.gallery.proto.Skill
+import com.google.ai.edge.gallery.skills.ConversationSkillsProvider
 import com.google.ai.edge.gallery.skills.SkillManager
 import com.google.ai.edge.gallery.skills.SkillsProvider
-import com.google.ai.edge.gallery.skills.formatSelectedSkills
+import com.google.ai.edge.gallery.skills.formatAvailableSkills
 import com.google.ai.edge.gallery.tools.RuntimeToolDispatcher
 import com.google.ai.edge.litertlm.Contents
 import dagger.Module
@@ -97,7 +99,7 @@ const val DEFAULT_SYSTEM_PROMPT =
   6. Output ONLY the final result returned by the tool. You MUST NOT output any intermediate thoughts or status updates. No exceptions!
   """
 
-val DEFAULT_SYSTEM_PROMPT_TRIMMED = DEFAULT_SYSTEM_PROMPT.trimIndent()
+val DEFAULT_SYSTEM_PROMPT_TRIMMED: String = DEFAULT_SYSTEM_PROMPT.trimIndent()
 
 // The default system prompt for the agent chat task with only skills.
 const val DEFAULT_SYSTEM_PROMPT_SKILLS_ONLY =
@@ -119,7 +121,8 @@ const val DEFAULT_SYSTEM_PROMPT_SKILLS_ONLY =
   4. If no relevant skill is found, output "No relevant skills found" and stop.
   """
 
-val DEFAULT_SYSTEM_PROMPT_SKILLS_ONLY_TRIMMED = DEFAULT_SYSTEM_PROMPT_SKILLS_ONLY.trimIndent()
+val DEFAULT_SYSTEM_PROMPT_SKILLS_ONLY_TRIMMED: String =
+  DEFAULT_SYSTEM_PROMPT_SKILLS_ONLY.trimIndent()
 
 class AgentChatTask
 @Inject
@@ -168,20 +171,12 @@ constructor(
 
       // Determine base system prompt based on whether MCP tools are enabled.
       val toolsPrompt = agentTools.mcpManagerViewModel.getToolsPrompt()
-      val baseSystemPrompt =
-        getEffectiveBaseSystemPrompt(initialSystemPrompt, toolsPrompt.isNotEmpty())
-
-      // TODO: inject prompt expander as a dependency.
       val finalSystemPrompt =
-        PromptExpander()
-          .formatSystemInstructions(
-            template = baseSystemPrompt,
-            substitutions =
-              mapOf(
-                "___SKILLS___" to formatSelectedSkills(skillsProvider.getAvailableSkills()),
-                "___TOOLS___" to toolsPrompt,
-              ),
-          )
+        formatAgentSystemInstructions(
+          baseSystemPrompt = initialSystemPrompt,
+          availableSkills = skillsProvider.getAvailableSkills(),
+          toolsPrompt = toolsPrompt,
+        )
 
       val config =
         AgentRuntimeConfig(
@@ -225,20 +220,26 @@ constructor(
 internal object AgentChatTaskModule {
   @Provides
   @Singleton
-  fun provideAgentTools(skillManager: SkillManager): AgentTools {
-    return AgentToolsImpl().apply { skillsProvider = skillManager }
+  fun provideConversationSkillsProvider(skillManager: SkillManager): ConversationSkillsProvider {
+    return ConversationSkillsProvider(baseProvider = skillManager)
+  }
+
+  @Provides
+  @Singleton
+  fun provideAgentTools(conversationSkillsProvider: ConversationSkillsProvider): AgentTools {
+    return AgentToolsImpl().apply { skillsProvider = conversationSkillsProvider }
   }
 
   @Provides
   @Singleton
   @AgentChatExecutor
   fun provideAgentChatExecutor(
-    skillManager: SkillManager,
+    conversationSkillsProvider: ConversationSkillsProvider,
     agentTools: AgentTools,
     llmSessionManager: LlmSessionManager,
   ): AgentRuntimeExecutor {
     return DefaultAgentRuntimeExecutor(
-      skillsProvider = skillManager,
+      skillsProvider = conversationSkillsProvider,
       toolsProvider = agentTools,
       toolDispatcher = RuntimeToolDispatcher(),
       llmSessionManager = llmSessionManager,
@@ -249,11 +250,11 @@ internal object AgentChatTaskModule {
   @IntoSet
   fun provideTask(
     @ApplicationContext context: Context,
-    skillManager: SkillManager,
+    conversationSkillsProvider: ConversationSkillsProvider,
     agentTools: AgentTools,
     @AgentChatExecutor executor: AgentRuntimeExecutor,
   ): CustomTask {
-    return AgentChatTask(context, skillManager, agentTools, executor)
+    return AgentChatTask(context, conversationSkillsProvider, agentTools, executor)
   }
 
   @Provides
@@ -279,4 +280,30 @@ fun getEffectiveBaseSystemPrompt(currentPrompt: String, hasMcpTools: Boolean): S
   } else {
     currentPrompt
   }
+}
+
+/**
+ * Formats the effective Agent Skills system instruction by selecting the skills-only or
+ * skills-and-MCP template variant and expanding `___SKILLS___` and `___TOOLS___`.
+ */
+internal fun formatAgentSystemInstructions(
+  baseSystemPrompt: String,
+  availableSkills: List<Skill>,
+  toolsPrompt: String,
+): String {
+  val effectiveTemplate =
+    getEffectiveBaseSystemPrompt(
+      currentPrompt = baseSystemPrompt,
+      hasMcpTools = toolsPrompt.isNotEmpty(),
+    )
+  // TODO: inject prompt expander as a dependency.
+  return PromptExpander()
+    .formatSystemInstructions(
+      template = effectiveTemplate,
+      substitutions =
+        mapOf(
+          "___SKILLS___" to availableSkills.formatAvailableSkills(),
+          "___TOOLS___" to toolsPrompt,
+        ),
+    )
 }
