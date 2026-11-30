@@ -622,8 +622,16 @@ constructor(
     return getSelectedSkills()
   }
 
+  override suspend fun getAllSkills(): List<Skill> {
+    return _skills.value
+  }
+
   override suspend fun loadSkill(skillName: String): Skill? {
     return getSelectedSkills().find { matchesSkillName(it.name, skillName) }
+  }
+
+  override suspend fun loadSkillIncludingDisabled(skillName: String): Skill? {
+    return _skills.value.find { matchesSkillName(it.name, skillName) }
   }
 
   /**

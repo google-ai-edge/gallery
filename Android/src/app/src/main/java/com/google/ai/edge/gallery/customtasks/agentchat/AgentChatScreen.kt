@@ -80,14 +80,12 @@ import androidx.core.net.toUri
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import com.google.ai.edge.gallery.GalleryEvent
 import com.google.ai.edge.gallery.R
-import com.google.ai.edge.gallery.agent.PromptExpander
 import com.google.ai.edge.gallery.common.LOCAL_URL_BASE
 import com.google.ai.edge.gallery.data.AgentSkillsURLs
 import com.google.ai.edge.gallery.data.BuiltInTaskId
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.Task
 import com.google.ai.edge.gallery.firebaseAnalytics
-import com.google.ai.edge.gallery.skills.formatSelectedSkills
 import com.google.ai.edge.gallery.tools.AskInfoToolAction
 import com.google.ai.edge.gallery.tools.AskMcpToolCallPermissionAction
 import com.google.ai.edge.gallery.tools.AskSensitiveDataPermissionAction
@@ -143,7 +141,7 @@ fun AgentChatScreen(
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   agentTools.context = context
-  agentTools.skillsProvider = skillManagerViewModel.skillManager
+  agentTools.skillsProvider = viewModel.conversationSkillsProvider
   agentTools.dataStoreRepository = skillManagerViewModel.skillManager.dataStoreRepository
   agentTools.mcpManagerViewModel = mcpManagerViewModel
   agentTools.taskId = task.id
@@ -203,8 +201,18 @@ fun AgentChatScreen(
       .filter { it.mcpServer.enabled }
       .sumOf { it.mcpServer.toolsList.count { tool -> tool.enabled } }
 
+  val toolsPrompt = remember(mcpUiState) { mcpManagerViewModel.getToolsPrompt() }
+
   LaunchedEffect(uiSystemPrompt, mcpToolsCount) {
     curSystemPrompt = getEffectiveBaseSystemPrompt(uiSystemPrompt, mcpToolsCount > 0)
+  }
+
+  LaunchedEffect(curSystemPrompt, toolsPrompt, agentTools) {
+    viewModel.configureAgentSession(
+      baseSystemPrompt = curSystemPrompt,
+      toolsPrompt = toolsPrompt,
+      actionChannel = agentTools.sendActionChannel,
+    )
   }
 
   val selectedModel = modelManagerUiState.selectedModel
@@ -849,7 +857,7 @@ private fun updateProgressPanel(viewModel: LlmChatViewModel, model: Model, agent
 }
 
 private fun resetSessionWithCurrentSkillsAndMcps(
-  viewModel: LlmChatViewModel,
+  viewModel: AgentChatViewModel,
   modelManagerViewModel: ModelManagerViewModel,
   skillManagerViewModel: SkillManagerViewModel,
   task: Task,
@@ -859,23 +867,19 @@ private fun resetSessionWithCurrentSkillsAndMcps(
   initialMessages: List<ChatMessage> = listOf(),
   clearHistory: Boolean = true,
 ) {
+  viewModel.resetConversationSkills()
   val model = modelManagerViewModel.uiState.value.selectedModel
   val litertMessages = initialMessages.mapNotNull { convertToLitertMessage(it) }
   val toolsPrompt = agentTools.mcpManagerViewModel.getToolsPrompt()
-  val actualSystemPrompt = getEffectiveBaseSystemPrompt(curSystemPrompt, toolsPrompt.isNotEmpty())
 
   val selectedSkills =
-    runBlocking(Dispatchers.Default) { skillManagerViewModel.skillManager.getAvailableSkills() }
+    runBlocking(Dispatchers.Default) { agentTools.skillsProvider.getAvailableSkills() }
   val finalSystemPrompt =
-    PromptExpander()
-      .formatSystemInstructions(
-        template = actualSystemPrompt,
-        substitutions =
-          mapOf(
-            "___SKILLS___" to formatSelectedSkills(selectedSkills),
-            "___TOOLS___" to toolsPrompt,
-          ),
-      )
+    formatAgentSystemInstructions(
+      baseSystemPrompt = curSystemPrompt,
+      availableSkills = selectedSkills,
+      toolsPrompt = toolsPrompt,
+    )
 
   viewModel.resetSession(
     task = task,
