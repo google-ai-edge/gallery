@@ -156,6 +156,11 @@ private object HomeScreenDestination {
 
 private val PREDEFINED_CATEGORY_ORDER = listOf(Category.LLM.id, Category.EXPERIMENTAL.id)
 
+private enum class FeaturedHighlight {
+  SPEECH,
+  EMBEDDING_GEMMA,
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
@@ -414,10 +419,16 @@ fun HomeScreen(
 
               Column(modifier = Modifier.fillMaxWidth()) {
                 var selectedCategoryIndex by remember { mutableIntStateOf(0) }
-                val isSpeechHighlightEnabled =
-                  modelManagerViewModel.getTaskById(
-                    BuiltInTaskId.LLM_XR_LANGUAGE_TEACHER
-                  ) != null
+                val featuredHighlight =
+                  if (
+                    modelManagerViewModel.getTaskById(
+                      BuiltInTaskId.LLM_XR_LANGUAGE_TEACHER
+                    ) != null
+                  ) {
+                    FeaturedHighlight.SPEECH
+                  } else {
+                    FeaturedHighlight.EMBEDDING_GEMMA
+                  }
 
                 // App title and intro text.
                 Column(
@@ -429,20 +440,21 @@ fun HomeScreen(
                 ) {
                   AppTitle(enableAnimation = enableAnimation)
                   IntroText(enableAnimation = enableAnimation)
-                  if (isSpeechHighlightEnabled) {
-                    FeaturedIntroText(
-                      titleRes = R.string.try_speech_title,
-                      descriptionRes = R.string.try_speech_description,
-                      iconRes = R.drawable.ic_sound_sensing,
-                      enableAnimation = enableAnimation,
-                    )
-                  } else {
-                    FeaturedIntroText(
-                      titleRes = R.string.try_egv2_title,
-                      descriptionRes = R.string.try_egv2_description,
-                      iconRes = R.drawable.gemma_logo,
-                      enableAnimation = enableAnimation,
-                    )
+                  when (featuredHighlight) {
+                    FeaturedHighlight.SPEECH ->
+                      FeaturedIntroText(
+                        titleRes = R.string.try_speech_title,
+                        descriptionRes = R.string.try_speech_description,
+                        iconRes = R.drawable.ic_sound_sensing,
+                        enableAnimation = enableAnimation,
+                      )
+                    FeaturedHighlight.EMBEDDING_GEMMA ->
+                      FeaturedIntroText(
+                        titleRes = R.string.try_egv2_title,
+                        descriptionRes = R.string.try_egv2_description,
+                        iconRes = R.drawable.gemma_logo,
+                        enableAnimation = enableAnimation,
+                      )
                   }
                 }
 
@@ -473,7 +485,7 @@ fun HomeScreen(
                   pagerState = pagerState,
                   sortedCategories = sortedCategories,
                   tasksByCategories = uiState.tasksByCategory,
-                  isSpeechHighlightEnabled = isSpeechHighlightEnabled,
+                  featuredHighlight = featuredHighlight,
                   enableAnimation = enableAnimation,
                   navigateToTaskScreen = navigateToTaskScreen,
                 )
@@ -812,7 +824,7 @@ private fun TaskList(
   pagerState: PagerState,
   sortedCategories: List<CategoryInfo>,
   tasksByCategories: Map<String, List<Task>>,
-  isSpeechHighlightEnabled: Boolean,
+  featuredHighlight: FeaturedHighlight,
   enableAnimation: Boolean,
   navigateToTaskScreen: (Task) -> Unit,
 ) {
@@ -841,10 +853,11 @@ private fun TaskList(
   }
 
   val taskIds =
-    if (isSpeechHighlightEnabled) {
-      listOf(BuiltInTaskId.LLM_XR_LANGUAGE_TEACHER, BuiltInTaskId.LLM_CHAT)
-    } else {
-      listOf(BuiltInTaskId.SMART_ALBUM, BuiltInTaskId.VIDEO_MOMENT_FINDER)
+    when (featuredHighlight) {
+      FeaturedHighlight.SPEECH ->
+        listOf(BuiltInTaskId.LLM_XR_LANGUAGE_TEACHER, BuiltInTaskId.LLM_CHAT)
+      FeaturedHighlight.EMBEDDING_GEMMA ->
+        listOf(BuiltInTaskId.SMART_ALBUM, BuiltInTaskId.VIDEO_MOMENT_FINDER)
     }
 
   // The highlighted tiles at the top.
@@ -856,21 +869,16 @@ private fun TaskList(
         translationY = (CONTENT_COMPOSABLES_OFFSET_Y.dp * (1 - progress)).toPx()
       },
   ) {
-    val chatDescription =
-      stringResource(
-        if (isSpeechHighlightEnabled) R.string.try_speech_chat_description
-        else R.string.gemma_reskin_try_gemma_4_chat
-      )
     val chatToDescription =
       mapOf(
-        BuiltInTaskId.LLM_CHAT to chatDescription,
+        BuiltInTaskId.LLM_CHAT to stringResource(R.string.try_speech_chat_description),
         // use "\u00a0" to make sure the word before and after it should always be together when
         // wrapping lines.
         BuiltInTaskId.LLM_AGENT_CHAT to stringResource(R.string.gemma_reskin_try_gemma_4_skills),
         BuiltInTaskId.SMART_ALBUM to stringResource(R.string.task_desc_smart_album),
         BuiltInTaskId.VIDEO_MOMENT_FINDER to stringResource(R.string.task_desc_video_moment_finder),
       )
-    for (task in taskIds.map { modelManagerViewModel.getTaskById(it)!! }) {
+    for (task in taskIds.mapNotNull { modelManagerViewModel.getTaskById(it) }) {
       TaskCard(
         task = task,
         index = 0,
@@ -900,11 +908,10 @@ private fun TaskList(
     verticalAlignment = Alignment.Top,
     contentPadding = PaddingValues(horizontal = 20.dp),
   ) { pageIndex ->
-    // Featured tasks are also listed in the grid when speech is highlighted; otherwise they are
-    // de-duplicated from it.
+    // Featured tasks are de-duplicated from the grid only for the EmbeddingGemma 2 highlight.
     val tasks =
       tasksByCategories[sortedCategories[pageIndex].id].orEmpty().filter {
-        isSpeechHighlightEnabled || it.id !in taskIds
+        featuredHighlight != FeaturedHighlight.EMBEDDING_GEMMA || it.id !in taskIds
       }
     Column(
       verticalArrangement = Arrangement.spacedBy(16.dp),
