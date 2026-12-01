@@ -16,22 +16,49 @@
 
 package com.google.ai.edge.gallery.ui.common.chat
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.OutputTransformation
 import androidx.compose.foundation.text.input.TextFieldBuffer
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.google.ai.edge.gallery.skills.SlashSkillMatcher
+import com.google.ai.edge.gallery.ui.common.MarkdownInlineToken
 
 private val PILL_HORIZONTAL_OUTSET_DP = 4.dp
-private val PILL_VERTICAL_INSET_DP = 1.dp
+private val PILL_OUTER_GAP_DP = 1.dp
+private val PILL_VERTICAL_PADDING_DP = 1.dp
+private val PILL_VERTICAL_INSET_DP = 0.dp
 private val PILL_CORNER_RADIUS_DP = 7.dp
+private val PILL_BORDER_WIDTH_DP = 1.dp
+private const val SKILL_SENTINEL_PREFIX = '\uE000'
+private const val SKILL_SENTINEL_SUFFIX = '\uE001'
+private const val SKILL_SENTINEL_DIGIT_BASE = 0xE010
+
+internal data class SlashSkillMarkdownContent(
+  val markdownText: String,
+  val inlineTokens: Map<String, MarkdownInlineToken>,
+)
 
 /**
  * [OutputTransformation] that styles recognized `/<skill-name>` tokens in the chat input box while
@@ -56,12 +83,120 @@ data class SlashSkillOutputTransformation(
   }
 }
 
-/** Draws wider rounded pill backgrounds behind precomputed [recognizedRanges] in [layout]. */
+/**
+ * Shields recognized `/<skill-name>` tokens in [text] behind unique Private Use Area sentinels and
+ * builds matching [MarkdownInlineToken] pill specs so Markdown formatting is preserved without
+ * splitting skill tokens inside inline or block syntax.
+ */
+internal fun buildSlashSkillMarkdownContent(
+  text: String,
+  recognizedRanges: List<IntRange>,
+  textMeasurer: TextMeasurer,
+  bodyTextStyle: TextStyle,
+  pillTextColor: Color,
+  pillFillColor: Color,
+  pillBorderColor: Color,
+  density: Density,
+): SlashSkillMarkdownContent {
+  if (recognizedRanges.isEmpty()) {
+    return SlashSkillMarkdownContent(markdownText = text, inlineTokens = emptyMap())
+  }
+
+  val pillLabelStyle =
+    bodyTextStyle.copy(
+      color = pillTextColor,
+      fontWeight = FontWeight.Medium,
+      lineHeight = bodyTextStyle.fontSize,
+    )
+  val pillShape = RoundedCornerShape(PILL_CORNER_RADIUS_DP)
+  val horizontalExtraPx =
+    with(density) { ((PILL_OUTER_GAP_DP + PILL_HORIZONTAL_OUTSET_DP) * 2).roundToPx() }
+  val verticalExtraPx = with(density) { (PILL_VERTICAL_PADDING_DP * 2).roundToPx() }
+
+  val tokens = linkedMapOf<String, MarkdownInlineToken>()
+  val markdownBuilder = StringBuilder(text.length)
+  val sizeCache = mutableMapOf<String, IntSize>()
+  var cursor = 0
+  var sentinelCounter = 0
+
+  for (range in recognizedRanges) {
+    if (
+      range.first < cursor ||
+        range.first < 0 ||
+        range.last >= text.length ||
+        range.first > range.last
+    ) {
+      continue
+    }
+    var sentinel = encodeSkillSentinel(sentinelCounter++)
+    while (sentinel in text || sentinel in tokens) {
+      sentinel = encodeSkillSentinel(sentinelCounter++)
+    }
+
+    val literalToken = text.substring(range.first, range.last + 1)
+    val measuredSize =
+      sizeCache.getOrPut(literalToken) {
+        val layout =
+          textMeasurer.measure(
+            text = literalToken,
+            style = pillLabelStyle,
+            maxLines = 1,
+            softWrap = false,
+          )
+        IntSize(
+          width = layout.size.width + horizontalExtraPx,
+          height = layout.size.height + verticalExtraPx,
+        )
+      }
+
+    markdownBuilder.append(text, cursor, range.first)
+    markdownBuilder.append(sentinel)
+    tokens[sentinel] =
+      MarkdownInlineToken(literalText = literalToken, initialSize = { measuredSize }) {
+        alternateText ->
+        Box(
+          modifier =
+            Modifier.padding(horizontal = PILL_OUTER_GAP_DP)
+              .clip(pillShape)
+              .background(pillFillColor, pillShape)
+              .border(PILL_BORDER_WIDTH_DP, pillBorderColor, pillShape)
+              .padding(horizontal = PILL_HORIZONTAL_OUTSET_DP, vertical = PILL_VERTICAL_PADDING_DP)
+              .clearAndSetSemantics {},
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(text = alternateText, style = pillLabelStyle, maxLines = 1, softWrap = false)
+        }
+      }
+    cursor = range.last + 1
+  }
+
+  if (tokens.isEmpty()) {
+    return SlashSkillMarkdownContent(markdownText = text, inlineTokens = emptyMap())
+  }
+  markdownBuilder.append(text, cursor, text.length)
+  return SlashSkillMarkdownContent(markdownText = markdownBuilder.toString(), inlineTokens = tokens)
+}
+
+private fun encodeSkillSentinel(index: Int): String = buildString {
+  append(SKILL_SENTINEL_PREFIX)
+  var value = index
+  do {
+    append((SKILL_SENTINEL_DIGIT_BASE + (value and 0xF)).toChar())
+    value = value ushr 4
+  } while (value > 0)
+  append(SKILL_SENTINEL_SUFFIX)
+}
+
+/**
+ * Draws wider rounded pill backgrounds (and an optional rounded outline) behind precomputed
+ * [recognizedRanges] in [layout].
+ */
 internal fun DrawScope.drawSlashSkillPills(
   layout: TextLayoutResult,
   input: String,
   recognizedRanges: List<IntRange>,
   pillFillColor: Color,
+  pillBorderColor: Color? = null,
 ) {
   if (recognizedRanges.isEmpty() || layout.layoutInput.text.text != input) {
     return
@@ -71,6 +206,10 @@ internal fun DrawScope.drawSlashSkillPills(
   val verticalInsetPx = PILL_VERTICAL_INSET_DP.toPx()
   val cornerRadiusPx = PILL_CORNER_RADIUS_DP.toPx()
   val cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+  val strokeWidthPx = if (pillBorderColor != null) PILL_BORDER_WIDTH_DP.toPx() else 0f
+  val halfStrokePx = strokeWidthPx / 2f
+  val strokeCornerRadiusPx = (cornerRadiusPx - halfStrokePx).coerceAtLeast(0f)
+  val strokeCornerRadius = CornerRadius(strokeCornerRadiusPx, strokeCornerRadiusPx)
   val textLength = layout.layoutInput.text.length
 
   for (range in recognizedRanges) {
@@ -92,13 +231,24 @@ internal fun DrawScope.drawSlashSkillPills(
       val right = maxOf(startBox.right, endBox.right) + horizontalOutsetPx
       val top = layout.getLineTop(line) + verticalInsetPx
       val bottom = layout.getLineBottom(line) - verticalInsetPx
-      if (right > left && bottom > top) {
+      val width = right - left
+      val height = bottom - top
+      if (width > 0f && height > 0f) {
         drawRoundRect(
           color = pillFillColor,
           topLeft = Offset(left, top),
-          size = Size(right - left, bottom - top),
+          size = Size(width, height),
           cornerRadius = cornerRadius,
         )
+        if (pillBorderColor != null && width > strokeWidthPx && height > strokeWidthPx) {
+          drawRoundRect(
+            color = pillBorderColor,
+            topLeft = Offset(left + halfStrokePx, top + halfStrokePx),
+            size = Size(width - strokeWidthPx, height - strokeWidthPx),
+            cornerRadius = strokeCornerRadius,
+            style = Stroke(width = strokeWidthPx),
+          )
+        }
       }
     }
   }

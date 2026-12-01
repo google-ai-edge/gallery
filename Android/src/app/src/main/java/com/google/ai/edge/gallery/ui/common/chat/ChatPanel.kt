@@ -459,6 +459,8 @@ fun ChatPanel(
       label = "emptyStateGradientProgress",
     )
   val slashSkillOverlayState = rememberSlashSkillOverlayState()
+  val recognizedSkillNames =
+    remember(availableSkills) { availableSkills.mapTo(mutableSetOf()) { it.name } }
   Box(
     modifier =
       Modifier.fillMaxSize()
@@ -715,6 +717,7 @@ fun ChatPanel(
                             },
                           onCopyClicked = copyToClipboard,
                           ttsController = ttsController,
+                          recognizedSkillNames = recognizedSkillNames,
                         )
 
                       // Image
