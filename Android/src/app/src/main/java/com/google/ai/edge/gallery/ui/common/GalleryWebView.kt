@@ -210,10 +210,23 @@ open class BaseGalleryWebViewClient(private val context: Context) : WebViewClien
   }
 
   private fun isValidSkillFile(relativePath: String): Boolean {
+    if ('\\' in relativePath) return false
+    val segments = relativePath.split('/')
+    if (segments.size < 2 || segments.any { it.isEmpty() || it == "." || it == ".." }) {
+      return false
+    }
+    val skillDirName = segments.first()
     return try {
       val rootCanonical = skillsRootDir.canonicalFile
-      val targetCanonical = File(skillsRootDir, relativePath).canonicalFile
-      targetCanonical.path.startsWith(rootCanonical.path + File.separator) && targetCanonical.isFile
+      val skillRootCanonical = File(rootCanonical, skillDirName).canonicalFile
+      if (
+        skillRootCanonical.parentFile != rootCanonical || skillRootCanonical.name != skillDirName
+      ) {
+        return false
+      }
+      val targetCanonical = File(rootCanonical, relativePath).canonicalFile
+      targetCanonical.path.startsWith(skillRootCanonical.path + File.separator) &&
+        targetCanonical.isFile
     } catch (e: IOException) {
       Log.w(TAG, "Failed to resolve canonical skill path", e)
       false

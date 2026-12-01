@@ -157,14 +157,16 @@ fun SkillTesterBottomSheet(agentTools: AgentTools, skill: Skill, onDismiss: () -
                 val url = webview.url
                 if (url != null) {
                   val finalUrl = skill.getJsSkillWebviewUrl(url = url)
-                  MessageBodyWebview(
-                    message =
-                      ChatMessageWebView(
-                        url = finalUrl,
-                        iframe = webview.iframe == true,
-                        aspectRatio = 1.333f,
-                      )
-                  )
+                  if (finalUrl.isNotEmpty()) {
+                    MessageBodyWebview(
+                      message =
+                        ChatMessageWebView(
+                          url = finalUrl,
+                          iframe = webview.iframe == true,
+                          aspectRatio = 1.333f,
+                        )
+                    )
+                  }
                 }
               }
             }
@@ -185,7 +187,7 @@ fun SkillTesterBottomSheet(agentTools: AgentTools, skill: Skill, onDismiss: () -
               resultImage = null
               resultWebview = null
               // TODO(before launch)
-              val url = skill.getJsSkillUrl(scriptName = "")
+              val url = skill.getJsSkillUrl(scriptName = "index.html")
               if (url == null) {
                 error = "JS skill url not specified"
               } else {

@@ -80,6 +80,17 @@ class RunJsTool(
         )
       }
 
+      // Validate and resolve the script URL before reading or requesting any skill secret.
+      val url =
+        skill.getJsSkillUrl(scriptName = scriptName)
+          ?: run {
+            Log.w(TAG, "Rejected invalid scriptName or unset JS skill URL for skill \"$skillName\"")
+            return@runBlocking mapOf(
+              "error" to "Invalid script path or JS Skill URL not set properly",
+              "status" to "failed",
+            )
+          }
+
       // Check secret. If a skill requires a secret and the secret is not provided, show error.
       var secret = ""
       if (skill.requireSecret) {
@@ -110,12 +121,6 @@ class RunJsTool(
         }
       }
 
-      // Get the url for the skill.
-      val url =
-        skill.getJsSkillUrl(scriptName = scriptName)
-          ?: return@runBlocking mapOf(
-            "result" to "JS Skill URL not set properly or skill not found"
-          )
       Log.d(TAG, "Calling JS script.\n- url: $url\n- data: $data")
 
       // Update progress.
@@ -166,8 +171,12 @@ class RunJsTool(
         if (webview != null) {
           Log.d(TAG, "Got an webview response.")
           val webviewUrl = skill.getJsSkillWebviewUrl(url = webview.url ?: "")
-          Log.d(TAG, "Webview url: $webviewUrl")
-          resultWebviewToShow = webview.copy(url = webviewUrl)
+          if (webviewUrl.isNotEmpty()) {
+            Log.d(TAG, "Webview url: $webviewUrl")
+            resultWebviewToShow = webview.copy(url = webviewUrl)
+          } else {
+            Log.w(TAG, "Skipped invalid or empty webview URL from skill \"$skillName\"")
+          }
         }
         Log.d(TAG, "Result: ${resultJson.result}")
         mapOf("result" to (resultJson.result ?: ""), "status" to "succeeded")

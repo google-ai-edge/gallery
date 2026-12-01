@@ -16,8 +16,15 @@
 
 package com.google.ai.edge.gallery.skills
 
+import android.net.Uri
+import android.util.Log
 import com.google.ai.edge.gallery.common.LOCAL_URL_BASE
 import com.google.ai.edge.gallery.proto.Skill
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
+
+private const val TAG = "AGSkillExtensions"
+private const val MAX_PERCENT_DECODE_PASSES = 5
 
 const val SKILL_INSTRUCTIONS_TEMPLATE = "---\nname: %s\ndescription: %s\n---\n\n%s"
 
@@ -37,31 +44,136 @@ fun List<Skill>.formatAvailableSkills(): String {
   }
 }
 
-fun Skill.getJsSkillUrl(scriptName: String): String? {
-  var baseUrl = ""
-  // Construct a local URL for imported skill and built-in skills.
+/**
+ * Validates and lexically normalizes a relative path within a skill directory (such as `scriptName`
+ * under `scripts/` or an asset path under `assets/`).
+ *
+ * Rejects empty/blank paths, absolute paths, dot segments (`.` / `..`), backslashes, URL query,
+ * fragment, or scheme delimiters (`?`, `#`, `:`), control characters, and percent-encoded
+ * equivalents (including multi-encoded payloads) without issuing blocking filesystem I/O. Returns a
+ * `/`-separated URL-encoded relative path, or `null` if invalid.
+ */
+private fun sanitizeRelativeSkillPath(rawPath: String): String? {
+  val trimmed = rawPath.trim()
+  if (trimmed.isEmpty()) return null
+
+  var current = trimmed
+  for (pass in 0..MAX_PERCENT_DECODE_PASSES) {
+    if (!hasSafeRelativePathStructure(current)) {
+      return null
+    }
+    if ('%' !in current) {
+      break
+    }
+    if (pass == MAX_PERCENT_DECODE_PASSES) {
+      return null
+    }
+    current = decodePercentStrict(current) ?: return null
+  }
+
+  return current.split('/').joinToString("/") { segment -> Uri.encode(segment) }
+}
+
+private fun hasSafeRelativePathStructure(path: String): Boolean {
+  if (path.isEmpty() || path.startsWith("/") || path.endsWith("/")) return false
+  for (ch in path) {
+    if (ch.code < 0x20 || ch.code == 0x7F || ch == '\\' || ch == '?' || ch == '#' || ch == ':') {
+      return false
+    }
+  }
+  val segments = path.split('/')
+  return segments.isNotEmpty() && segments.none { it.isEmpty() || it == "." || it == ".." }
+}
+
+/**
+ * Decodes RFC 3986 `%XX` sequences without converting `+` to space. Returns `null` on malformed
+ * percent escapes.
+ */
+private fun decodePercentStrict(input: String): String? {
+  val out = ByteArrayOutputStream(input.length)
+  var i = 0
+  while (i < input.length) {
+    val ch = input[i]
+    if (ch == '%') {
+      if (i + 2 >= input.length) return null
+      val hi = Character.digit(input[i + 1], 16)
+      val lo = Character.digit(input[i + 2], 16)
+      if (hi == -1 || lo == -1) return null
+      out.write((hi shl 4) or lo)
+      i += 3
+    } else {
+      val bytes = ch.toString().toByteArray(StandardCharsets.UTF_8)
+      out.write(bytes)
+      i++
+    }
+  }
+  return out.toString(StandardCharsets.UTF_8.name())
+}
+
+private fun Skill.resolveBaseUrl(): String? {
   if (importDirName.isNotEmpty()) {
-    baseUrl = "$LOCAL_URL_BASE/$importDirName"
+    val safeImportDir = sanitizeRelativeSkillPath(importDirName) ?: return null
+    return "$LOCAL_URL_BASE/$safeImportDir"
   }
-  // Use skill.skillUrl if set.
-  else if (skillUrl.isNotEmpty()) {
-    baseUrl = skillUrl
+  if (skillUrl.isNotEmpty()) {
+    return skillUrl.trimEnd('/')
   }
-  if (baseUrl.isEmpty()) return null
-  return "$baseUrl/scripts/$scriptName"
+  return null
+}
+
+fun Skill.getJsSkillUrl(scriptName: String): String? {
+  val safeScriptPath = sanitizeRelativeSkillPath(scriptName)
+  if (safeScriptPath == null) {
+    Log.w(TAG, "Rejected unsafe skill scriptName for skill \"$name\"")
+    return null
+  }
+  val baseUrl = resolveBaseUrl() ?: return null
+  return "$baseUrl/scripts/$safeScriptPath"
 }
 
 fun Skill.getJsSkillWebviewUrl(url: String): String {
-  if (url.startsWith("http")) return url
-  var baseUrl = ""
-  // Construct a local URL for imported skill.
-  if (importDirName.isNotEmpty()) {
-    baseUrl = "$LOCAL_URL_BASE/$importDirName"
+  val trimmedUrl = url.trim()
+  if (
+    trimmedUrl.startsWith("http://", ignoreCase = true) ||
+      trimmedUrl.startsWith("https://", ignoreCase = true)
+  ) {
+    if (trimmedUrl.any { ch -> ch == '\\' || ch.code < 0x20 || ch.code == 0x7F }) {
+      Log.w(TAG, "Rejected webview URL with backslash or control character for skill \"$name\"")
+      return ""
+    }
+    val localHost = Uri.parse(LOCAL_URL_BASE).host
+    val parsedUri = Uri.parse(trimmedUrl)
+    if (parsedUri.userInfo != null || parsedUri.host.isNullOrEmpty()) {
+      Log.w(TAG, "Rejected malformed or user-info webview URL for skill \"$name\"")
+      return ""
+    }
+    if (parsedUri.host?.equals(localHost, ignoreCase = true) == true) {
+      val safeImportDir =
+        if (importDirName.isNotEmpty()) sanitizeRelativeSkillPath(importDirName) else null
+      val decodedPath = parsedUri.path?.removePrefix("/") ?: ""
+      val safePath = sanitizeRelativeSkillPath(decodedPath)
+      if (safeImportDir == null || safePath == null || !safePath.startsWith("$safeImportDir/")) {
+        Log.w(TAG, "Rejected cross-skill local webview URL for skill \"$name\"")
+        return ""
+      }
+    }
+    return trimmedUrl
   }
-  // Use skill.skillUrl if set.
-  else if (skillUrl.isNotEmpty()) {
-    baseUrl = skillUrl
+  val suffixStart = trimmedUrl.indexOfFirst { it == '?' || it == '#' }
+  val relativePart = if (suffixStart >= 0) trimmedUrl.substring(0, suffixStart) else trimmedUrl
+  val suffix = if (suffixStart >= 0) trimmedUrl.substring(suffixStart) else ""
+  val safeAssetPath = sanitizeRelativeSkillPath(relativePart)
+  if (safeAssetPath == null) {
+    Log.w(TAG, "Rejected unsafe skill webview asset path for skill \"$name\"")
+    return ""
   }
-  if (baseUrl.isEmpty()) return url
-  return "$baseUrl/assets/$url"
+  if (importDirName.isEmpty() && skillUrl.isEmpty()) {
+    return trimmedUrl
+  }
+  val baseUrl = resolveBaseUrl()
+  if (baseUrl == null) {
+    Log.w(TAG, "Rejected webview URL for skill \"$name\" with invalid importDirName")
+    return ""
+  }
+  return "$baseUrl/assets/$safeAssetPath$suffix"
 }
