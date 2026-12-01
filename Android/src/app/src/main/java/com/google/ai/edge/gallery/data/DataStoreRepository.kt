@@ -81,6 +81,12 @@ interface DataStoreRepository {
 
   fun readImportedModels(): List<ImportedModel>
 
+  /**
+   * Atomically updates the persisted [fileSize] of any imported model matching [fileName] whose
+   * stored size is still unknown (`<= 0`).
+   */
+  suspend fun updateImportedModelFileSize(fileName: String, fileSize: Long) {}
+
   fun isTosAccepted(): Boolean
 
   fun acceptTos()
@@ -304,6 +310,27 @@ class DefaultDataStoreRepository(
     return runBlocking {
       val settings = dataStore.data.first()
       settings.importedModelList
+    }
+  }
+
+  override suspend fun updateImportedModelFileSize(fileName: String, fileSize: Long) {
+    if (fileSize <= 0L) return
+    dataStore.updateData { settings ->
+      var changed = false
+      val updated =
+        settings.importedModelList.map { entry ->
+          if (entry.fileName == fileName && entry.fileSize <= 0L) {
+            changed = true
+            entry.toBuilder().setFileSize(fileSize).build()
+          } else {
+            entry
+          }
+        }
+      if (changed) {
+        settings.toBuilder().clearImportedModel().addAllImportedModel(updated).build()
+      } else {
+        settings
+      }
     }
   }
 

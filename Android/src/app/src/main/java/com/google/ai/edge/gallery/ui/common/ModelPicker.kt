@@ -130,7 +130,7 @@ fun ModelPicker(
               )
               Text(
                 if (model.downloadInfo.localRelativeDirPathOverride.isEmpty()) {
-                  model.downloadInfo.sizeInBytes.humanReadableSize()
+                  model.downloadInfo.effectiveSizeInBytes.humanReadableSize()
                 } else {
                   "{ext_file_dir}/${model.downloadInfo.localRelativeDirPathOverride}"
                 },

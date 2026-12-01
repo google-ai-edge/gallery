@@ -120,8 +120,21 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
     val extraDataFileUrls = inputData.getString(KEY_MODEL_EXTRA_DATA_URLS)?.split(",") ?: listOf()
     val extraDataFileNames =
       inputData.getString(KEY_MODEL_EXTRA_DATA_DOWNLOAD_FILE_NAMES)?.split(",") ?: listOf()
-    val totalBytes = inputData.getLong(KEY_MODEL_TOTAL_BYTES, 0L)
+    val initialTotalBytes = inputData.getLong(KEY_MODEL_TOTAL_BYTES, 0L)
+    var totalBytes = initialTotalBytes
+    var discoveredMainModelBytes = 0L
     val accessToken = inputData.getString(KEY_MODEL_DOWNLOAD_ACCESS_TOKEN)
+
+    fun recordDiscoveredMainModelBytes(bytes: Long) {
+      if (
+        initialTotalBytes <= 0L &&
+          discoveredMainModelBytes <= 0L &&
+          bytes in 1L..MAX_PLAUSIBLE_MODEL_BYTES
+      ) {
+        discoveredMainModelBytes = bytes
+        totalBytes = bytes
+      }
+    }
 
     return withContext(Dispatchers.IO) {
       if (!isExtraDataOnly && (fileUrl == null || fileName == null)) {
@@ -238,6 +251,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
             val outputTmpFile = tmpFileOf(file)
             currentTmpFile = outputTmpFile
             val originalFile = File(outputDir, file.fileName)
+            val isMainModelFile = !isExtraDataOnly && file.fileName == fileName
             val shouldUnzip =
               (file.fileName == fileName && isZip) ||
                 file.fileName.endsWith(".zip", ignoreCase = true)
@@ -262,7 +276,11 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
               )
             ) {
               Log.d(TAG, "File '${originalFile.name}' was already downloaded. Skipping it")
-              downloadedBytes += originalFile.length()
+              val existingLength = originalFile.length()
+              if (isMainModelFile) {
+                recordDiscoveredMainModelBytes(existingLength)
+              }
+              downloadedBytes += existingLength
             } else {
               val authorization =
                 authorizationHeaderValue(accessToken = accessToken, url = file.url)
@@ -348,6 +366,15 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
                 if (!append) {
                   Log.d(TAG, "Download starts from beginning.")
                 }
+                if (isMainModelFile) {
+                  discoveredFileTotalBytes(
+                      responseCode = connection.responseCode,
+                      contentRange = connection.getHeaderField("Content-Range"),
+                      contentLength = connection.contentLengthLong,
+                      contentEncoding = connection.getHeaderField("Content-Encoding"),
+                    )
+                    ?.let(::recordDiscoveredMainModelBytes)
+                }
                 downloadedBytes = fileStartBytes + if (append) partialBytes else 0L
                 // Only reopen a slow connection when the server resumes downloads, as a server that
                 // ignores the range would send the file again.
@@ -391,6 +418,9 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
                   "Failed to rename '${outputTmpFile.name}' to '${originalFile.name}'"
                 )
               }
+              if (isMainModelFile) {
+                recordDiscoveredMainModelBytes(originalFile.length())
+              }
               Log.d(TAG, "Download done")
             }
 
@@ -426,7 +456,13 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
               )
             }
           }
-          Result.success()
+          if (initialTotalBytes <= 0L && discoveredMainModelBytes > 0L) {
+            Result.success(
+              Data.Builder().putLong(KEY_MODEL_TOTAL_BYTES, discoveredMainModelBytes).build()
+            )
+          } else {
+            Result.success()
+          }
         } catch (e: IOException) {
           Log.e(TAG, e.message, e)
           if (isOutOfStorage(e)) {
@@ -643,6 +679,24 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
     @VisibleForTesting
     fun resumeAction(responseCode: Int, contentRange: String?, partialBytes: Long): ResumeAction =
       determineResumeAction(responseCode, contentRange, partialBytes)
+
+    /**
+     * Returns the full uncompressed file size from a download response, or `null` when unavailable,
+     * compressed, partial with unknown total, or implausible.
+     */
+    @VisibleForTesting
+    fun discoveredTotalBytes(
+      responseCode: Int,
+      contentRange: String?,
+      contentLength: Long,
+      contentEncoding: String?,
+    ): Long? =
+      discoveredFileTotalBytes(
+        responseCode = responseCode,
+        contentRange = contentRange,
+        contentLength = contentLength,
+        contentEncoding = contentEncoding,
+      )
 
     /**
      * Returns the `Authorization` header value for downloading [url], or `null` if no header should

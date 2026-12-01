@@ -17,6 +17,7 @@
 package com.google.ai.edge.gallery.data
 
 import android.content.Context
+import java.util.concurrent.atomic.AtomicLong
 
 /** Download and storage metadata for model files. */
 data class ModelDownloadInfo(
@@ -125,12 +126,38 @@ data class ModelDownloadInfo(
   var accessToken: String? = null
 
   /**
+   * Runtime-discovered main model file size when [sizeInBytes] was initially unknown (`<= 0`).
+   *
+   * Declared in the class body so recording a discovered size preserves [equals]/[hashCode] and
+   * [Model] identity (including initialization state).
+   */
+  private val discoveredSizeInBytes = AtomicLong(0L)
+
+  /**
+   * Effective main model file size in bytes: [sizeInBytes] when statically known (`> 0`), otherwise
+   * the runtime-discovered size (or `0L` if still unknown).
+   */
+  val effectiveSizeInBytes: Long
+    get() = if (sizeInBytes > 0L) sizeInBytes else discoveredSizeInBytes.get()
+
+  /**
+   * Records a runtime-discovered main model file size once when initially unknown (`<= 0`).
+   *
+   * @return `true` if the size transitioned from unknown to [bytes], `false` if [bytes] is not
+   *   positive or a size was already known.
+   */
+  fun updateDiscoveredSize(bytes: Long): Boolean {
+    if (bytes <= 0L || sizeInBytes > 0L) return false
+    return discoveredSizeInBytes.compareAndSet(0L, bytes)
+  }
+
+  /**
    * The total size in bytes for this model.
    *
-   * It is calculated as `sizeInBytes + sumOf(extraDataFiles.sizeInBytes)`.
+   * It is calculated as `effectiveSizeInBytes + sumOf(extraDataFiles.sizeInBytes)`.
    */
   val totalBytes: Long
-    get() = sizeInBytes + extraDataFiles.sumOf { it.sizeInBytes }
+    get() = effectiveSizeInBytes + extraDataFiles.sumOf { it.sizeInBytes }
 
   fun getExtraDataFile(name: String): ModelDataFile? {
     return extraDataFiles.find { it.name == name }

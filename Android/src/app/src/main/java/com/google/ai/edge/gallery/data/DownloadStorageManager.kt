@@ -79,10 +79,10 @@ class DownloadStorageManager(
       if (includeExtraDataFiles) model.downloadInfo.extraDataFiles(taskId) else emptyList()
     val fileNames =
       listOf(model.downloadInfo.downloadFileName) + extraFiles.map { it.downloadFileName }
-    val totalBytes = model.downloadInfo.sizeInBytes + extraFiles.sumOf { it.sizeInBytes }
+    val totalBytes = model.downloadInfo.effectiveSizeInBytes + extraFiles.sumOf { it.sizeInBytes }
     val zipBytes =
       (if (model.downloadInfo.isZip || isZipFileName(model.downloadInfo.downloadFileName)) {
-        model.downloadInfo.sizeInBytes
+        model.downloadInfo.effectiveSizeInBytes
       } else {
         0L
       }) + extraFiles.filter { isZipFileName(it.downloadFileName) }.sumOf { it.sizeInBytes }
@@ -159,7 +159,7 @@ class DownloadStorageManager(
     when {
       tmpFile.exists() -> tmpFile.length()
       originalFile.isFile -> originalFile.length()
-      isUnzippedMainFileOnDisk(model, fileName) -> model.downloadInfo.sizeInBytes
+      isUnzippedMainFileOnDisk(model, fileName) -> model.downloadInfo.effectiveSizeInBytes
       isUnpackedExtraFileOnDisk(model, fileName) ->
         model.downloadInfo.extraDataFiles
           .firstOrNull { it.downloadFileName == fileName }

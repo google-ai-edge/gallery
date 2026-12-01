@@ -1740,6 +1740,29 @@ constructor(
       }
     }
 
+    if (curModel.downloadInfo.imported) {
+      if (status.totalBytes > 0L) {
+        recordDiscoveredImportedModelSize(
+          modelName = curModel.name,
+          discoveredBytes = status.totalBytes,
+        )
+      } else if (
+        status.status == ModelDownloadStatusType.SUCCEEDED &&
+          hasUnknownImportedModelSize(curModel.name)
+      ) {
+        val modelPath = curModel.getPath(context = context)
+        viewModelScope.launch {
+          val onDiskBytes = withContext(ioDispatcher) { File(modelPath).length() }
+          if (onDiskBytes > 0L) {
+            recordDiscoveredImportedModelSize(
+              modelName = curModel.name,
+              discoveredBytes = onDiskBytes,
+            )
+          }
+        }
+      }
+    }
+
     var isProgressUpdate = false
     _uiState.update { currentState ->
       isProgressUpdate =
@@ -1755,6 +1778,57 @@ constructor(
     // doesn't change the TTS settings.
     if (!isProgressUpdate) {
       refreshTtsSettingsUiState()
+    }
+  }
+
+  private fun Model.hasUnknownImportedSize(modelName: String): Boolean =
+    name == modelName && downloadInfo.imported && downloadInfo.effectiveSizeInBytes <= 0L
+
+  private fun hasUnknownImportedModelSize(modelName: String): Boolean {
+    val state = _uiState.value
+    return state.tasks.any { task -> task.models.any { it.hasUnknownImportedSize(modelName) } } ||
+      state.selectedModel.hasUnknownImportedSize(modelName)
+  }
+
+  /**
+   * Records a discovered byte size for an imported model whose initial size was unknown (`<= 0`),
+   * updating existing [Model] instances in place so object identity and initialization state are
+   * preserved, then persisting atomically to [DataStoreRepository].
+   */
+  private fun recordDiscoveredImportedModelSize(modelName: String, discoveredBytes: Long) {
+    if (discoveredBytes <= 0L) return
+    val currentState = _uiState.value
+    var updatedAnyModel = false
+    for (task in currentState.tasks) {
+      var taskChanged = false
+      for (candidate in task.models) {
+        if (
+          candidate.hasUnknownImportedSize(modelName) &&
+            candidate.downloadInfo.updateDiscoveredSize(discoveredBytes)
+        ) {
+          taskChanged = true
+          updatedAnyModel = true
+        }
+      }
+      if (taskChanged) {
+        task.updateTrigger.value = System.currentTimeMillis()
+      }
+    }
+
+    if (
+      currentState.selectedModel.hasUnknownImportedSize(modelName) &&
+        currentState.selectedModel.downloadInfo.updateDiscoveredSize(discoveredBytes)
+    ) {
+      updatedAnyModel = true
+    }
+
+    if (!updatedAnyModel) return
+    _uiState.update { it.copy(modelImportingUpdateTrigger = System.currentTimeMillis()) }
+    viewModelScope.launch(ioDispatcher) {
+      dataStoreRepository.updateImportedModelFileSize(
+        fileName = modelName,
+        fileSize = discoveredBytes,
+      )
     }
   }
 

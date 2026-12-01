@@ -190,7 +190,7 @@ class DefaultDownloadRepository(
     val builder = Data.Builder()
     val extraFiles =
       if (includeExtraDataFiles) model.downloadInfo.extraDataFiles(task?.id) else emptyList()
-    val totalBytes = model.downloadInfo.sizeInBytes + extraFiles.sumOf { it.sizeInBytes }
+    val totalBytes = model.downloadInfo.effectiveSizeInBytes + extraFiles.sumOf { it.sizeInBytes }
     val inputDataBuilder =
       builder
         .putString(KEY_MODEL_NAME, model.name)
@@ -582,7 +582,12 @@ class DefaultDownloadRepository(
             }
 
             WorkInfo.State.SUCCEEDED -> {
-              val finalStatus = ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED)
+              val reportedTotalBytes = workInfo.outputData.getLong(KEY_MODEL_TOTAL_BYTES, 0L)
+              val finalStatus =
+                ModelDownloadStatus(
+                  status = ModelDownloadStatusType.SUCCEEDED,
+                  totalBytes = reportedTotalBytes,
+                )
               endObserving(finalStatus)
               Log.d(TAG, "worker $workerId success")
               download.report(finalStatus)

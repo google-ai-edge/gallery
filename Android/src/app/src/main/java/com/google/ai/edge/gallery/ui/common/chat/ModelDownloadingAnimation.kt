@@ -28,10 +28,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.ModelDownloadStatusType
 import com.google.ai.edge.gallery.data.Task
@@ -73,15 +75,19 @@ fun ModelDownloadingAnimation(
       when {
         // For in-progress model, show {receivedSize} / {totalSize} - {rate} - {remainingTime}
         inProgress || isPartiallyDownloaded -> {
-          var totalSize = curDownloadStatus.totalBytes
-          if (totalSize == 0L) {
-            totalSize = model.downloadInfo.totalBytes
-          }
+          val totalSize =
+            curDownloadStatus.totalBytes.takeIf { it > 0L } ?: model.downloadInfo.totalBytes
+          val receivedLabel =
+            curDownloadStatus.receivedBytes.humanReadableSize(extraDecimalForGbAndAbove = true)
           sizeLabel =
-            "${curDownloadStatus.receivedBytes.humanReadableSize(extraDecimalForGbAndAbove = true)} of ${totalSize.humanReadableSize()}"
+            if (totalSize > 0L) {
+              "$receivedLabel of ${totalSize.humanReadableSize()}"
+            } else {
+              stringResource(R.string.model_download_unknown_total_status, receivedLabel)
+            }
           if (curDownloadStatus.bytesPerSecond > 0) {
             sizeLabel = "$sizeLabel · ${curDownloadStatus.bytesPerSecond.humanReadableSize()} / s"
-            if (curDownloadStatus.remainingMs >= 0) {
+            if (totalSize > 0L && curDownloadStatus.remainingMs >= 0) {
               sizeLabel =
                 "$sizeLabel · ${curDownloadStatus.remainingMs.formatToHourMinSecond()} left"
             }

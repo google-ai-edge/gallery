@@ -462,6 +462,57 @@ private const val CONTENT_RANGE_BYTES_PREFIX = "bytes "
 private const val CONTENT_RANGE_UNSATISFIED_PREFIX = "bytes */"
 
 /**
+ * Upper bound on untrusted HTTP length headers (1 TB) so malformed responses cannot overflow
+ * accumulators or falsely exhaust storage checks.
+ */
+internal const val MAX_PLAUSIBLE_MODEL_BYTES = 1_000_000_000_000L
+
+/**
+ * Returns the full uncompressed file size reported by a download HTTP response, or `null` when
+ * headers are missing, compressed (`Content-Encoding` other than `identity`), partial with an
+ * unknown total (`Content-Range: bytes ...` + `/ *`), or outside `1..MAX_PLAUSIBLE_MODEL_BYTES`.
+ */
+internal fun discoveredFileTotalBytes(
+  responseCode: Int,
+  contentRange: String?,
+  contentLength: Long,
+  contentEncoding: String?,
+): Long? {
+  val normalizedEncoding = contentEncoding?.trim()
+  if (
+    !normalizedEncoding.isNullOrEmpty() && !normalizedEncoding.equals("identity", ignoreCase = true)
+  ) {
+    return null
+  }
+  val total =
+    when (responseCode) {
+      HttpURLConnection.HTTP_PARTIAL -> parsePartialContentRangeTotal(contentRange)
+      HttpURLConnection.HTTP_OK -> contentLength.takeIf { it > 0L }
+      else -> null
+    }
+  return total?.takeIf { it in 1L..MAX_PLAUSIBLE_MODEL_BYTES }
+}
+
+/**
+ * Parses `<total>` from `Content-Range: bytes <start>-<end>/<total>`, returning `null` when
+ * missing, malformed, or unknown (`*`).
+ */
+private fun parsePartialContentRangeTotal(contentRange: String?): Long? {
+  val trimmed = contentRange?.trim() ?: return null
+  if (!trimmed.startsWith(CONTENT_RANGE_BYTES_PREFIX, ignoreCase = true)) {
+    return null
+  }
+  val body = trimmed.drop(CONTENT_RANGE_BYTES_PREFIX.length)
+  val slashIndex = body.indexOf('/')
+  if (slashIndex < 0) return null
+  val rangePart = body.substring(0, slashIndex).trim()
+  if (!rangePart.contains('-')) return null
+  val totalPart = body.substring(slashIndex + 1).trim()
+  if (totalPart.isEmpty() || totalPart == "*") return null
+  return totalPart.toLongOrNull()?.takeIf { it > 0L }
+}
+
+/**
  * Returns how to write the response to a download request into the file's partial `.tmp` file.
  *
  * @param responseCode The HTTP status code of the response.

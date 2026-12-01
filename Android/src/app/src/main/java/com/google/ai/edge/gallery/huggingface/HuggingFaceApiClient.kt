@@ -207,10 +207,12 @@ constructor(@IoDispatcher private val ioDispatcher: CoroutineDispatcher) {
             null
           }
         } ?: return@withContext null
+      val normalizedTarget = fileName.trimStart('/')
       val matchingSibling =
-        details.siblingsList.firstOrNull {
-          it.rfilename == fileName || it.rfilename.endsWith("/$fileName")
-        }
+        details.siblingsList.firstOrNull { it.rfilename == normalizedTarget }
+          ?: details.siblingsList
+            .filter { it.rfilename.endsWith("/$normalizedTarget") }
+            .singleOrNull()
       if (matchingSibling != null && matchingSibling.size > 0L) {
         return@withContext matchingSibling.size
       }
