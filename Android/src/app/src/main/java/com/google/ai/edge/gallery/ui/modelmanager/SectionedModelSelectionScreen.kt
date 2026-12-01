@@ -163,15 +163,22 @@ fun SectionedModelSelectionScreen(
   // Handle system's edge swipe.
   BackHandler { navigateUp() }
 
-  // Run the download checks Try it asked for, one after another.
-  LaunchedEffect(uiState.gateRequest) {
-    val request = uiState.gateRequest ?: return@LaunchedEffect
+  val runDownloadGates: (ModelSelectionGateRequest) -> Unit = { request ->
     gates.runAll(
       memoryCheckModel = request.memoryCheckModel,
       modelsToDownload = request.modelsToDownload,
       onPassed = { viewModel.onGatesPassed(request) },
       onAborted = { viewModel.onGatesAborted(request) },
     )
+  }
+
+  // Run the download checks Try it asked for, one after another.
+  LaunchedEffect(uiState.gateRequest) {
+    val request = uiState.gateRequest
+    if (request == null) {
+      return@LaunchedEffect
+    }
+    runDownloadGates(request)
   }
 
   // When Hugging Face refuses a download the user started, prompt for the missing access and retry.
