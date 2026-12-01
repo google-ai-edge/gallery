@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.OutputTransformation
 import androidx.compose.foundation.text.input.TextFieldBuffer
+import androidx.compose.foundation.text.input.insert
 import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,16 +55,96 @@ private val PILL_BORDER_WIDTH_DP = 1.dp
 private const val SKILL_SENTINEL_PREFIX = '\uE000'
 private const val SKILL_SENTINEL_SUFFIX = '\uE001'
 private const val SKILL_SENTINEL_DIGIT_BASE = 0xE010
+private const val WORD_JOINER = "\u2060"
+private const val ZERO_WIDTH_SPACE = "\u200B"
 
 internal data class SlashSkillMarkdownContent(
   val markdownText: String,
   val inlineTokens: Map<String, MarkdownInlineToken>,
 )
 
+private data class MarkerInsertion(val offset: Int, val marker: String)
+
+private data class NonBreakingSkillTransform(
+  val insertions: List<MarkerInsertion>,
+  val transformedRanges: List<IntRange>,
+)
+
+/**
+ * Computes visual `\u200B` (break before whitespace-preceded `/`) and `\u2060` (word joiner after
+ * `/` and around internal punctuation) insertions and mapped inclusive token ranges so recognized
+ * `/<skill-name>` tokens stay intact as one visual block without mutating underlying text state.
+ */
+private fun computeNonBreakingSkillTransform(
+  input: String,
+  ranges: List<IntRange>,
+): NonBreakingSkillTransform {
+  val insertions = mutableListOf<MarkerInsertion>()
+  val transformedRanges = ArrayList<IntRange>(ranges.size)
+  var lastRangeEnd = -1
+  var lastJoinerOffset = -1
+  var delta = 0
+
+  for (range in ranges) {
+    if (
+      range.first <= lastRangeEnd ||
+        range.first < 0 ||
+        range.last >= input.length ||
+        range.first > range.last
+    ) {
+      continue
+    }
+    // Insert a zero-width break opportunity before whitespace-preceded `/` so SkParagraph does not
+    // glue the preceding word and leading `/` together when wrapping lines.
+    if (
+      range.first > 0 && input[range.first - 1].isWhitespace() && input[range.first - 1] != '\n'
+    ) {
+      insertions.add(MarkerInsertion(offset = range.first, marker = ZERO_WIDTH_SPACE))
+      delta++
+    }
+    val startDelta = delta
+    for (i in range) {
+      if (!input[i].isLetterOrDigit()) {
+        if (i > range.first && lastJoinerOffset != i) {
+          insertions.add(MarkerInsertion(offset = i, marker = WORD_JOINER))
+          lastJoinerOffset = i
+          delta++
+        }
+        if (i < range.last) {
+          insertions.add(MarkerInsertion(offset = i + 1, marker = WORD_JOINER))
+          lastJoinerOffset = i + 1
+          delta++
+        }
+      }
+    }
+    transformedRanges.add((range.first + startDelta)..(range.last + delta))
+    lastRangeEnd = range.last
+  }
+
+  return NonBreakingSkillTransform(insertions = insertions, transformedRanges = transformedRanges)
+}
+
+private fun applyNonBreakingInsertions(input: String, insertions: List<MarkerInsertion>): String {
+  if (insertions.isEmpty()) {
+    return input
+  }
+  // NOMUTANTS(AOR): Initial StringBuilder capacity hint only; output string is unchanged.
+  return buildString(input.length + insertions.size) {
+    var cursor = 0
+    for ((offset, marker) in insertions) {
+      append(input, cursor, offset)
+      append(marker)
+      cursor = offset
+    }
+    append(input, cursor, input.length)
+  }
+}
+
 /**
  * [OutputTransformation] that styles recognized `/<skill-name>` tokens in the chat input box while
- * preserving plain-text editing, cursor positioning, and IME composition. Rounded pill backgrounds
- * are drawn separately behind the text via [drawSlashSkillPills].
+ * inserting invisible break/joiner markers visually so tokens stay on one line without mutating
+ * underlying text state. Rounded pill backgrounds are drawn separately behind the text via
+ * [drawSlashSkillPills].
  */
 data class SlashSkillOutputTransformation(
   private val skillNames: Set<String>,
@@ -71,13 +152,17 @@ data class SlashSkillOutputTransformation(
 ) : OutputTransformation {
 
   override fun TextFieldBuffer.transformOutput() {
-    val ranges =
-      SlashSkillMatcher.recognizedTokenRanges(
-        input = asCharSequence().toString(),
-        skillNames = skillNames,
-      )
+    val rawText = asCharSequence().toString()
+    val ranges = SlashSkillMatcher.recognizedTokenRanges(input = rawText, skillNames = skillNames)
+    if (ranges.isEmpty()) {
+      return
+    }
+    val transform = computeNonBreakingSkillTransform(input = rawText, ranges = ranges)
+    for ((offset, marker) in transform.insertions.asReversed()) {
+      insert(offset, marker)
+    }
     val tokenStyle = SpanStyle(color = pillTextColor, fontWeight = FontWeight.Medium)
-    for (range in ranges) {
+    for (range in transform.transformedRanges) {
       addStyle(spanStyle = tokenStyle, start = range.first, end = range.last + 1)
     }
   }
@@ -198,9 +283,20 @@ internal fun DrawScope.drawSlashSkillPills(
   pillFillColor: Color,
   pillBorderColor: Color? = null,
 ) {
-  if (recognizedRanges.isEmpty() || layout.layoutInput.text.text != input) {
+  if (recognizedRanges.isEmpty()) {
     return
   }
+  val layoutText = layout.layoutInput.text.text
+  val rangesToDraw =
+    if (layoutText == input) {
+      recognizedRanges
+    } else {
+      val transform = computeNonBreakingSkillTransform(input = input, ranges = recognizedRanges)
+      if (layoutText != applyNonBreakingInsertions(input, transform.insertions)) {
+        return
+      }
+      transform.transformedRanges
+    }
 
   val horizontalOutsetPx = PILL_HORIZONTAL_OUTSET_DP.toPx()
   val verticalInsetPx = PILL_VERTICAL_INSET_DP.toPx()
@@ -212,7 +308,7 @@ internal fun DrawScope.drawSlashSkillPills(
   val strokeCornerRadius = CornerRadius(strokeCornerRadiusPx, strokeCornerRadiusPx)
   val textLength = layout.layoutInput.text.length
 
-  for (range in recognizedRanges) {
+  for (range in rangesToDraw) {
     if (range.first < 0 || range.last >= textLength || range.first > range.last) {
       continue
     }
