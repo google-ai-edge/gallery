@@ -98,6 +98,7 @@ import com.google.ai.edge.gallery.ui.modelmanager.ModelManager
 import com.google.ai.edge.gallery.ui.modelmanager.ModelManagerViewModel
 import com.google.ai.edge.gallery.ui.modelmanager.SectionedModelSelectionScreen
 import com.google.ai.edge.gallery.ui.modelmanager.asModelSelectionHost
+import com.google.ai.edge.gallery.ui.modelmanager.candidatesFor
 import com.google.ai.edge.gallery.ui.modelmanager.isSavedModelSelectionComplete
 import com.google.ai.edge.gallery.ui.modelmanager.stopActiveVoicePreview
 import com.google.ai.edge.gallery.ui.notifications.NotificationsScreen
@@ -253,8 +254,20 @@ fun GalleryNavHost(
       },
     ) {
       pickedTask?.let {
-        val selectionConfig =
+        val rawSelectionConfig =
           modelManagerViewModel.getCustomTaskByTaskId(it.id)?.modelSelectionConfig
+        val selectionConfig = rawSelectionConfig?.let { config ->
+          val visibleSections =
+            config.sections.filter { section ->
+              section.requiredCount > 0 ||
+                candidatesFor(section, it, modelManagerUiState).isNotEmpty()
+            }
+          if (visibleSections.any { s -> s.target != ModelSelectionTarget.MAIN_MODEL }) {
+            config.copy(sections = visibleSections)
+          } else {
+            null
+          }
+        }
         if (selectionConfig != null) {
           // Tasks that need several models picked together get the sectioned selection screen.
           SectionedModelSelectionScreen(
