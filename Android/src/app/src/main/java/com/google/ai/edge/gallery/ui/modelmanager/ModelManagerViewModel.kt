@@ -32,6 +32,7 @@ import com.google.ai.edge.gallery.common.ProjectConfig
 import com.google.ai.edge.gallery.common.SystemPromptHelper
 import com.google.ai.edge.gallery.common.getJsonResponse
 import com.google.ai.edge.gallery.common.getModelStorageDir
+import com.google.ai.edge.gallery.common.resolveEffectiveSoc
 import com.google.ai.edge.gallery.customtasks.common.CustomTask
 import com.google.ai.edge.gallery.data.Accelerator
 import com.google.ai.edge.gallery.data.BackendSpec
@@ -2481,6 +2482,7 @@ constructor(
         )
         val curTasks = getActiveCustomTasks().map { it.task }
         val nameToModel = mutableMapOf<String, Model>()
+        val effectiveSoc = resolveEffectiveSoc(context = context, fallbackSoc = SOC)
         for (allowedModel in modelAllowlist.models) {
           if (allowedModel.disabled == true) {
             continue
@@ -2503,16 +2505,16 @@ constructor(
           val acceleratorList = accelerators.split(",").map { it.trim() }.filter { it.isNotEmpty() }
           if (acceleratorList.size == 1 && acceleratorList[0] == "npu") {
             val socToModelFiles = allowedModel.socToModelFiles
-            if (socToModelFiles != null && SOC !in socToModelFiles) {
+            if (socToModelFiles != null && effectiveSoc !in socToModelFiles) {
               Log.d(
                 TAG,
-                "Ignoring model '${allowedModel.name}' because it's NPU-only and not supported on SOC: $SOC",
+                "Ignoring model '${allowedModel.name}' because it's NPU-only and not supported on SOC: $effectiveSoc",
               )
               continue
             }
           }
 
-          val model = allowedModel.toModel() ?: continue
+          val model = allowedModel.toModel(soc = effectiveSoc) ?: continue
 
           if (model.isSupplementary) {
             if (!shouldIncludeSupplementaryAllowlistModel(model)) {

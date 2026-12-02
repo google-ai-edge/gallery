@@ -246,7 +246,7 @@ internal fun supportedLanguagesForCandidate(
 }
 
 /** Returns the models [section] offers, in display order. */
-internal fun candidatesFor(
+fun candidatesFor(
   section: ModelSelectionSection,
   task: Task,
   modelManagerUiState: ModelManagerUiState,
@@ -600,12 +600,40 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
         launchPhase = ModelSelectionLaunchPhase.IDLE
       }
     }
+    // In an optional section, tapping the selected model unselects it.
+    if (previousName == model.name && section.requiredCount == 0) {
+      if (previousName in startedDownloads) {
+        val previousStatus = modelManagerUiState.modelDownloadStatus[previousName]?.status
+        if (previousStatus != ModelDownloadStatusType.SUCCEEDED) {
+          Log.d(TAG, "Cancelling the download of unselected optional model '$previousName'")
+          currentBinding.host.cancelDownloadModel(model)
+        }
+        startedDownloads = startedDownloads - previousName
+      }
+      if (launchPhase != ModelSelectionLaunchPhase.IDLE) {
+        launchJob?.cancel()
+        launchPhase = ModelSelectionLaunchPhase.IDLE
+      }
+      update(
+        current.copy(
+          selections = current.selections - sectionId,
+          launchPhase = launchPhase,
+          gateRequest =
+            if (launchPhase == ModelSelectionLaunchPhase.IDLE) null else current.gateRequest,
+          startedDownloads =
+            if (launchPhase == ModelSelectionLaunchPhase.IDLE) emptySet() else startedDownloads,
+        )
+      )
+      return
+    }
     val selections = current.selections + (sectionId to model.name)
-    val sectionIds = currentBinding.config.sections.map { it.id }
-    val index = sectionIds.indexOf(sectionId)
-    // Look for the next section without a selection, wrapping around.
+    val sections = currentBinding.config.sections
+    val index = sections.indexOfFirst { it.id == sectionId }
+    // Look for the next required section without a selection, wrapping around.
     val nextSectionId =
-      (sectionIds.drop(index + 1) + sectionIds.take(index)).firstOrNull { it !in selections }
+      (sections.drop(index + 1) + sections.take(index))
+        .firstOrNull { it.requiredCount > 0 && it.id !in selections }
+        ?.id
     // The answered section stays open, so the user can still compare its models.
     val expandedSectionIds = current.expandedSectionIds + listOfNotNull(nextSectionId)
     update(
@@ -927,12 +955,15 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
     val uiState = buildUiState(currentBinding, modelManagerUiState, selectionState)
     val selected = uiState.sections.map { it.section to it.selectedModel }
     val statuses = modelManagerUiState.modelDownloadStatus
-    val hasFailedModel = selected.any { (_, model) ->
-      model == null ||
+    val hasFailedModel = selected.any { (section, model) ->
+      if (model == null) {
+        section.requiredCount > 0
+      } else {
         statuses[model.name]?.status == ModelDownloadStatusType.FAILED ||
-        // The download paused, e.g. because the connection broke. The user resumes it.
-        statuses[model.name]?.isPaused(model) == true ||
-        statuses[model.name]?.authError != null
+          // The download paused, e.g. because the connection broke. The user resumes it.
+          statuses[model.name]?.isPaused(model) == true ||
+          statuses[model.name]?.authError != null
+      }
     }
     if (hasFailedModel) {
       // A selected model can no longer be used, for example because its download failed.
@@ -944,7 +975,11 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
       )
       return
     }
-    if (selected.any { statuses[it.second?.name]?.status != ModelDownloadStatusType.SUCCEEDED }) {
+    if (
+      selected.any { (_, model) ->
+        model != null && statuses[model.name]?.status != ModelDownloadStatusType.SUCCEEDED
+      }
+    ) {
       return
     }
     update(selectionState.copy(launchPhase = ModelSelectionLaunchPhase.CHECKING))
@@ -974,14 +1009,17 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
       }
       var mainModel: Model? = null
       for ((section, model) in selected) {
-        if (model == null) continue
         when (section.target) {
           ModelSelectionTarget.MAIN_MODEL -> {
+            if (model == null) continue
             mainModel = model
             currentBinding.host.saveMainModel(currentBinding.task, model)
           }
           ModelSelectionTarget.ASR_MODEL,
-          ModelSelectionTarget.TTS_MODEL -> currentBinding.host.saveSelection(section.target, model)
+          ModelSelectionTarget.TTS_MODEL -> {
+            if (model == null) continue
+            currentBinding.host.saveSelection(section.target, model)
+          }
         }
       }
       update(
@@ -1146,6 +1184,12 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
   }
 
   private fun persist(selectionState: SelectionState) {
+    val activeKeys = selectionState.selections.keys.map { KEY_SELECTION_PREFIX + it }.toSet()
+    for (existingKey in savedStateHandle.keys().filter { it.startsWith(KEY_SELECTION_PREFIX) }) {
+      if (existingKey !in activeKeys) {
+        savedStateHandle.remove<String>(existingKey)
+      }
+    }
     for ((sectionId, modelName) in selectionState.selections) {
       savedStateHandle[KEY_SELECTION_PREFIX + sectionId] = modelName
     }
