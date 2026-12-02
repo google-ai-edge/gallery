@@ -70,8 +70,11 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
 import com.google.ai.edge.gallery.GalleryEvent
+import com.google.ai.edge.gallery.analytics.DeepLinkAnalytics
+import com.google.ai.edge.gallery.analytics.GalleryAnalyticsLogger
 import com.google.ai.edge.gallery.customtasks.common.CustomTaskData
 import com.google.ai.edge.gallery.customtasks.common.CustomTaskDataForBuiltinTask
+import com.google.ai.edge.gallery.data.DeepLinkSource
 import com.google.ai.edge.gallery.data.GalleryDeepLink
 import com.google.ai.edge.gallery.data.GalleryDeepLinkTarget
 import com.google.ai.edge.gallery.data.Model
@@ -113,6 +116,7 @@ private const val ARG_IMPORT_REPO_TASK = "import_repo_task"
 private const val ARG_IMPORT_REPO_QUERY = "import_repo_query"
 private const val ARG_FOCUS_MODEL = "focus_model"
 private const val ARG_OPEN_TRY_IT = "open_try_it"
+private const val ARG_DEEP_LINK_SOURCE = "deep_link_source"
 private const val ROUTE_NOTIFICATIONS = "notifications"
 private const val ENTER_ANIMATION_DURATION_MS = 500
 private val ENTER_ANIMATION_EASING = EaseOutExpo
@@ -453,7 +457,7 @@ fun GalleryNavHost(
     // Global model manager page.
     composable(
       route =
-        "$ROUTE_MODEL_MANAGER?$ARG_IMPORT_URL={$ARG_IMPORT_URL}&$ARG_IMPORT_REPO_ID={$ARG_IMPORT_REPO_ID}&$ARG_IMPORT_REPO_TASK={$ARG_IMPORT_REPO_TASK}&$ARG_IMPORT_REPO_QUERY={$ARG_IMPORT_REPO_QUERY}&$ARG_FOCUS_MODEL={$ARG_FOCUS_MODEL}&$ARG_OPEN_TRY_IT={$ARG_OPEN_TRY_IT}",
+        "$ROUTE_MODEL_MANAGER?$ARG_IMPORT_URL={$ARG_IMPORT_URL}&$ARG_IMPORT_REPO_ID={$ARG_IMPORT_REPO_ID}&$ARG_IMPORT_REPO_TASK={$ARG_IMPORT_REPO_TASK}&$ARG_IMPORT_REPO_QUERY={$ARG_IMPORT_REPO_QUERY}&$ARG_FOCUS_MODEL={$ARG_FOCUS_MODEL}&$ARG_OPEN_TRY_IT={$ARG_OPEN_TRY_IT}&$ARG_DEEP_LINK_SOURCE={$ARG_DEEP_LINK_SOURCE}",
       arguments =
         listOf(
           navArgument(ARG_IMPORT_URL) {
@@ -481,6 +485,11 @@ fun GalleryNavHost(
             defaultValue = null
           },
           navArgument(ARG_OPEN_TRY_IT) { defaultValue = false },
+          navArgument(ARG_DEEP_LINK_SOURCE) {
+            type = NavType.StringType
+            nullable = true
+            defaultValue = null
+          },
         ),
       enterTransition = {
         if (
@@ -509,17 +518,25 @@ fun GalleryNavHost(
       val importRepoQuery = backStackEntry.arguments?.getString(ARG_IMPORT_REPO_QUERY)
       val focusModelName = backStackEntry.arguments?.getString(ARG_FOCUS_MODEL)
       val openTryIt = backStackEntry.arguments?.getBoolean(ARG_OPEN_TRY_IT) ?: false
+      val deepLinkSource =
+        DeepLinkSource.fromParamValue(backStackEntry.arguments?.getString(ARG_DEEP_LINK_SOURCE))
       val entry =
         when {
-          !importUrl.isNullOrBlank() -> ModelManagerEntry.ImportDirectFile(importUrl)
+          !importUrl.isNullOrBlank() ->
+            ModelManagerEntry.ImportDirectFile(url = importUrl, source = deepLinkSource)
           !importRepoId.isNullOrBlank() ->
             ModelManagerEntry.ImportHuggingFaceRepo(
               modelId = importRepoId,
               requestedTaskSlug = importRepoTaskSlug?.takeIf { it.isNotBlank() },
               query = importRepoQuery?.takeIf { it.isNotEmpty() },
+              source = deepLinkSource,
             )
           !focusModelName.isNullOrBlank() ->
-            ModelManagerEntry.FocusModel(modelName = focusModelName, openTryIt = openTryIt)
+            ModelManagerEntry.FocusModel(
+              modelName = focusModelName,
+              openTryIt = openTryIt,
+              source = deepLinkSource,
+            )
           else -> ModelManagerEntry.Default
         }
       GlobalModelManager(
@@ -604,16 +621,25 @@ fun GalleryNavHost(
     if (data != null && modelManagerUiState.tasks.isNotEmpty()) {
       intent.data = null
       Log.d(TAG, "navigation link clicked: scheme=${data.scheme}, host=${data.host}")
-      when (
-        val target =
-          GalleryDeepLink.resolve(
-            uri = data,
-            models = modelManagerViewModel.getAllModels(),
-            tasks = modelManagerUiState.tasks,
-            downloadStatuses = modelManagerUiState.modelDownloadStatus,
-            supplementaryModels = modelManagerUiState.supplementaryModels,
-          )
-      ) {
+      val allModels = modelManagerViewModel.getAllModels()
+      val target =
+        GalleryDeepLink.resolve(
+          uri = data,
+          models = allModels,
+          tasks = modelManagerUiState.tasks,
+          downloadStatuses = modelManagerUiState.modelDownloadStatus,
+          supplementaryModels = modelManagerUiState.supplementaryModels,
+        )
+      GalleryAnalyticsLogger.logGalleryAnalyticsEvent(
+        DeepLinkAnalytics.fromResolution(
+          uri = data,
+          target = target,
+          models = allModels + modelManagerUiState.supplementaryModels,
+          tasks = modelManagerUiState.tasks,
+        ),
+        tag = TAG,
+      )
+      when (target) {
         is GalleryDeepLinkTarget.OpenModelManager -> {
           navController.navigate(modelManagerRoute(target.entry)) {
             popUpTo(ROUTE_HOMESCREEN) { inclusive = false }
@@ -643,7 +669,10 @@ private fun modelManagerRoute(entry: ModelManagerEntry = ModelManagerEntry.Defau
   when (entry) {
     ModelManagerEntry.Default -> ROUTE_MODEL_MANAGER
     is ModelManagerEntry.ImportDirectFile ->
-      "$ROUTE_MODEL_MANAGER?$ARG_IMPORT_URL=${Uri.encode(entry.url)}"
+      buildString {
+        append("$ROUTE_MODEL_MANAGER?$ARG_IMPORT_URL=${Uri.encode(entry.url)}")
+        entry.source?.let { append("&$ARG_DEEP_LINK_SOURCE=${Uri.encode(it.paramValue)}") }
+      }
     is ModelManagerEntry.ImportHuggingFaceRepo ->
       buildString {
         append("$ROUTE_MODEL_MANAGER?$ARG_IMPORT_REPO_ID=${Uri.encode(entry.modelId)}")
@@ -653,9 +682,15 @@ private fun modelManagerRoute(entry: ModelManagerEntry = ModelManagerEntry.Defau
         if (!entry.query.isNullOrEmpty()) {
           append("&$ARG_IMPORT_REPO_QUERY=${Uri.encode(entry.query)}")
         }
+        entry.source?.let { append("&$ARG_DEEP_LINK_SOURCE=${Uri.encode(it.paramValue)}") }
       }
     is ModelManagerEntry.FocusModel ->
-      "$ROUTE_MODEL_MANAGER?$ARG_FOCUS_MODEL=${Uri.encode(entry.modelName)}&$ARG_OPEN_TRY_IT=${entry.openTryIt}"
+      buildString {
+        append(
+          "$ROUTE_MODEL_MANAGER?$ARG_FOCUS_MODEL=${Uri.encode(entry.modelName)}&$ARG_OPEN_TRY_IT=${entry.openTryIt}"
+        )
+        entry.source?.let { append("&$ARG_DEEP_LINK_SOURCE=${Uri.encode(it.paramValue)}") }
+      }
   }
 
 private fun modelRoute(taskId: String, modelName: String, query: String? = null): String {

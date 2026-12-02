@@ -121,6 +121,7 @@ enum class GalleryEvent(val id: String) {
   AUTO_COMPACTION_ENABLE(id = "auto_compaction_enable"),
   RESOURCE_LINK_CLICK(id = "resource_link_click"),
   OSS_MODEL_IMPORT(id = "oss_model_import"),
+  DEEP_LINK_OPEN(id = "deep_link_open"),
 }
 
 const val BUTTON_CLICK_EVENT_LIVE_METRICS_TOGGLE = "live_metrics_toggle"

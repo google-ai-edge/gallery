@@ -21,26 +21,91 @@ import com.google.ai.edge.gallery.huggingface.HfUrlInfo
 import com.google.ai.edge.gallery.huggingface.extractHfUrlInfo
 import java.util.Locale
 
+/**
+ * Closed-enum origin of an incoming deep link, derived strictly from an allowlisted `?src=` query
+ * parameter or the URI scheme. Arbitrary query strings are never preserved or logged.
+ */
+enum class DeepLinkSource(val paramValue: String) {
+  HF("hf"),
+  COLAB("colab"),
+  DOCS("docs"),
+  BLOG("blog"),
+  SOCIAL("social"),
+  HTTPS("https"),
+  CUSTOM_SCHEME("custom_scheme"),
+  LEGACY_SCHEME("legacy_scheme");
+
+  /**
+   * Maps this deep-link origin to its corresponding closed-enum `oss_model_import` /
+   * `model_download` attribution source.
+   */
+  fun toImportSource(): OssModelImportLogger.Source =
+    when (this) {
+      HF -> OssModelImportLogger.Source.DEEP_LINK_HF
+      COLAB -> OssModelImportLogger.Source.DEEP_LINK_COLAB
+      DOCS -> OssModelImportLogger.Source.DEEP_LINK_DOCS
+      BLOG -> OssModelImportLogger.Source.DEEP_LINK_BLOG
+      SOCIAL -> OssModelImportLogger.Source.DEEP_LINK_SOCIAL
+      HTTPS,
+      CUSTOM_SCHEME,
+      LEGACY_SCHEME -> OssModelImportLogger.Source.DEEP_LINK
+    }
+
+  companion object {
+    private val ALLOWLISTED_QUERY_SOURCES =
+      mapOf("hf" to HF, "colab" to COLAB, "docs" to DOCS, "blog" to BLOG, "social" to SOCIAL)
+
+    /**
+     * Resolves [uri]'s origin strictly from the closed `?src=` allowlist, falling back to scheme.
+     */
+    fun fromUri(uri: Uri): DeepLinkSource {
+      if (!uri.isOpaque) {
+        val rawSrc = uri.getQueryParameter("src")?.trim()?.lowercase(Locale.ROOT)
+        if (rawSrc != null) {
+          ALLOWLISTED_QUERY_SOURCES[rawSrc]?.let {
+            return it
+          }
+        }
+      }
+      return when (uri.scheme?.lowercase(Locale.ROOT)) {
+        "https",
+        "http" -> HTTPS
+        "aiedgegallery" -> LEGACY_SCHEME
+        else -> CUSTOM_SCHEME
+      }
+    }
+
+    /** Looks up a [DeepLinkSource] by its serialized [paramValue], or `null` if unrecognized. */
+    fun fromParamValue(raw: String?): DeepLinkSource? = entries.firstOrNull { it.paramValue == raw }
+  }
+}
+
 /** Entry action for opening Global Model Manager from navigation or deep links. */
 sealed interface ModelManagerEntry {
   /** Open Global Model Manager at its default top state. */
   data object Default : ModelManagerEntry
 
   /** Open the model import configuration dialog for a direct model file [url]. */
-  data class ImportDirectFile(val url: String) : ModelManagerEntry
+  data class ImportDirectFile(val url: String, val source: DeepLinkSource? = null) :
+    ModelManagerEntry
 
   /** Fetch and open the Hugging Face model card file picker for [modelId]. */
   data class ImportHuggingFaceRepo(
     val modelId: String,
     val requestedTaskSlug: String? = null,
     val query: String? = null,
+    val source: DeepLinkSource? = null,
   ) : ModelManagerEntry
 
   /**
    * Center and highlight [modelName] in Global Model Manager, optionally presenting the "Try it
    * with ... task" selector bottom sheet immediately when [openTryIt] is `true`.
    */
-  data class FocusModel(val modelName: String, val openTryIt: Boolean = false) : ModelManagerEntry
+  data class FocusModel(
+    val modelName: String,
+    val openTryIt: Boolean = false,
+    val source: DeepLinkSource? = null,
+  ) : ModelManagerEntry
 }
 
 /** Navigation target resolved from an incoming app deep-link [Uri]. */
@@ -115,6 +180,7 @@ object GalleryDeepLink {
     compatibleFileNames: List<String>,
     requestedTaskSlug: String? = null,
     query: String? = null,
+    source: DeepLinkSource? = null,
     models: List<Model>,
     tasks: List<Task>,
     downloadStatuses: Map<String, ModelDownloadStatus>,
@@ -126,6 +192,7 @@ object GalleryDeepLink {
         rawImportUrl = fileUrl,
         requestedTaskSlug = requestedTaskSlug,
         query = query,
+        source = source,
         models = models,
         tasks = tasks,
         downloadStatuses = downloadStatuses,
@@ -153,6 +220,7 @@ object GalleryDeepLink {
     if (uri.isOpaque) return null
     val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
     val host = uri.host?.lowercase(Locale.ROOT)
+    val source = DeepLinkSource.fromUri(uri)
 
     // 1. Precise model deep links: com.google.ai.edge.gallery://model/<taskId>/<modelName>
     if (scheme in SUPPORTED_CUSTOM_SCHEMES && host == "model") {
@@ -181,6 +249,7 @@ object GalleryDeepLink {
         rawImportUrl = rawImportUrl,
         requestedTaskSlug = requestedTaskSlug,
         query = query,
+        source = source,
         models = models,
         tasks = tasks,
         downloadStatuses = downloadStatuses,
@@ -206,6 +275,20 @@ object GalleryDeepLink {
     return null
   }
 
+  /**
+   * Returns `true` when [uri] targets the canonical
+   * `https://developers.google.com/edge/gallery/open` universal deep-link launcher.
+   */
+  fun isUniversalModelOpenUri(uri: Uri): Boolean {
+    if (uri.isOpaque) return false
+    val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+    val host = uri.host?.lowercase(Locale.ROOT)
+    val path = uri.path
+    return scheme == "https" &&
+      host == "developers.google.com" &&
+      (path == "/edge/gallery/open" || path?.startsWith("/edge/gallery/open/") == true)
+  }
+
   private fun isModelManagerOrImportLink(scheme: String, host: String?, path: String?): Boolean {
     if (
       scheme in SUPPORTED_CUSTOM_SCHEMES && (host == "global_model_manager" || host == "import")
@@ -225,6 +308,7 @@ object GalleryDeepLink {
     rawImportUrl: String?,
     requestedTaskSlug: String? = null,
     query: String? = null,
+    source: DeepLinkSource? = null,
     models: List<Model>,
     tasks: List<Task>,
     downloadStatuses: Map<String, ModelDownloadStatus>,
@@ -245,9 +329,10 @@ object GalleryDeepLink {
             modelId = repoModelId,
             requestedTaskSlug = cleanTaskSlug,
             query = query,
+            source = source,
           )
         } else {
-          ModelManagerEntry.ImportDirectFile(url = trimmedUrl)
+          ModelManagerEntry.ImportDirectFile(url = trimmedUrl, source = source)
         }
       return GalleryDeepLinkTarget.OpenModelManager(entry)
     }
@@ -256,7 +341,10 @@ object GalleryDeepLink {
       findMatchingModel(canonicalTargetUrl = canonicalTargetUrl, urlInfo = urlInfo, models = models)
     if (matchedModel == null) {
       return GalleryDeepLinkTarget.OpenModelManager(
-        ModelManagerEntry.ImportDirectFile(url = urlInfo.toResolveDownloadUrl(trimmedUrl))
+        ModelManagerEntry.ImportDirectFile(
+          url = urlInfo.toResolveDownloadUrl(trimmedUrl),
+          source = source,
+        )
       )
     }
 
@@ -264,7 +352,11 @@ object GalleryDeepLink {
       downloadStatuses[matchedModel.name]?.status == ModelDownloadStatusType.SUCCEEDED
     if (!isDownloaded) {
       return GalleryDeepLinkTarget.OpenModelManager(
-        ModelManagerEntry.FocusModel(modelName = matchedModel.name, openTryIt = false)
+        ModelManagerEntry.FocusModel(
+          modelName = matchedModel.name,
+          openTryIt = false,
+          source = source,
+        )
       )
     }
 
@@ -287,7 +379,11 @@ object GalleryDeepLink {
       )
     } else {
       GalleryDeepLinkTarget.OpenModelManager(
-        ModelManagerEntry.FocusModel(modelName = matchedModel.name, openTryIt = true)
+        ModelManagerEntry.FocusModel(
+          modelName = matchedModel.name,
+          openTryIt = true,
+          source = source,
+        )
       )
     }
   }
