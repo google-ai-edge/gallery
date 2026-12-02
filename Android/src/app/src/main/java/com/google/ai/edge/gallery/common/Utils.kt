@@ -400,61 +400,169 @@ fun readFileToByteBuffer(file: File): ByteBuffer? {
 }
 
 private const val FEATURE_PIXEL_EXPERIENCE = "com.google.android.feature.PIXEL_EXPERIENCE"
+private const val FEATURE_PIXEL_2024_EXPERIENCE = "com.google.android.feature.PIXEL_2024_EXPERIENCE"
+private const val FEATURE_PIXEL_2025_MIDYEAR_EXPERIENCE =
+  "com.google.android.feature.PIXEL_2025_MIDYEAR_EXPERIENCE"
 private const val FEATURE_PIXEL_2025_EXPERIENCE = "com.google.android.feature.PIXEL_2025_EXPERIENCE"
 private const val FEATURE_PIXEL_2026_MIDYEAR_EXPERIENCE =
   "com.google.android.feature.PIXEL_2026_MIDYEAR_EXPERIENCE"
 private const val FEATURE_PIXEL_2026_EXPERIENCE = "com.google.android.feature.PIXEL_2026_EXPERIENCE"
+private const val FEATURE_PIXEL_2027_MIDYEAR_EXPERIENCE =
+  "com.google.android.feature.PIXEL_2027_MIDYEAR_EXPERIENCE"
 private const val FEATURE_PIXEL_2027_EXPERIENCE = "com.google.android.feature.PIXEL_2027_EXPERIENCE"
+
+private val ALL_PIXEL_EXPERIENCE_FEATURES =
+  listOf(
+    FEATURE_PIXEL_EXPERIENCE,
+    FEATURE_PIXEL_2024_EXPERIENCE,
+    FEATURE_PIXEL_2025_MIDYEAR_EXPERIENCE,
+    FEATURE_PIXEL_2025_EXPERIENCE,
+    FEATURE_PIXEL_2026_MIDYEAR_EXPERIENCE,
+    FEATURE_PIXEL_2026_EXPERIENCE,
+    FEATURE_PIXEL_2027_MIDYEAR_EXPERIENCE,
+    FEATURE_PIXEL_2027_EXPERIENCE,
+  )
 
 private fun hasAnyPixelExperienceFeature(context: Context): Boolean {
   val pm = context.packageManager
-  return pm.hasSystemFeature(FEATURE_PIXEL_EXPERIENCE) ||
-    pm.hasSystemFeature(FEATURE_PIXEL_2025_EXPERIENCE) ||
-    pm.hasSystemFeature(FEATURE_PIXEL_2026_MIDYEAR_EXPERIENCE) ||
-    pm.hasSystemFeature(FEATURE_PIXEL_2026_EXPERIENCE) ||
-    pm.hasSystemFeature(FEATURE_PIXEL_2027_EXPERIENCE)
+  return ALL_PIXEL_EXPERIENCE_FEATURES.any(pm::hasSystemFeature)
 }
 
-fun isPixel10(): Boolean {
-  return Build.MODEL != null && Build.MODEL.lowercase().contains("pixel 10")
-}
-
-fun isPixel11(): Boolean {
-  return Build.MODEL != null && Build.MODEL.lowercase().contains("pixel 11")
-}
-
-/** Returns true on Tensor G5 devices. */
-fun isTensorG5(context: Context? = null): Boolean {
+/**
+ * Matches a Pixel generation by checking `PIXEL_*_EXPERIENCE` system features first and falling
+ * back to `Build.MODEL` when no experience features are present (for example when [context] is
+ * null, or on emulators/AOSP builds).
+ *
+ * Experience features are preferred over `Build.MODEL` because pre-release Pixel devices often
+ * report internal codenames in `Build.MODEL` rather than marketing names, whereas Pixel system
+ * images always bake in cumulative `PIXEL_*_EXPERIENCE` flags. Each generation inherits earlier
+ * flags and adds its own, so a device matches when it has [requiredFeature] and none of
+ * [excludedFeatures].
+ */
+private fun matchesPixelGeneration(
+  context: Context?,
+  requiredFeature: String,
+  excludedFeatures: List<String>,
+  modelPredicate: (String) -> Boolean,
+): Boolean {
   if (context != null && hasAnyPixelExperienceFeature(context)) {
     val pm = context.packageManager
-    return pm.hasSystemFeature(FEATURE_PIXEL_2025_EXPERIENCE) &&
-      !pm.hasSystemFeature(FEATURE_PIXEL_2026_MIDYEAR_EXPERIENCE) &&
-      !pm.hasSystemFeature(FEATURE_PIXEL_2026_EXPERIENCE)
-  }
-  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-    if (Build.SOC_MODEL?.equals("Tensor G5", ignoreCase = true) == true) {
-      return true
-    }
+    return pm.hasSystemFeature(requiredFeature) && excludedFeatures.none(pm::hasSystemFeature)
   }
   val model = Build.MODEL?.lowercase(Locale.ROOT) ?: return false
-  return model.contains("pixel 10") && !model.contains("pixel 10a")
+  return modelPredicate(model)
 }
 
-/** Returns true on Tensor G6 devices. */
-fun isTensorG6(context: Context? = null): Boolean {
-  if (context != null && hasAnyPixelExperienceFeature(context)) {
-    val pm = context.packageManager
-    return pm.hasSystemFeature(FEATURE_PIXEL_2026_EXPERIENCE) &&
-      !pm.hasSystemFeature(FEATURE_PIXEL_2027_EXPERIENCE)
+private fun isSocModel(socModel: String): Boolean =
+  Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+    Build.SOC_MODEL.equals(socModel, ignoreCase = true)
+
+/** Returns true on Pixel 9 flagship devices (excluding Pixel 9a). */
+fun isPixel9(context: Context? = null): Boolean =
+  matchesPixelGeneration(
+    context = context,
+    requiredFeature = FEATURE_PIXEL_2024_EXPERIENCE,
+    excludedFeatures = listOf(FEATURE_PIXEL_2025_MIDYEAR_EXPERIENCE, FEATURE_PIXEL_2025_EXPERIENCE),
+  ) { model ->
+    "pixel 9" in model && "pixel 9a" !in model
   }
-  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-    if (Build.SOC_MODEL?.equals("Tensor G6", ignoreCase = true) == true) {
-      return true
-    }
+
+/** Returns true on Pixel 9a devices. */
+fun isPixel9a(context: Context? = null): Boolean =
+  matchesPixelGeneration(
+    context = context,
+    requiredFeature = FEATURE_PIXEL_2025_MIDYEAR_EXPERIENCE,
+    excludedFeatures = listOf(FEATURE_PIXEL_2025_EXPERIENCE),
+  ) { model ->
+    "pixel 9a" in model
   }
-  val model = Build.MODEL?.lowercase(Locale.ROOT) ?: return false
-  return model.contains("pixel 11")
-}
+
+/** Returns true on Pixel 10 flagship devices (excluding Pixel 10a). */
+fun isPixel10(context: Context? = null): Boolean =
+  matchesPixelGeneration(
+    context = context,
+    requiredFeature = FEATURE_PIXEL_2025_EXPERIENCE,
+    excludedFeatures = listOf(FEATURE_PIXEL_2026_MIDYEAR_EXPERIENCE, FEATURE_PIXEL_2026_EXPERIENCE),
+  ) { model ->
+    "pixel 10" in model && "pixel 10a" !in model
+  }
+
+/** Returns true on Pixel 10a devices. */
+fun isPixel10a(context: Context? = null): Boolean =
+  matchesPixelGeneration(
+    context = context,
+    requiredFeature = FEATURE_PIXEL_2026_MIDYEAR_EXPERIENCE,
+    excludedFeatures = listOf(FEATURE_PIXEL_2026_EXPERIENCE),
+  ) { model ->
+    "pixel 10a" in model
+  }
+
+/** Returns true on Pixel 11 flagship devices (excluding Pixel 11a). */
+fun isPixel11(context: Context? = null): Boolean =
+  matchesPixelGeneration(
+    context = context,
+    requiredFeature = FEATURE_PIXEL_2026_EXPERIENCE,
+    excludedFeatures = listOf(FEATURE_PIXEL_2027_MIDYEAR_EXPERIENCE, FEATURE_PIXEL_2027_EXPERIENCE),
+  ) { model ->
+    "pixel 11" in model && "pixel 11a" !in model
+  }
+
+/** Returns true on Pixel 11a devices. */
+fun isPixel11a(context: Context? = null): Boolean =
+  matchesPixelGeneration(
+    context = context,
+    requiredFeature = FEATURE_PIXEL_2027_MIDYEAR_EXPERIENCE,
+    excludedFeatures = listOf(FEATURE_PIXEL_2027_EXPERIENCE),
+  ) { model ->
+    "pixel 11a" in model
+  }
+
+private fun matchesTensorGeneration(
+  context: Context?,
+  socModel: String,
+  matchesPixel: Boolean,
+): Boolean =
+  matchesPixel ||
+    ((context == null || !hasAnyPixelExperienceFeature(context)) && isSocModel(socModel))
+
+/** Returns true on Tensor G4 devices (Pixel 9, Pixel 9a, and Pixel 10a). */
+fun isTensorG4(context: Context? = null): Boolean =
+  matchesTensorGeneration(
+    context = context,
+    socModel = "Tensor G4",
+    matchesPixel = isPixel9(context) || isPixel9a(context) || isPixel10a(context),
+  )
+
+/** Returns true on Tensor G5 devices (Pixel 10 family, excluding Pixel 10a). */
+fun isTensorG5(context: Context? = null): Boolean =
+  matchesTensorGeneration(
+    context = context,
+    socModel = "Tensor G5",
+    matchesPixel = isPixel10(context),
+  )
+
+/** Returns true on Tensor G6 devices (Pixel 11 and Pixel 11a). */
+fun isTensorG6(context: Context? = null): Boolean =
+  matchesTensorGeneration(
+    context = context,
+    socModel = "Tensor G6",
+    matchesPixel = isPixel11(context) || isPixel11a(context),
+  )
+
+/**
+ * Returns the lowercase SoC identifier used to look up `socToModelFiles` entries. On Pixel devices
+ * where `Build.SOC_MODEL` may differ from the canonical Tensor generation name, this falls back to
+ * the Pixel Experience feature / model checks used by [isTensorG4], [isTensorG5], and [isTensorG6].
+ */
+fun resolveEffectiveSoc(context: Context? = null, fallbackSoc: String = ""): String =
+  when {
+    isTensorG4(context) -> "tensor g4"
+    isTensorG5(context) -> "tensor g5"
+    isTensorG6(context) -> "tensor g6"
+    fallbackSoc.isNotEmpty() -> fallbackSoc.lowercase(Locale.ROOT)
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> Build.SOC_MODEL.lowercase(Locale.ROOT)
+    else -> ""
+  }
 
 /**
  * Returns the base directory for storing models. On Pixel 11 with "CD1A" builds and Tensor G5/G6
@@ -466,7 +574,7 @@ fun getModelStorageDir(context: Context): File {
   val useInternalStorage =
     when {
       buildId == null -> false
-      buildId.startsWith("CD1A") -> isPixel11()
+      buildId.startsWith("CD1A") -> isPixel11(context)
       buildId.startsWith("CP4A") -> isTensorG5(context) || isTensorG6(context)
       else -> false
     }
