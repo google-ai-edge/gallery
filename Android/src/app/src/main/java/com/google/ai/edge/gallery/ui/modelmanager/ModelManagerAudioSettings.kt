@@ -216,7 +216,7 @@ internal fun ModelManagerViewModel.cleanupDeletedSpeechModel(model: Model) {
     asrSettingsRepository.onModelDeleted(model)
     asrServiceProvider.releaseAll(except = selectedAsrEngineType.value)
   }
-  if (model.isSupplementary) {
+  if (model.modelType == ModelType.ASR || model.modelType == ModelType.TTS) {
     supplementarySpeechModelRepository.invalidateModel(model.name)
   }
 }
@@ -229,6 +229,9 @@ internal fun ModelManagerViewModel.publishSupplementaryDownloadStatus(
   model: Model,
   status: ModelDownloadStatus,
 ) {
+  if (model.modelType != ModelType.ASR && model.modelType != ModelType.TTS) {
+    return
+  }
   val supportsCancel = downloaderMap[model.backendSpec.runtimeType]?.supportsCancel == true
   when (val event = status.toSupplementaryDownloadEvent(model, supportsCancel)) {
     is SupplementaryDownloadEvent.Progress ->
@@ -254,13 +257,16 @@ internal fun ModelManagerViewModel.shouldIncludeSupplementaryAllowlistModel(mode
 internal fun ModelManagerViewModel.registerAllowlistSpeechModels(
   allSupplementaryModels: List<Model>
 ) {
-  AsrModelRegistry.registerAllowlistModels(allSupplementaryModels)
+  val speechModels = allSupplementaryModels.filter {
+    it.modelType == ModelType.ASR || it.modelType == ModelType.TTS
+  }
+  AsrModelRegistry.registerAllowlistModels(speechModels)
   // A saved allowlist ASR model only resolves to its engine once registered.
   if (asrSettingsRepository.refreshEngineType()) {
     prepareActiveAsrEngineInBackground()
   }
-  supplementarySpeechModelRepository.registerModels(allSupplementaryModels.toList())
-  TtsModelRegistry.registerAllowlistModels(allSupplementaryModels)
+  supplementarySpeechModelRepository.registerModels(speechModels)
+  TtsModelRegistry.registerAllowlistModels(speechModels)
 }
 
 /** Updates whether partial recognition hypotheses are emitted during live dictation. */

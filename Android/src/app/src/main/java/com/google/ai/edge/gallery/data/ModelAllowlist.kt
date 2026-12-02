@@ -147,7 +147,7 @@ data class AllowedModel(
       deviceRequirement
         ?: DeviceRequirementSets.AICORE_LLM.takeIf { runtimeType == RuntimeType.AICORE }
 
-  fun toModel(): Model? {
+  fun toModel(soc: String = SOC): Model? {
     val effectiveModelType = modelType ?: ModelType.TASK
     val resolvedRuntime = runtimeType ?: RuntimeType.LITERT_LM
     if (
@@ -171,7 +171,7 @@ data class AllowedModel(
     // Handle per-soc model files.
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       if (socToModelFiles?.isNotEmpty() == true) {
-        socToModelFiles.get(SOC)?.let { info ->
+        socToModelFiles[soc]?.let { info ->
           Log.d(TAG, "Found soc-specific model files for model $name: $info")
           version = info.commitHash ?: "-"
           downloadedFileName = info.modelFile?.let { getBaseFileName(it) } ?: "-"
