@@ -34,12 +34,15 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.UseCase
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.lifecycle.awaitInstance
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -51,7 +54,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -63,6 +65,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -76,7 +79,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
@@ -113,6 +115,9 @@ private const val FOCUS_AUTO_CANCEL_DURATION_SECONDS = 5L
  *   [cameraSelector] is not available on the device.
  * @param skipFramesWhilePaused When `true` and [isPaused] is `true`, drops incoming camera frames
  *   immediately without decoding them into bitmaps.
+ * @param enableImageAnalysis When `true`, binds CameraX [ImageAnalysis] and delivers each frame to
+ *   [onBitmap]. When `false`, skips [ImageAnalysis] completely and renders [renderPreview] via a
+ *   hardware CameraX [PreviewView] (zero-copy GPU surface, no per-frame CPU bitmap conversion).
  */
 @Composable
 fun LiveCameraView(
@@ -130,19 +135,40 @@ fun LiveCameraView(
   onError: (() -> Unit)? = null,
   fallBackToAvailableCamera: Boolean = false,
   skipFramesWhilePaused: Boolean = false,
+  enableImageAnalysis: Boolean = true,
   onPermissionDeniedChanged: (Boolean) -> Unit = {},
   permissionDeniedContent: (@Composable () -> Unit)? = null,
 ) {
   val context = LocalContext.current
-  val scope = rememberCoroutineScope()
   val lifecycleOwner = LocalLifecycleOwner.current
   val flowTrackerVersion by PermissionAccessTracker.observeStateVersion(context).collectAsState()
   val snapshotTrackerVersion = PermissionAccessTracker.currentStateVersion(context)
-  var imageBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
-  var cameraProvider: ProcessCameraProvider? by remember { mutableStateOf(null) }
+  var isPermissionGranted by remember {
+    mutableStateOf(
+      PermissionAccessTracker.isPermissionGranted(context, PermissionAccessKind.CAMERA)
+    )
+  }
   var isPermissionDenied by remember {
     mutableStateOf(PermissionAccessTracker.isPermissionDenied(context, PermissionAccessKind.CAMERA))
   }
+  val useHardwarePreview = renderPreview && !enableImageAnalysis && !isPermissionDenied
+  val previewView =
+    remember(context, useHardwarePreview) {
+      if (useHardwarePreview) {
+        PreviewView(context).apply {
+          // Use TextureView (COMPATIBLE) rather than SurfaceView (PERFORMANCE) so a sibling
+          // SurfaceView hidden with alpha(0f) cannot occlude the live camera preview in the
+          // sub-window layer.
+          implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+          scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+      } else {
+        null
+      }
+    }
+  var imageBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+  var cameraProvider: ProcessCameraProvider? by remember { mutableStateOf(null) }
+  var isPermissionRequestInFlight by remember { mutableStateOf(false) }
   val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
   // The photo capture function of the currently bound camera, or null if there is none.
   var photoCaptureProvider by remember { mutableStateOf<(suspend () -> Bitmap?)?>(null) }
@@ -153,11 +179,18 @@ fun LiveCameraView(
   val currentOnPhotoCaptureProviderChanged by rememberUpdatedState(onPhotoCaptureProviderChanged)
   val currentOnFocusPointControllerChanged by rememberUpdatedState(onFocusPointControllerChanged)
   val currentIsPaused by rememberUpdatedState(isPaused)
+  val currentRenderPreview by rememberUpdatedState(renderPreview)
   val currentSkipFramesWhilePaused by rememberUpdatedState(skipFramesWhilePaused)
   val currentOnError by rememberUpdatedState(onError)
   val currentOnPermissionDeniedChanged by rememberUpdatedState(onPermissionDeniedChanged)
 
   LaunchedEffect(isPermissionDenied) { currentOnPermissionDeniedChanged(isPermissionDenied) }
+
+  LaunchedEffect(renderPreview, useHardwarePreview) {
+    if (!renderPreview || useHardwarePreview) {
+      imageBitmap = null
+    }
+  }
 
   // Reports the provider whenever it changes, and also to a new callback instance passed in by a
   // recomposition, which would otherwise never learn about an already bound camera.
@@ -169,7 +202,7 @@ fun LiveCameraView(
   }
 
   val onBitmapFn: (Bitmap, ImageProxy) -> Unit = { bitmap, imageProxy ->
-    if (!currentIsPaused) {
+    if (currentRenderPreview && !currentIsPaused) {
       imageBitmap = bitmap.asImageBitmap()
     }
     currentOnBitmap(bitmap, imageProxy)
@@ -189,6 +222,8 @@ fun LiveCameraView(
         outputImageFormat = outputImageFormat,
         cameraSelector = cameraSelector,
         fallBackToAvailableCamera = fallBackToAvailableCamera,
+        enableImageAnalysis = enableImageAnalysis,
+        previewSurfaceProvider = previewView?.surfaceProvider,
         shouldSkipFrame = { currentSkipFramesWhilePaused && currentIsPaused },
         onError = currentOnError,
       )
@@ -200,16 +235,15 @@ fun LiveCameraView(
     cameraProvider?.unbindAll()
     cameraProvider = null
     imageBitmap = null
+    isPermissionGranted = false
     isPermissionDenied = true
   }
 
   fun syncCameraPermissionState() {
     when {
       PermissionAccessTracker.isPermissionGranted(context, PermissionAccessKind.CAMERA) -> {
-        if (isPermissionDenied) {
-          isPermissionDenied = false
-          scope.launch { bindCamera() }
-        }
+        isPermissionDenied = false
+        isPermissionGranted = true
       }
       PermissionAccessTracker.isPermissionDenied(context, PermissionAccessKind.CAMERA) -> {
         unbindCameraForDeniedPermission()
@@ -220,6 +254,7 @@ fun LiveCameraView(
   val liveCameraPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
       permissionGranted ->
+      isPermissionRequestInFlight = false
       PermissionAccessTracker.onPermissionResult(
         context,
         Manifest.permission.CAMERA,
@@ -229,9 +264,7 @@ fun LiveCameraView(
         permissionGranted &&
           PermissionAccessTracker.isPermissionGranted(context, PermissionAccessKind.CAMERA)
       isPermissionDenied = !effectiveGranted
-      if (effectiveGranted) {
-        scope.launch { bindCamera() }
-      }
+      isPermissionGranted = effectiveGranted
     }
 
   LaunchedEffect(
@@ -240,16 +273,21 @@ fun LiveCameraView(
     photoCapturePreferredSize,
     outputImageFormat,
     fallBackToAvailableCamera,
+    enableImageAnalysis,
+    previewView,
+    isPermissionGranted,
   ) {
     when {
       PermissionAccessTracker.isPermissionGranted(context, PermissionAccessKind.CAMERA) -> {
         isPermissionDenied = false
+        isPermissionGranted = true
         bindCamera()
       }
       PermissionAccessTracker.isPermissionDenied(context, PermissionAccessKind.CAMERA) -> {
         unbindCameraForDeniedPermission()
       }
-      else -> {
+      !isPermissionRequestInFlight -> {
+        isPermissionRequestInFlight = true
         liveCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
       }
     }
@@ -272,40 +310,44 @@ fun LiveCameraView(
   // Camera live view.
   if (renderPreview) {
     Box(modifier = modifier.background(Color.Black)) {
-      val ib = imageBitmap
-      if (ib != null) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-          val bitmapWidth = ib.width.toFloat()
-          val bitmapHeight = ib.height.toFloat()
-          val canvasWidth = size.width
-          val canvasHeight = size.height
+      if (previewView != null) {
+        AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+      } else {
+        val ib = imageBitmap
+        if (ib != null) {
+          Canvas(modifier = Modifier.fillMaxSize()) {
+            val bitmapWidth = ib.width.toFloat()
+            val bitmapHeight = ib.height.toFloat()
+            val canvasWidth = size.width
+            val canvasHeight = size.height
 
-          // Calculate the scale to fill the canvas while maintaining aspect ratio
-          val scale: Float =
-            if (bitmapWidth / bitmapHeight > canvasWidth / canvasHeight) {
-              canvasHeight / bitmapHeight
-            } else {
-              canvasWidth / bitmapWidth
-            }
+            // Calculate the scale to fill the canvas while maintaining aspect ratio
+            val scale: Float =
+              if (bitmapWidth / bitmapHeight > canvasWidth / canvasHeight) {
+                canvasHeight / bitmapHeight
+              } else {
+                canvasWidth / bitmapWidth
+              }
 
-          // Calculate the source rectangle (what to draw from the bitmap)
-          val srcLeft = (bitmapWidth - canvasWidth / scale) / 2
-          val srcTop = (bitmapHeight - canvasHeight / scale) / 2
-          val srcRight = srcLeft + canvasWidth / scale
-          val srcBottom = srcTop + canvasHeight / scale
-          val srcRect = Rect(srcLeft, srcTop, srcRight, srcBottom)
+            // Calculate the source rectangle (what to draw from the bitmap)
+            val srcLeft = (bitmapWidth - canvasWidth / scale) / 2
+            val srcTop = (bitmapHeight - canvasHeight / scale) / 2
+            val srcRight = srcLeft + canvasWidth / scale
+            val srcBottom = srcTop + canvasHeight / scale
+            val srcRect = Rect(srcLeft, srcTop, srcRight, srcBottom)
 
-          // The destination rectangle is the entire canvas
-          val dstRect = Rect(0f, 0f, canvasWidth, canvasHeight)
+            // The destination rectangle is the entire canvas
+            val dstRect = Rect(0f, 0f, canvasWidth, canvasHeight)
 
-          // Draw the bitmap with the calculated source and destination rectangles
-          drawImage(
-            image = ib,
-            srcOffset = IntOffset(srcRect.topLeft.x.toInt(), srcRect.topLeft.y.toInt()),
-            srcSize = IntSize(srcRect.width.toInt(), srcRect.height.toInt()),
-            dstOffset = IntOffset(dstRect.topLeft.x.toInt(), dstRect.topLeft.y.toInt()),
-            dstSize = IntSize(dstRect.width.toInt(), dstRect.height.toInt()),
-          )
+            // Draw the bitmap with the calculated source and destination rectangles
+            drawImage(
+              image = ib,
+              srcOffset = IntOffset(srcRect.topLeft.x.toInt(), srcRect.topLeft.y.toInt()),
+              srcSize = IntSize(srcRect.width.toInt(), srcRect.height.toInt()),
+              dstOffset = IntOffset(dstRect.topLeft.x.toInt(), dstRect.topLeft.y.toInt()),
+              dstSize = IntSize(dstRect.width.toInt(), dstRect.height.toInt()),
+            )
+          }
         }
       }
       if (isPermissionDenied) {
@@ -331,6 +373,8 @@ private suspend fun startCamera(
   @ImageAnalysis.OutputImageFormat outputImageFormat: Int,
   cameraSelector: CameraSelector,
   fallBackToAvailableCamera: Boolean,
+  enableImageAnalysis: Boolean,
+  previewSurfaceProvider: Preview.SurfaceProvider?,
   shouldSkipFrame: () -> Boolean,
   onError: (() -> Unit)? = null,
 ): ProcessCameraProvider {
@@ -345,31 +389,41 @@ private suspend fun startCamera(
 
   val frameRotationDegrees = AtomicInteger(0)
 
-  val imageAnalysis =
-    ImageAnalysis.Builder()
-      .setResolutionSelector(buildResolutionSelector(preferredSize))
-      .setOutputImageFormat(outputImageFormat)
-      .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-      .build()
-      .also {
-        it.setAnalyzer(cameraExecutor) { imageProxy ->
-          frameRotationDegrees.set(imageProxy.imageInfo.rotationDegrees)
-          // When paused (e.g. during LLM inference), avoid any bitmap decoding or CPU overhead.
-          if (shouldSkipFrame()) {
-            imageProxy.close()
-            return@setAnalyzer
-          }
+  val preview = previewSurfaceProvider?.let { surfaceProvider ->
+    Preview.Builder().setResolutionSelector(buildResolutionSelector(preferredSize)).build().also {
+      it.surfaceProvider = surfaceProvider
+    }
+  }
 
-          val bitmap = imageProxyToUprightBitmapOrNull(imageProxy, effectiveCameraSelector)
-          if (bitmap == null) {
-            // An unclosed ImageProxy would stall the camera stream.
-            imageProxy.close()
-            return@setAnalyzer
+  val imageAnalysis =
+    if (enableImageAnalysis) {
+      ImageAnalysis.Builder()
+        .setResolutionSelector(buildResolutionSelector(preferredSize))
+        .setOutputImageFormat(outputImageFormat)
+        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+        .build()
+        .also {
+          it.setAnalyzer(cameraExecutor) { imageProxy ->
+            frameRotationDegrees.set(imageProxy.imageInfo.rotationDegrees)
+            // When paused (e.g. during LLM inference), avoid any bitmap decoding or CPU overhead.
+            if (shouldSkipFrame()) {
+              imageProxy.close()
+              return@setAnalyzer
+            }
+
+            val bitmap = imageProxyToUprightBitmapOrNull(imageProxy, effectiveCameraSelector)
+            if (bitmap == null) {
+              // An unclosed ImageProxy would stall the camera stream.
+              imageProxy.close()
+              return@setAnalyzer
+            }
+            // The caller is responsible for calling `.close()` on imageProxy when done processing.
+            onBitmap(bitmap, imageProxy)
           }
-          // The caller is responsible for calling `.close()` on imageProxy when done processing.
-          onBitmap(bitmap, imageProxy)
         }
-      }
+    } else {
+      null
+    }
 
   val imageCapture = photoCapturePreferredSize?.let { size ->
     ImageCapture.Builder()
@@ -380,21 +434,21 @@ private suspend fun startCamera(
 
   try {
     cameraProvider.unbindAll()
-    val useCases = listOfNotNull(imageAnalysis, imageCapture).toTypedArray()
+    val useCases = listOfNotNull(preview, imageAnalysis, imageCapture).toTypedArray()
     val camera = cameraProvider.bindToLifecycle(lifecycleOwner, effectiveCameraSelector, *useCases)
+    val targetRotation = imageAnalysis?.targetRotation ?: preview?.targetRotation ?: 0
     // The rotation of the frames, as ImageAnalysis reports it, until the first frame arrives.
-    frameRotationDegrees.set(
-      camera.cameraInfo.getSensorRotationDegrees(imageAnalysis.targetRotation)
-    )
+    frameRotationDegrees.set(camera.cameraInfo.getSensorRotationDegrees(targetRotation))
     onPhotoCaptureProviderChanged(
       imageCapture?.let { capture ->
         { capturePhoto(capture, cameraExecutor, effectiveCameraSelector) }
       }
     )
+    val meteringUseCase: UseCase? = imageAnalysis ?: preview
     onFocusPointControllerChanged { uprightPoint ->
       updateCameraFocusPoint(
         camera = camera,
-        imageAnalysis = imageAnalysis,
+        meteringUseCase = meteringUseCase,
         uprightPoint = uprightPoint,
         rotationDegrees = frameRotationDegrees.get(),
         effectiveCameraSelector = effectiveCameraSelector,
@@ -417,7 +471,7 @@ private suspend fun startCamera(
  */
 private fun updateCameraFocusPoint(
   camera: Camera,
-  imageAnalysis: ImageAnalysis,
+  meteringUseCase: UseCase?,
   uprightPoint: Offset?,
   rotationDegrees: Int,
   effectiveCameraSelector: CameraSelector,
@@ -435,7 +489,11 @@ private fun updateCameraFocusPoint(
     )
   val meteringPointFactory =
     try {
-      SurfaceOrientedMeteringPointFactory(1f, 1f, imageAnalysis)
+      if (meteringUseCase != null) {
+        SurfaceOrientedMeteringPointFactory(1f, 1f, meteringUseCase)
+      } else {
+        SurfaceOrientedMeteringPointFactory(1f, 1f)
+      }
     } catch (e: IllegalStateException) {
       SurfaceOrientedMeteringPointFactory(1f, 1f)
     }
