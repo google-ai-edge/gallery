@@ -104,6 +104,7 @@ import com.google.ai.edge.gallery.data.GalleryDeepLink
 import com.google.ai.edge.gallery.data.GalleryDeepLinkTarget
 import com.google.ai.edge.gallery.data.ImportOrigin
 import com.google.ai.edge.gallery.data.Model
+import com.google.ai.edge.gallery.data.ModelDownloadStatusType
 import com.google.ai.edge.gallery.data.ModelManagerEntry
 import com.google.ai.edge.gallery.data.OssModelImportLogger
 import com.google.ai.edge.gallery.data.Task
@@ -274,7 +275,10 @@ fun GlobalModelManager(
   }
 
   fun requestFocus(modelName: String, openTryIt: Boolean = false, source: DeepLinkSource? = null) {
-    if (!openTryIt && source != null) {
+    val isDownloaded =
+      viewModel.uiState.value.modelDownloadStatus[modelName]?.status ==
+        ModelDownloadStatusType.SUCCEEDED
+    if (!openTryIt && !isDownloaded && source != null) {
       viewModel.registerDeepLinkDownloadSource(
         modelName = modelName,
         source = source.toImportSource(),

@@ -22,15 +22,10 @@ import com.google.ai.edge.gallery.huggingface.extractHfUrlInfo
 import java.util.Locale
 
 /**
- * Closed-enum origin of an incoming deep link, derived strictly from an allowlisted `?src=` query
- * parameter or the URI scheme. Arbitrary query strings are never preserved or logged.
+ * Closed-enum origin of an incoming deep link, derived strictly from the URI scheme. Arbitrary
+ * query parameters are never preserved or logged.
  */
 enum class DeepLinkSource(val paramValue: String) {
-  HF("hf"),
-  COLAB("colab"),
-  DOCS("docs"),
-  BLOG("blog"),
-  SOCIAL("social"),
   HTTPS("https"),
   CUSTOM_SCHEME("custom_scheme"),
   LEGACY_SCHEME("legacy_scheme");
@@ -39,41 +34,17 @@ enum class DeepLinkSource(val paramValue: String) {
    * Maps this deep-link origin to its corresponding closed-enum `oss_model_import` /
    * `model_download` attribution source.
    */
-  fun toImportSource(): OssModelImportLogger.Source =
-    when (this) {
-      HF -> OssModelImportLogger.Source.DEEP_LINK_HF
-      COLAB -> OssModelImportLogger.Source.DEEP_LINK_COLAB
-      DOCS -> OssModelImportLogger.Source.DEEP_LINK_DOCS
-      BLOG -> OssModelImportLogger.Source.DEEP_LINK_BLOG
-      SOCIAL -> OssModelImportLogger.Source.DEEP_LINK_SOCIAL
-      HTTPS,
-      CUSTOM_SCHEME,
-      LEGACY_SCHEME -> OssModelImportLogger.Source.DEEP_LINK
-    }
+  fun toImportSource(): OssModelImportLogger.Source = OssModelImportLogger.Source.DEEP_LINK
 
   companion object {
-    private val ALLOWLISTED_QUERY_SOURCES =
-      mapOf("hf" to HF, "colab" to COLAB, "docs" to DOCS, "blog" to BLOG, "social" to SOCIAL)
-
-    /**
-     * Resolves [uri]'s origin strictly from the closed `?src=` allowlist, falling back to scheme.
-     */
-    fun fromUri(uri: Uri): DeepLinkSource {
-      if (!uri.isOpaque) {
-        val rawSrc = uri.getQueryParameter("src")?.trim()?.lowercase(Locale.ROOT)
-        if (rawSrc != null) {
-          ALLOWLISTED_QUERY_SOURCES[rawSrc]?.let {
-            return it
-          }
-        }
-      }
-      return when (uri.scheme?.lowercase(Locale.ROOT)) {
+    /** Resolves [uri]'s origin strictly from the URI scheme. */
+    fun fromUri(uri: Uri): DeepLinkSource =
+      when (uri.scheme?.lowercase(Locale.ROOT)) {
         "https",
         "http" -> HTTPS
         "aiedgegallery" -> LEGACY_SCHEME
         else -> CUSTOM_SCHEME
       }
-    }
 
     /** Looks up a [DeepLinkSource] by its serialized [paramValue], or `null` if unrecognized. */
     fun fromParamValue(raw: String?): DeepLinkSource? = entries.firstOrNull { it.paramValue == raw }
@@ -141,6 +112,7 @@ object GalleryDeepLink {
   private val PUBLIC_TASK_SLUGS =
     mapOf(
       "ai-chat" to BuiltInTaskId.LLM_CHAT,
+      "test-chat" to BuiltInTaskId.LLM_TEST,
       "agent-skills" to BuiltInTaskId.LLM_AGENT_CHAT,
       "ask-image" to BuiltInTaskId.LLM_ASK_IMAGE,
       "audio-scribe" to BuiltInTaskId.LLM_ASK_AUDIO,
@@ -360,7 +332,18 @@ object GalleryDeepLink {
       )
     }
 
-    val resolvedTaskId = requestedTaskSlug?.let(::publicTaskId)
+    val cleanTaskSlug = requestedTaskSlug?.trim().orEmpty()
+    if (cleanTaskSlug.isEmpty()) {
+      return GalleryDeepLinkTarget.OpenModelManager(
+        ModelManagerEntry.FocusModel(
+          modelName = matchedModel.name,
+          openTryIt = true,
+          source = source,
+        )
+      )
+    }
+
+    val resolvedTaskId = publicTaskId(cleanTaskSlug)
     val matchingTask =
       if (resolvedTaskId != null) {
         tasks.firstOrNull { task ->
@@ -381,7 +364,7 @@ object GalleryDeepLink {
       GalleryDeepLinkTarget.OpenModelManager(
         ModelManagerEntry.FocusModel(
           modelName = matchedModel.name,
-          openTryIt = true,
+          openTryIt = false,
           source = source,
         )
       )

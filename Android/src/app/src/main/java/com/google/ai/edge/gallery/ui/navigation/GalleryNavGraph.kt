@@ -636,6 +636,7 @@ fun GalleryNavHost(
           target = target,
           models = allModels + modelManagerUiState.supplementaryModels,
           tasks = modelManagerUiState.tasks,
+          downloadStatuses = modelManagerUiState.modelDownloadStatus,
         ),
         tag = TAG,
       )

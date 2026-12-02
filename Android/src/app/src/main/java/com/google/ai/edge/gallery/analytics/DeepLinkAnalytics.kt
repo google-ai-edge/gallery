@@ -23,6 +23,8 @@ import com.google.ai.edge.gallery.data.DeepLinkSource
 import com.google.ai.edge.gallery.data.GalleryDeepLink
 import com.google.ai.edge.gallery.data.GalleryDeepLinkTarget
 import com.google.ai.edge.gallery.data.Model
+import com.google.ai.edge.gallery.data.ModelDownloadStatus
+import com.google.ai.edge.gallery.data.ModelDownloadStatusType
 import com.google.ai.edge.gallery.data.ModelManagerEntry
 import com.google.ai.edge.gallery.data.Task
 import java.util.Locale
@@ -42,6 +44,7 @@ enum class DeepLinkOutcome(val id: String) {
   IMPORT_DIRECT("import_direct"),
   IMPORT_REPO("import_repo"),
   FOCUS_NOT_DOWNLOADED("focus_not_downloaded"),
+  FOCUS_MODEL("focus_model"),
   TRY_IT_SHEET("try_it_sheet"),
   OPEN_TASK("open_task"),
   DEFAULT_MANAGER("default_manager"),
@@ -64,7 +67,7 @@ enum class DeepLinkRejectionReason(val id: String) {
  *
  * Reuses exclusively existing Firebase custom dimension keys (`source`, `event_type`, `status`,
  * `capability_name`, `model_id`, `error_type`) so zero new custom dimension slots are consumed. Raw
- * URLs, `?query=` prompt text, arbitrary `?src=` strings, private Hugging Face repository
+ * URLs, `?query=` prompt text, arbitrary query parameters, private Hugging Face repository
  * identifiers, and user-edited display names are never logged.
  */
 object DeepLinkAnalytics {
@@ -113,6 +116,7 @@ object DeepLinkAnalytics {
     target: GalleryDeepLinkTarget?,
     models: List<Model>,
     tasks: List<Task>,
+    downloadStatuses: Map<String, ModelDownloadStatus> = emptyMap(),
   ): GalleryAnalyticsEvent {
     val source = DeepLinkSource.fromUri(uri)
     val rawImportUrl =
@@ -166,18 +170,21 @@ object DeepLinkAnalytics {
               outcome = DeepLinkOutcome.IMPORT_REPO,
               modelId = REDACTED_HF_MODEL,
             )
-          is ModelManagerEntry.FocusModel ->
+          is ModelManagerEntry.FocusModel -> {
+            val outcome =
+              when {
+                entry.openTryIt -> DeepLinkOutcome.TRY_IT_SHEET
+                downloadStatuses[entry.modelName]?.status == ModelDownloadStatusType.SUCCEEDED ->
+                  DeepLinkOutcome.FOCUS_MODEL
+                else -> DeepLinkOutcome.FOCUS_NOT_DOWNLOADED
+              }
             openEvent(
               source = source,
               linkType = DeepLinkType.MODEL_FILE,
-              outcome =
-                if (entry.openTryIt) {
-                  DeepLinkOutcome.TRY_IT_SHEET
-                } else {
-                  DeepLinkOutcome.FOCUS_NOT_DOWNLOADED
-                },
+              outcome = outcome,
               modelId = analyticsModelId(modelName = entry.modelName, models = models),
             )
+          }
         }
 
       is GalleryDeepLinkTarget.OpenTask -> {
