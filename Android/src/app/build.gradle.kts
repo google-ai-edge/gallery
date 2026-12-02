@@ -36,7 +36,7 @@ android {
     applicationId = "com.google.aiedge.gallery"
     minSdk = 31
     targetSdk = 37
-    versionCode = 54
+    versionCode = 55
     versionName = "1.0.25"
 
     // Needed for HuggingFace auth workflows.
