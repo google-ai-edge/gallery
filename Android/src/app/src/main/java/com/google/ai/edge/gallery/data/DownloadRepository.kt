@@ -46,14 +46,19 @@ import com.google.ai.edge.gallery.AppLifecycleProvider
 import com.google.ai.edge.gallery.GalleryAnalytics.logGalleryEvent
 import com.google.ai.edge.gallery.GalleryEvent
 import com.google.ai.edge.gallery.R
+import com.google.ai.edge.gallery.analytics.DeepLinkAnalytics
 import com.google.ai.edge.gallery.analytics.ModelDownloadAnalytics.analyticsModelType
 import com.google.ai.edge.gallery.worker.DownloadWorker
 import java.time.Clock
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 private const val TAG = "AGDownloadRepository"
+private val PENDING_DOWNLOAD_SOURCE_TTL = 5.minutes
 
 interface DownloadRepository {
   fun downloadModel(
@@ -105,6 +110,13 @@ interface DownloadRepository {
   )
 
   fun cancelDownloadExtraDataFiles(model: Model)
+
+  /**
+   * Registers a volatile, session-only closed-enum attribution [source] for the next download of
+   * [modelName]. Entries expire automatically if no download starts within a short window and are
+   * never persisted to disk.
+   */
+  fun registerDownloadSource(modelName: String, source: OssModelImportLogger.Source) {}
 }
 
 /**
@@ -117,12 +129,14 @@ interface DownloadRepository {
  * @param logAnalyticsEvent Logs an analytics event with its parameters.
  * @param clock Tells the time, for download durations. Start times outlive the app process, so this
  *   is the wall clock rather than an elapsed-time clock.
+ * @param timeSource Monotonic clock used to expire unused pending deep-link download attributions.
  */
 class DefaultDownloadRepository(
   private val context: Context,
   private val lifecycleProvider: AppLifecycleProvider,
   private val logAnalyticsEvent: (name: String, params: Bundle) -> Unit = ::logGalleryEvent,
   private val clock: Clock = Clock.systemUTC(),
+  private val timeSource: TimeSource = TimeSource.Monotonic,
 ) : DownloadRepository {
   private val workManager = WorkManager.getInstance(context)
   /**
@@ -155,6 +169,25 @@ class DefaultDownloadRepository(
    * caller that attaches after the download ended. Replaced downloads have none.
    */
   private val endedDownloadStatuses = ConcurrentHashMap<UUID, ModelDownloadStatus>()
+
+  private data class PendingDownloadSource(
+    val source: OssModelImportLogger.Source,
+    val registeredAt: TimeMark,
+  )
+
+  /**
+   * Volatile, session-only closed-enum deep-link attribution sources (never persisted to disk).
+   * [pendingDownloadSources] is keyed by model name until a download starts (or expires after
+   * [PENDING_DOWNLOAD_SOURCE_TTL]); [activeDownloadSources] tracks each in-flight worker until its
+   * terminal outcome is logged.
+   */
+  private val pendingDownloadSources = ConcurrentHashMap<String, PendingDownloadSource>()
+  private val activeDownloadSources = ConcurrentHashMap<UUID, OssModelImportLogger.Source>()
+
+  override fun registerDownloadSource(modelName: String, source: OssModelImportLogger.Source) {
+    pendingDownloadSources[modelName] =
+      PendingDownloadSource(source = source, registeredAt = timeSource.markNow())
+  }
 
   /** A download observed by this process. */
   private class ObservedDownload(
@@ -311,7 +344,19 @@ class DefaultDownloadRepository(
     )
     observedDownloads[workerId] = download
     downloadStartTimeSharedPreferences.edit { putLong(workerId.toString(), clock.millis()) }
-    logModelDownload(downloadEventParams(EVENT_TYPE_START, download.model.name, download.model))
+    val source =
+      if (!download.isExtraDataOnly) {
+        pendingDownloadSources
+          .remove(download.model.name)
+          ?.takeIf { it.registeredAt.elapsedNow() <= PENDING_DOWNLOAD_SOURCE_TTL }
+          ?.source
+          ?.also { activeDownloadSources[workerId] = it }
+      } else {
+        null
+      }
+    logModelDownload(
+      downloadEventParams(EVENT_TYPE_START, download.model.name, download.model, source = source)
+    )
     observeWorkerProgress(
       workerId = workerId,
       download = download,
@@ -363,7 +408,13 @@ class DefaultDownloadRepository(
     model: Model? = null,
   ) {
     val startTimeKey = workerId.toString()
-    val params = downloadEventParams(eventType, modelName, model)
+    val source = activeDownloadSources.remove(workerId)
+    if (source != null && eventType == EVENT_TYPE_AUTH_REQUIRED) {
+      // Keep attribution for the immediate post-auth retry in this session.
+      pendingDownloadSources[modelName] =
+        PendingDownloadSource(source = source, registeredAt = timeSource.markNow())
+    }
+    val params = downloadEventParams(eventType, modelName, model, source = source)
     if (startTimeKey in downloadStartTimeSharedPreferences) {
       val startTime = downloadStartTimeSharedPreferences.getLong(startTimeKey, 0L)
       // The wall clock can move backward, e.g. when it's synced, so never log a negative duration.
@@ -378,13 +429,24 @@ class DefaultDownloadRepository(
 
   /**
    * Returns the parameters every `model_download` analytics event has. [model] gives the
-   * `model_type`, which is left out when the model isn't known.
+   * `model_type`, which is left out when the model isn't known. User-imported models always redact
+   * `model_id` via [DeepLinkAnalytics.analyticsModelId] so private Hugging Face repo names or
+   * user-renamed titles are never logged.
    */
-  private fun downloadEventParams(eventType: String, modelName: String, model: Model?): Bundle =
+  private fun downloadEventParams(
+    eventType: String,
+    modelName: String,
+    model: Model?,
+    source: OssModelImportLogger.Source? = null,
+  ): Bundle =
     Bundle().apply {
+      val loggedModelId = model?.let(DeepLinkAnalytics::analyticsModelId) ?: modelName
       putString("event_type", eventType)
-      putString("model_id", modelName)
+      putString("model_id", loggedModelId)
       model?.let { putString("model_type", analyticsModelType(it).id) }
+      if (source != null) {
+        putString("source", source.paramValue)
+      }
     }
 
   /** Logs a `model_download` event with [params], with a matching `Analytics:` debug log. */

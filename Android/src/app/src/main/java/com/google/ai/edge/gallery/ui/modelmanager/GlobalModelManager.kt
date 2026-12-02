@@ -16,6 +16,7 @@
 
 package com.google.ai.edge.gallery.ui.modelmanager
 
+import androidx.compose.material3.rememberModalBottomSheetState
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -61,7 +62,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -99,6 +99,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.common.logButtonClick
 import com.google.ai.edge.gallery.data.BuiltInTaskId
+import com.google.ai.edge.gallery.data.DeepLinkSource
 import com.google.ai.edge.gallery.data.GalleryDeepLink
 import com.google.ai.edge.gallery.data.GalleryDeepLinkTarget
 import com.google.ai.edge.gallery.data.ImportOrigin
@@ -134,6 +135,7 @@ private data class ModelDetailsContext(
   val origin: ImportOrigin,
   val requestedTaskSlug: String? = null,
   val query: String? = null,
+  val deepLinkSource: DeepLinkSource? = null,
 )
 
 private data class ModelFocusRequest(
@@ -271,7 +273,13 @@ fun GlobalModelManager(
     )
   }
 
-  fun requestFocus(modelName: String, openTryIt: Boolean = false) {
+  fun requestFocus(modelName: String, openTryIt: Boolean = false, source: DeepLinkSource? = null) {
+    if (!openTryIt && source != null) {
+      viewModel.registerDeepLinkDownloadSource(
+        modelName = modelName,
+        source = source.toImportSource(),
+      )
+    }
     nextFocusRequestId += 1
     pendingFocus =
       ModelFocusRequest(
@@ -286,7 +294,11 @@ fun GlobalModelManager(
       is GalleryDeepLinkTarget.OpenModelManager -> {
         val focusEntry = target.entry as? ModelManagerEntry.FocusModel ?: return
         showHfExploreScreen = false
-        requestFocus(modelName = focusEntry.modelName, openTryIt = focusEntry.openTryIt)
+        requestFocus(
+          modelName = focusEntry.modelName,
+          openTryIt = focusEntry.openTryIt,
+          source = focusEntry.source,
+        )
       }
       is GalleryDeepLinkTarget.OpenTask -> {
         showHfExploreScreen = false
@@ -309,6 +321,7 @@ fun GlobalModelManager(
     origin: ImportOrigin,
     requestedTaskSlug: String? = null,
     query: String? = null,
+    deepLinkSource: DeepLinkSource? = null,
   ) {
     val currentState = viewModel.uiState.value
     val resolvedTarget =
@@ -316,6 +329,7 @@ fun GlobalModelManager(
         rawImportUrl = fileUrl,
         requestedTaskSlug = requestedTaskSlug,
         query = query,
+        source = deepLinkSource,
         models = viewModel.getAllModels(),
         tasks = currentState.tasks,
         downloadStatuses = currentState.modelDownloadStatus,
@@ -338,6 +352,7 @@ fun GlobalModelManager(
     origin: ImportOrigin,
     requestedTaskSlug: String? = null,
     query: String? = null,
+    deepLinkSource: DeepLinkSource? = null,
   ) {
     val requestId = ++activeRepoDetailsRequestId
     isLoadingModelCardDetails = true
@@ -356,6 +371,7 @@ fun GlobalModelManager(
             compatibleFileNames = compatibleFiles,
             requestedTaskSlug = requestedTaskSlug,
             query = query,
+            source = deepLinkSource,
             models = viewModel.getAllModels(),
             tasks = currentState.tasks,
             downloadStatuses = currentState.modelDownloadStatus,
@@ -369,6 +385,7 @@ fun GlobalModelManager(
               origin = origin,
               requestedTaskSlug = requestedTaskSlug,
               query = query,
+              deepLinkSource = deepLinkSource,
             )
         }
       } else {
@@ -409,19 +426,29 @@ fun GlobalModelManager(
         processModelUri(
           entry.url.toUri(),
           /* isWebImport= */ true,
-          ImportOrigin(source = OssModelImportLogger.Source.HF_URL),
+          ImportOrigin(
+            source = entry.source?.toImportSource() ?: OssModelImportLogger.Source.HF_URL
+          ),
         )
       }
       is ModelManagerEntry.ImportHuggingFaceRepo -> {
         openHuggingFaceRepoDetails(
           modelId = entry.modelId,
-          origin = ImportOrigin(source = OssModelImportLogger.Source.HF_URL),
+          origin =
+            ImportOrigin(
+              source = entry.source?.toImportSource() ?: OssModelImportLogger.Source.HF_URL
+            ),
           requestedTaskSlug = entry.requestedTaskSlug,
           query = entry.query,
+          deepLinkSource = entry.source,
         )
       }
       is ModelManagerEntry.FocusModel -> {
-        requestFocus(modelName = entry.modelName, openTryIt = entry.openTryIt)
+        requestFocus(
+          modelName = entry.modelName,
+          openTryIt = entry.openTryIt,
+          source = entry.source,
+        )
       }
     }
   }
@@ -561,17 +588,19 @@ fun GlobalModelManager(
 
   val handleClickModel: (Model) -> Unit = { model ->
     val tasksForModel = viewModel.getTasksForModel(model.name)
-    // If there is only one task for the model, navigate to the model directly.
-    if (tasksForModel.size == 1) {
-      onModelSelected(tasksForModel[0], model)
-    }
-    // If there are multiple tasks for the model, show a bottom sheet for the user to choose which
-    // task to use.
-    else if (tasksForModel.size > 1) {
-      taskCandidates.clear()
-      taskCandidates.addAll(tasksForModel)
-      modelForTaskCandidate = model
-      showTaskSelectorBottomSheet = true
+    when {
+      // If there is only one task for the model, navigate to the model directly.
+      tasksForModel.size == 1 -> {
+        onModelSelected(tasksForModel[0], model)
+      }
+      // If there are multiple tasks for the model, show a bottom sheet for the user to choose which
+      // task to use.
+      tasksForModel.size > 1 -> {
+        taskCandidates.clear()
+        taskCandidates.addAll(tasksForModel)
+        modelForTaskCandidate = model
+        showTaskSelectorBottomSheet = true
+      }
     }
   }
 
@@ -1004,6 +1033,7 @@ fun GlobalModelManager(
         val origin = details.origin
         val requestedTaskSlug = details.requestedTaskSlug
         val query = details.query
+        val deepLinkSource = details.deepLinkSource
         modelDetailsContext = null
         val fileUrl = GalleryDeepLink.huggingFaceResolveUrl(modelId = modelId, fileName = fileName)
         handleSelectedModelFileUrl(
@@ -1011,6 +1041,7 @@ fun GlobalModelManager(
           origin = origin,
           requestedTaskSlug = requestedTaskSlug,
           query = query,
+          deepLinkSource = deepLinkSource,
         )
       },
     )
@@ -1033,12 +1064,16 @@ private fun validateAndProcessModelUri(
       fileName != null && (fileName.endsWith(".task") || fileName.endsWith(".litertlm"))
     }
 
-  if (!hasValidExtension) {
-    onUnsupportedModelError(getErrorMessage(context, R.string.unsupported_file_type_error))
-  } else if (fileName != null && fileName.lowercase().contains("-web")) {
-    onUnsupportedModelError(getErrorMessage(context, R.string.unsupported_web_model_error))
-  } else {
-    onValidModelUri(uri)
+  when {
+    !hasValidExtension -> {
+      onUnsupportedModelError(getErrorMessage(context, R.string.unsupported_file_type_error))
+    }
+    fileName != null && "-web" in fileName.lowercase() -> {
+      onUnsupportedModelError(getErrorMessage(context, R.string.unsupported_web_model_error))
+    }
+    else -> {
+      onValidModelUri(uri)
+    }
   }
 }
 
@@ -1048,17 +1083,20 @@ private fun getErrorMessage(context: Context, resId: Int, vararg formatArgs: Any
 
 // Helper function to get the file name from a URI
 private fun getFileName(context: Context, uri: Uri): String? {
-  if (uri.scheme == "content") {
-    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-      if (cursor.moveToFirst()) {
-        val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-        if (nameIndex != -1) {
-          return cursor.getString(nameIndex)
+  when {
+    uri.scheme == "content" -> {
+      context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (nameIndex != -1) {
+            return cursor.getString(nameIndex)
+          }
         }
       }
     }
-  } else if (uri.scheme == "file" || isHttpOrHttps(uri)) {
-    return uri.lastPathSegment
+    uri.scheme == "file" || isHttpOrHttps(uri) -> {
+      return uri.lastPathSegment
+    }
   }
   return null
 }

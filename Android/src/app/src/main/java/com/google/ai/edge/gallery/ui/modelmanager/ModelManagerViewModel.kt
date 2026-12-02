@@ -1558,26 +1558,30 @@ constructor(
       model.markInitializationStarted()
 
       val onDoneFn: (error: String) -> Unit = { error ->
-        if (model.instance != null) {
-          Log.d(TAG, "Model '${model.name}' initialized successfully")
-          val backend = getModelCurrentAccelerator(model)
-          initializedBackends.getOrPut(model.name) { ConcurrentHashMap.newKeySet() }.add(backend)
+        when {
+          model.instance != null -> {
+            Log.d(TAG, "Model '${model.name}' initialized successfully")
+            val backend = getModelCurrentAccelerator(model)
+            initializedBackends.getOrPut(model.name) { ConcurrentHashMap.newKeySet() }.add(backend)
 
-          if (model.cleanUpAfterInit) {
-            Log.d(TAG, "Model '${model.name}' needs cleaning up after init.")
-            cleanupModel(context = context, task = task, model = model)
-            model.cleanUpAfterInit = false
-            model.resetInitialization()
-          } else {
-            model.markInitialized()
+            if (model.cleanUpAfterInit) {
+              Log.d(TAG, "Model '${model.name}' needs cleaning up after init.")
+              cleanupModel(context = context, task = task, model = model)
+              model.cleanUpAfterInit = false
+              model.resetInitialization()
+            } else {
+              model.markInitialized()
+            }
+            onDone()
           }
-          onDone()
-        } else if (error.isNotEmpty()) {
-          model.markInitializationFailed(error)
-          Log.d(TAG, "Model '${model.name}' failed to initialize")
-          onError(error)
-        } else {
-          model.markInitialized(null)
+          error.isNotEmpty() -> {
+            model.markInitializationFailed(error)
+            Log.d(TAG, "Model '${model.name}' failed to initialize")
+            onError(error)
+          }
+          else -> {
+            model.markInitialized(null)
+          }
         }
       }
 
@@ -1741,23 +1745,24 @@ constructor(
     }
 
     if (curModel.downloadInfo.imported) {
-      if (status.totalBytes > 0L) {
-        recordDiscoveredImportedModelSize(
-          modelName = curModel.name,
-          discoveredBytes = status.totalBytes,
-        )
-      } else if (
+      when {
+        status.totalBytes > 0L -> {
+          recordDiscoveredImportedModelSize(
+            modelName = curModel.name,
+            discoveredBytes = status.totalBytes,
+          )
+        }
         status.status == ModelDownloadStatusType.SUCCEEDED &&
-          hasUnknownImportedModelSize(curModel.name)
-      ) {
-        val modelPath = curModel.getPath(context = context)
-        viewModelScope.launch {
-          val onDiskBytes = withContext(ioDispatcher) { File(modelPath).length() }
-          if (onDiskBytes > 0L) {
-            recordDiscoveredImportedModelSize(
-              modelName = curModel.name,
-              discoveredBytes = onDiskBytes,
-            )
+          hasUnknownImportedModelSize(curModel.name) -> {
+          val modelPath = curModel.getPath(context = context)
+          viewModelScope.launch {
+            val onDiskBytes = withContext(ioDispatcher) { File(modelPath).length() }
+            if (onDiskBytes > 0L) {
+              recordDiscoveredImportedModelSize(
+                modelName = curModel.name,
+                discoveredBytes = onDiskBytes,
+              )
+            }
           }
         }
       }
@@ -2019,7 +2024,18 @@ constructor(
 
     if (origin != null) {
       ossModelImportLogger.logImportSuccess(source = origin.source, modelId = origin.modelId)
+      if (origin.source.isDeepLink) {
+        registerDeepLinkDownloadSource(modelName = model.name, source = origin.source)
+      }
     }
+  }
+
+  /**
+   * Registers a volatile, session-only closed-enum attribution [source] for the next download of
+   * [modelName].
+   */
+  fun registerDeepLinkDownloadSource(modelName: String, source: OssModelImportLogger.Source) {
+    downloadRepository.registerDownloadSource(modelName = modelName, source = source)
   }
 
   /**
@@ -2194,28 +2210,40 @@ constructor(
         authService.performTokenRequest(response.createTokenExchangeRequest()) {
           tokenResponse,
           tokenEx ->
-          if (tokenResponse != null) {
-            if (tokenResponse.accessToken == null) {
-              errorMessage = "Empty access token"
-            } else if (tokenResponse.refreshToken == null) {
-              errorMessage = "Empty refresh token"
-            } else if (tokenResponse.accessTokenExpirationTime == null) {
-              errorMessage = "Empty expiration time"
-            } else {
-              // Token exchange successful. Store the tokens securely
-              Log.d(TAG, "Token exchange successful. Storing tokens...")
-              saveAccessToken(
-                accessToken = tokenResponse.accessToken!!,
-                refreshToken = tokenResponse.refreshToken!!,
-                expiresAt = tokenResponse.accessTokenExpirationTime!!,
-              )
-              curAccessToken = tokenResponse.accessToken!!
-              Log.d(TAG, "Token successfully saved.")
+          when {
+            tokenResponse != null -> {
+              val accessToken = tokenResponse.accessToken
+              val refreshToken = tokenResponse.refreshToken
+              val expiresAt = tokenResponse.accessTokenExpirationTime
+              when {
+                accessToken == null -> {
+                  errorMessage = "Empty access token"
+                }
+                refreshToken == null -> {
+                  errorMessage = "Empty refresh token"
+                }
+                expiresAt == null -> {
+                  errorMessage = "Empty expiration time"
+                }
+                else -> {
+                  // Token exchange successful. Store the tokens securely
+                  Log.d(TAG, "Token exchange successful. Storing tokens...")
+                  saveAccessToken(
+                    accessToken = accessToken,
+                    refreshToken = refreshToken,
+                    expiresAt = expiresAt,
+                  )
+                  curAccessToken = accessToken
+                  Log.d(TAG, "Token successfully saved.")
+                }
+              }
             }
-          } else if (tokenEx != null) {
-            errorMessage = "Token exchange failed: ${tokenEx.message}"
-          } else {
-            errorMessage = "Token exchange failed"
+            tokenEx != null -> {
+              errorMessage = "Token exchange failed: ${tokenEx.message}"
+            }
+            else -> {
+              errorMessage = "Token exchange failed"
+            }
           }
           if (errorMessage == null) {
             onTokenRequested(TokenRequestResult(status = TokenRequestResultType.SUCCEEDED))
@@ -2787,34 +2815,38 @@ constructor(
     val groupedTasks = tasks.groupBy { it.category.id }
     val groupedSortedTasks: MutableMap<String, List<Task>> = mutableMapOf()
     // Sort the tasks in categories by pre-defined order. Sort other tasks by label.
-    for (categoryId in groupedTasks.keys) {
-      val sortedTasks =
-        groupedTasks[categoryId]!!.sortedWith { a, b ->
-          if (categoryId == Category.LLM.id) {
-            val order: List<String> =
-              when (categoryId) {
-                Category.LLM.id -> PREDEFINED_LLM_TASK_ORDER
-                else -> listOf()
-              }
-            val indexA = order.indexOf(a.id)
-            val indexB = order.indexOf(b.id)
-            if (indexA != -1 && indexB != -1) {
+    for ((categoryId, categoryTasks) in groupedTasks) {
+      val sortedTasks = categoryTasks.sortedWith { a, b ->
+        if (categoryId == Category.LLM.id) {
+          val order: List<String> =
+            when (categoryId) {
+              Category.LLM.id -> PREDEFINED_LLM_TASK_ORDER
+              else -> listOf()
+            }
+          val indexA = order.indexOf(a.id)
+          val indexB = order.indexOf(b.id)
+          when {
+            indexA != -1 && indexB != -1 -> {
               indexA.compareTo(indexB)
-            } else if (indexA != -1) {
+            }
+            indexA != -1 -> {
               -1
-            } else if (indexB != -1) {
+            }
+            indexB != -1 -> {
               1
-            } else {
-              val ca = categoryMap[a.id]!!
-              val cb = categoryMap[b.id]!!
+            }
+            else -> {
+              val ca = checkNotNull(categoryMap[a.id])
+              val cb = checkNotNull(categoryMap[b.id])
               val caLabel = getCategoryLabel(context = context, category = ca)
               val cbLabel = getCategoryLabel(context = context, category = cb)
               caLabel.compareTo(cbLabel)
             }
-          } else {
-            a.label.compareTo(b.label)
           }
+        } else {
+          a.label.compareTo(b.label)
         }
+      }
       for ((index, task) in sortedTasks.withIndex()) {
         task.index = index
       }
@@ -2827,10 +2859,13 @@ constructor(
   private fun getCategoryLabel(context: Context, category: CategoryInfo): String {
     val stringRes = category.labelStringRes
     val label = category.label
-    if (stringRes != null) {
-      return context.getString(stringRes)
-    } else if (label != null) {
-      return label
+    when {
+      stringRes != null -> {
+        return context.getString(stringRes)
+      }
+      label != null -> {
+        return label
+      }
     }
     return context.getString(R.string.category_unlabeled)
   }
