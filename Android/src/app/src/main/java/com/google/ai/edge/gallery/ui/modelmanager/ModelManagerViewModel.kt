@@ -101,6 +101,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.io.IOException
+import java.util.Locale
 import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -294,6 +295,10 @@ private val PREDEFINED_LLM_TASK_ORDER =
     BuiltInTaskId.MP_SCRAPBOOK,
     BuiltInTaskId.LLM_XR_LANGUAGE_TEACHER,
   )
+
+private val PREDEFINED_LLM_TASK_ORDER_TASK_SELECTOR =
+  listOf(BuiltInTaskId.LLM_CHAT) +
+    PREDEFINED_LLM_TASK_ORDER.filterNot { it == BuiltInTaskId.LLM_CHAT }
 
 /**
  * A download waiting for the user to agree to use mobile data (see
@@ -683,8 +688,25 @@ constructor(
     return uiState.value.tasks.filter { it.id in ids }
   }
 
+  /**
+   * Returns active tasks that include [modelName], ordered by
+   * [PREDEFINED_LLM_TASK_ORDER_TASK_SELECTOR] (with AI Chat first), followed by label order for any
+   * remaining tasks.
+   */
   fun getTasksForModel(modelName: String): List<Task> {
-    return uiState.value.tasks.filter { task -> task.models.any { it.name == modelName } }
+    return uiState.value.tasks
+      .filter { task -> task.models.any { it.name == modelName } }
+      .sortedWith(
+        compareBy<Task>(
+          { task ->
+            PREDEFINED_LLM_TASK_ORDER_TASK_SELECTOR.indexOf(task.id).let {
+              if (it >= 0) it else Int.MAX_VALUE
+            }
+          },
+          { it.label.lowercase(Locale.ROOT) },
+          { it.id },
+        )
+      )
   }
 
   fun getCustomTaskByTaskId(id: String): CustomTask? {
