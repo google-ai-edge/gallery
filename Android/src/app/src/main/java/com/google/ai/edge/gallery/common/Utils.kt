@@ -554,11 +554,12 @@ fun isTensorG6(context: Context? = null): Boolean =
  * where `Build.SOC_MODEL` may differ from the canonical Tensor generation name, this falls back to
  * the Pixel Experience feature / model checks used by [isTensorG4], [isTensorG5], and [isTensorG6].
  */
-fun resolveEffectiveSoc(context: Context? = null): String =
+fun resolveEffectiveSoc(context: Context? = null, fallbackSoc: String = ""): String =
   when {
     isTensorG4(context) -> "tensor g4"
     isTensorG5(context) -> "tensor g5"
     isTensorG6(context) -> "tensor g6"
+    fallbackSoc.isNotEmpty() -> fallbackSoc.lowercase(Locale.ROOT)
     Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> Build.SOC_MODEL.lowercase(Locale.ROOT)
     else -> ""
   }
