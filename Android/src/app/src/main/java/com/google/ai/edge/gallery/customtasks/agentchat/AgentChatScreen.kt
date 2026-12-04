@@ -867,7 +867,9 @@ private fun resetSessionWithCurrentSkillsAndMcps(
   initialMessages: List<ChatMessage> = listOf(),
   clearHistory: Boolean = true,
 ) {
-  viewModel.resetConversationSkills()
+  if (clearHistory) {
+    viewModel.resetConversationSkills()
+  }
   val model = modelManagerViewModel.uiState.value.selectedModel
   val litertMessages = initialMessages.mapNotNull { convertToLitertMessage(it) }
   val toolsPrompt = agentTools.mcpManagerViewModel.getToolsPrompt()

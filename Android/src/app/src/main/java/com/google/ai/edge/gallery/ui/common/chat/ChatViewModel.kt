@@ -632,6 +632,12 @@ abstract class ChatViewModel(
   }
 
   /**
+   * Returns optional per-session enabled skill names to persist when saving the current session, or
+   * `null` for tasks that do not track per-session skills.
+   */
+  protected open suspend fun sessionEnabledSkillNames(): List<String>? = null
+
+  /**
    * Snapshots and persists the current in-memory messages for [model] to the active session history
    * if non-empty.
    */
@@ -643,6 +649,7 @@ abstract class ChatViewModel(
     val currentMessages = _uiState.value.messagesByModel[model.name]?.toList().orEmpty()
     if (currentMessages.isNotEmpty()) {
       try {
+        val enabledSkillNames = sessionEnabledSkillNames()
         val protoMessages =
           ChatMessageMapper.serializeMessages(currentMessages, sessionId, llmSessionManager)
         llmSessionManager.saveSessionHistory(
@@ -650,6 +657,7 @@ abstract class ChatViewModel(
           messages = protoMessages,
           originalModel = model.name,
           taskId = taskId,
+          enabledSkillNames = enabledSkillNames,
         )
       } catch (e: CancellationException) {
         throw e
@@ -947,22 +955,27 @@ abstract class ChatViewModel(
    * @param messages List of messages to save.
    * @param originalModel The model active when the session was created.
    * @param taskId The task associated with this session.
+   * @param enabledSkillNames Optional per-session enabled skill names snapshot; when `null`,
+   *   defaults to [sessionEnabledSkillNames].
    */
   fun saveSession(
     sessionId: String,
     messages: List<ChatMessage>,
     originalModel: String,
     taskId: String,
+    enabledSkillNames: List<String>? = null,
   ) {
     val messagesSnapshot = messages.toList()
     viewModelScope.launch(Dispatchers.IO) {
       val protoMessages =
         ChatMessageMapper.serializeMessages(messagesSnapshot, sessionId, llmSessionManager)
+      val resolvedEnabledSkillNames = enabledSkillNames ?: sessionEnabledSkillNames()
       llmSessionManager.saveSessionHistory(
         sessionId = sessionId,
         messages = protoMessages,
         originalModel = originalModel,
         taskId = taskId,
+        enabledSkillNames = resolvedEnabledSkillNames,
       )
     }
   }

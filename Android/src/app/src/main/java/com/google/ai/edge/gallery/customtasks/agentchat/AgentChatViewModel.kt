@@ -23,12 +23,12 @@ import com.google.ai.edge.gallery.data.DataStoreRepository
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.SystemPromptRepository
 import com.google.ai.edge.gallery.di.IoDispatcher
+import com.google.ai.edge.gallery.proto.ChatSessionProto
 import com.google.ai.edge.gallery.skills.ConversationSkillsProvider
 import com.google.ai.edge.gallery.skills.SlashSkillMatcher
 import com.google.ai.edge.gallery.tools.ToolAction
 import com.google.ai.edge.gallery.ui.llmchat.LlmChatViewModel
 import dagger.hilt.android.lifecycle.HiltViewModel
-import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.channels.SendChannel
@@ -52,7 +52,6 @@ constructor(
     ioDispatcher = ioDispatcher,
   ) {
 
-  private val pendingSkillActivations = AtomicReference<Set<String>>(emptySet())
   private var agentBaseSystemPromptTemplate: String? = null
   private var agentToolsPrompt: String = ""
   private var agentActionChannel: SendChannel<ToolAction>? = null
@@ -74,8 +73,32 @@ constructor(
   }
 
   override fun clearConversationState(model: Model?) {
-    pendingSkillActivations.set(emptySet())
-    conversationSkillsProvider.clearActivatedSkills()
+    conversationSkillsProvider.clearSessionSkills()
+  }
+
+  override fun restoreConversationState(session: ChatSessionProto, model: Model) {
+    if (session.hasEnabledSkills()) {
+      conversationSkillsProvider.setSessionSkillNames(session.enabledSkills.skillNamesList)
+    } else {
+      conversationSkillsProvider.clearSessionSkills()
+    }
+  }
+
+  override suspend fun sessionEnabledSkillNames(): List<String>? {
+    val pinnedKeys = conversationSkillsProvider.sessionSkillNames.value
+    if (pinnedKeys != null) {
+      val allSkills = conversationSkillsProvider.getAllSkills()
+      if (allSkills.isEmpty()) {
+        return pinnedKeys.toList()
+      }
+      return allSkills.mapNotNull { skill ->
+        skill.name.takeIf { ConversationSkillsProvider.sessionKey(it) in pinnedKeys }
+      }
+    }
+    if (conversationSkillsProvider.getAllSkills().isEmpty()) {
+      return null
+    }
+    return conversationSkillsProvider.getAvailableSkills().map { it.name }
   }
 
   override fun defaultActionChannel(): SendChannel<ToolAction>? = agentActionChannel
@@ -101,29 +124,18 @@ constructor(
       return false
     }
     val selectedSkills = SlashSkillMatcher.selectedSkills(input = input, skills = allSkills)
-    val activeNormalizedNames =
-      conversationSkillsProvider.getAvailableSkills().mapTo(mutableSetOf()) {
-        SlashSkillMatcher.normalizedName(it.name)
-      }
-    val disabledSkillNames =
-      selectedSkills
-        .map { it.name }
-        .filter { SlashSkillMatcher.normalizedName(it) !in activeNormalizedNames }
-    val added = conversationSkillsProvider.activateNewSkills(disabledSkillNames)
-    if (added.isEmpty()) {
+    if (selectedSkills.isEmpty()) {
       return false
     }
-    pendingSkillActivations.updateAndGet { current -> current + added }
-    return true
+    return conversationSkillsProvider.activateSkills(selectedSkills.map { it.name })
   }
 
   override fun onRuntimeResetSucceeded(model: Model) {
-    pendingSkillActivations.set(emptySet())
+    conversationSkillsProvider.commitPendingActivation()
   }
 
   override fun onRuntimeResetFailed(model: Model) {
-    val pending = pendingSkillActivations.getAndSet(emptySet())
-    conversationSkillsProvider.deactivateSkills(pending)
+    conversationSkillsProvider.rollbackPendingActivation()
   }
 
   override suspend fun resolveSystemInstructionForReset(

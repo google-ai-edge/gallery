@@ -76,6 +76,14 @@ message AudioMessageProto {
   int32 sample_rate = 2;
 }
 
+// Snapshot of skill names enabled for an Agent Skills chat session.
+// Wrapped in a message so proto3 presence distinguishes legacy/non-skill
+// sessions (unset) from sessions where all skills were explicitly disabled
+// (present with an empty list).
+message EnabledSkillsProto {
+  repeated string skill_names = 1;
+}
+
 // Represents a saved chat session containing a history of messages.
 message ChatSessionProto {
   // Unique identifier for the session.
@@ -90,4 +98,7 @@ message ChatSessionProto {
   string task_id = 5;
   // The list of messages in the session history.
   repeated ChatMessageProto messages = 6;
+  // Optional snapshot of skill names enabled during this session (used by Agent
+  // Skills; unset for tasks without per-session skills or legacy sessions).
+  EnabledSkillsProto enabled_skills = 7;
 }

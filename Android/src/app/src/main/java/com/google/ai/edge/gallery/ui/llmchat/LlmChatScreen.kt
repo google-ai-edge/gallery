@@ -365,6 +365,7 @@ fun ChatViewWrapper(
             val messages = ChatMessageMapper.deserializeProtoMessages(session.messagesList)
             ensureActive()
             viewModel.currentSessionId = session.sessionId
+            viewModel.restoreConversationState(session = session, model = selectedModel)
             viewModel.setRestoredMessages(model = selectedModel, messages = messages)
             onResetSessionClickedOverride(task, selectedModel, messages, /* clearHistory= */ false)
           } catch (e: CancellationException) {

@@ -27,6 +27,7 @@ import com.google.ai.edge.gallery.di.IoDispatcher
 import com.google.ai.edge.gallery.proto.ChatMessageProto
 import com.google.ai.edge.gallery.proto.ChatSessionProto
 import com.google.ai.edge.gallery.proto.ChatSideProto
+import com.google.ai.edge.gallery.proto.EnabledSkillsProto
 import com.google.ai.edge.gallery.runtime.CleanUpListener
 import com.google.ai.edge.gallery.runtime.ResultListener
 import com.google.ai.edge.gallery.runtime.runtimeHelper
@@ -267,6 +268,7 @@ constructor(
     messages: List<ChatMessageProto>,
     originalModel: String?,
     taskId: String?,
+    enabledSkillNames: List<String>?,
   ): Unit =
     withContext(ioDispatcher) {
       val existingSessions = chatSessionRepository.getAllChatSessions()
@@ -291,7 +293,7 @@ constructor(
           ?: existing?.title?.ifEmpty { null }
           ?: "New Chat Session"
 
-      val updatedSession =
+      val sessionBuilder =
         ChatSessionProto.newBuilder()
           .setSessionId(sessionId)
           .setTitle(title)
@@ -299,9 +301,15 @@ constructor(
           .setOriginalModel(resolvedOriginalModel)
           .setTaskId(resolvedTaskId)
           .addAllMessages(messages)
-          .build()
+      if (enabledSkillNames != null) {
+        sessionBuilder.setEnabledSkills(
+          EnabledSkillsProto.newBuilder().addAllSkillNames(enabledSkillNames).build()
+        )
+      } else if (existing?.hasEnabledSkills() == true) {
+        sessionBuilder.setEnabledSkills(existing.enabledSkills)
+      }
 
-      chatSessionRepository.saveChatSession(updatedSession)
+      chatSessionRepository.saveChatSession(sessionBuilder.build())
     }
 
   override suspend fun cacheSessionImages(sessionId: String, bitmaps: List<Bitmap>): List<String> =

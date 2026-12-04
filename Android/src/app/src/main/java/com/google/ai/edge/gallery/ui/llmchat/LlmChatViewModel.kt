@@ -554,6 +554,14 @@ open class LlmChatViewModelBase(
   /** Hook invoked when starting a new conversation or restoring a persisted session. */
   protected open fun clearConversationState(model: Model? = null) {}
 
+  /**
+   * Restores subclass-owned per-conversation state when loading [session] into [model]. Defaults to
+   * clearing any previous conversation state.
+   */
+  open fun restoreConversationState(session: ChatSessionProto, model: Model) {
+    clearConversationState(model)
+  }
+
   /** Hook providing the default [ToolAction] channel before a session reset is recorded. */
   protected open fun defaultActionChannel(): SendChannel<ToolAction>? = null
 
@@ -668,15 +676,20 @@ open class LlmChatViewModelBase(
           val messages = ChatMessageMapper.deserializeProtoMessages(session.messagesList)
           ensureActive()
 
-          clearConversationState(model)
+          restoreConversationState(session = session, model = model)
           currentSessionId = session.sessionId
           setRestoredMessages(model = model, messages = messages)
 
+          val resolvedSystemInstruction =
+            resolveSystemInstructionForReset(
+              model = model,
+              baseSystemInstruction = systemInstruction ?: _uiSystemPrompt.value.ifEmpty { null },
+            )
           val litertMessages = messages.mapNotNull { convertToLitertMessage(it) }
           executeResetSession(
             task = task,
             model = model,
-            systemInstruction = systemInstruction ?: _uiSystemPrompt.value.ifEmpty { null },
+            systemInstruction = resolvedSystemInstruction,
             supportImage = supportImage,
             supportAudio = supportAudio,
             initialMessages = litertMessages,
