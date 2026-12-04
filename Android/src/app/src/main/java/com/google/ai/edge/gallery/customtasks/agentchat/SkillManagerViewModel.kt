@@ -36,7 +36,9 @@ import com.google.ai.edge.gallery.data.AllowedSkill
 import com.google.ai.edge.gallery.data.DataStoreRepository
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.proto.Skill
+import com.google.ai.edge.gallery.skills.ConversationSkillsProvider
 import com.google.ai.edge.gallery.skills.SkillManager
+import com.google.ai.edge.gallery.skills.SkillSessionSelection
 import com.google.ai.edge.gallery.skills.getJsSkillUrl
 import com.google.ai.edge.gallery.skills.getJsSkillWebviewUrl
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -207,7 +209,7 @@ class SkillManagerViewModel @Inject constructor(val skillManager: SkillManager) 
   }
 
   fun validateAndAddSkillFromLocalImport(
-    onSuccess: () -> Unit,
+    onSuccess: (Skill) -> Unit,
     onValidationError: (error: String) -> Unit,
   ) {
     // Set validation state to true and clear any previous errors.
@@ -225,10 +227,10 @@ class SkillManagerViewModel @Inject constructor(val skillManager: SkillManager) 
 
     viewModelScope.launch {
       try {
-        val unused =
+        val importedSkill =
           skillManager.addSkillFromLocalImport(directoryUri, _uiState.value.featuredSkills)
         syncSkillsFromManager()
-        onSuccess()
+        onSuccess(importedSkill)
       } catch (e: Exception) {
         val error = e.message ?: "Failed to import local skill"
         setValidationError(error)
@@ -281,6 +283,89 @@ class SkillManagerViewModel @Inject constructor(val skillManager: SkillManager) 
   fun setAllSkillsSelected(selected: Boolean) {
     skillManager.setAllSkillsSelected(selected)
     syncSkillsFromManager()
+  }
+
+  /**
+   * Updates [skillState]'s enabled state in both the active session snapshot (when pinned) and
+   * global [SkillManager] preferences without flipping `userModifiedSelection` on an already
+   * globally disabled session-only skill.
+   */
+  fun setSkillEnabled(
+    skillState: SkillState,
+    enabled: Boolean,
+    sessionSkillNames: Set<String>?,
+    onSessionSkillNamesChanged: (Set<String>?) -> Unit,
+  ) {
+    if (sessionSkillNames == null) {
+      setSkillSelected(skillState, enabled)
+      return
+    }
+    val key = ConversationSkillsProvider.sessionKey(skillState.skill.name)
+    if (enabled) {
+      if (key.isNotEmpty()) {
+        onSessionSkillNamesChanged(sessionSkillNames + key)
+      }
+      setSkillSelected(skillState, true)
+    } else {
+      onSessionSkillNamesChanged(sessionSkillNames - key)
+      val isGloballySelected =
+        uiState.value.skills
+          .firstOrNull { ConversationSkillsProvider.sessionKey(it.skill.name) == key }
+          ?.skill
+          ?.selected ?: skillState.skill.selected
+      if (isGloballySelected) {
+        setSkillSelected(skillState, false)
+      }
+    }
+  }
+
+  /** Enables or disables all skills globally and in the active session snapshot if pinned. */
+  fun setAllSkillsEnabled(
+    enabled: Boolean,
+    sessionSkillNames: Set<String>?,
+    onSessionSkillNamesChanged: (Set<String>?) -> Unit,
+  ) {
+    setAllSkillsSelected(selected = enabled)
+    if (sessionSkillNames != null) {
+      val updated =
+        if (enabled) {
+          SkillSessionSelection.sessionKeys(uiState.value.skills.map { it.skill })
+        } else {
+          emptySet()
+        }
+      onSessionSkillNamesChanged(updated)
+    }
+  }
+
+  /** Deletes [name] globally and removes it from the active session snapshot if pinned. */
+  fun deleteSkill(
+    name: String,
+    sessionSkillNames: Set<String>?,
+    onSessionSkillNamesChanged: (Set<String>?) -> Unit,
+  ) {
+    deleteSkill(name = name)
+    if (sessionSkillNames != null) {
+      val key = ConversationSkillsProvider.sessionKey(name)
+      if (key in sessionSkillNames) {
+        onSessionSkillNamesChanged(sessionSkillNames - key)
+      }
+    }
+  }
+
+  /** Deletes [names] globally and removes them from the active session snapshot if pinned. */
+  fun deleteSkills(
+    names: Set<String>,
+    sessionSkillNames: Set<String>?,
+    onSessionSkillNamesChanged: (Set<String>?) -> Unit,
+  ) {
+    deleteSkills(names)
+    if (sessionSkillNames != null) {
+      val keysToRemove = names.mapTo(hashSetOf()) { ConversationSkillsProvider.sessionKey(it) }
+      val updated = sessionSkillNames - keysToRemove
+      if (updated.size != sessionSkillNames.size) {
+        onSessionSkillNamesChanged(updated)
+      }
+    }
   }
 
   fun getSelectedSkills(): List<Skill> {

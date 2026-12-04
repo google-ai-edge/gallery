@@ -93,7 +93,7 @@ fun LlmChatScreen(
   showImagePicker: Boolean = false,
   showAudioPicker: Boolean = false,
   showTextFilePicker: Boolean = false,
-  getActiveSkills: () -> List<String> = { emptyList() },
+  getActiveSkills: (String) -> List<String> = { emptyList() },
   skillCount: Int = 0,
   mcpCount: Int = 0,
   mcpToolsCount: Int = 0,
@@ -248,7 +248,7 @@ fun ChatViewWrapper(
   showImagePicker: Boolean = false,
   showAudioPicker: Boolean = false,
   showTextFilePicker: Boolean = false,
-  getActiveSkills: () -> List<String> = { emptyList() },
+  getActiveSkills: (String) -> List<String> = { emptyList() },
   skillCount: Int = 0,
   mcpCount: Int = 0,
   mcpToolsCount: Int = 0,
@@ -313,7 +313,7 @@ fun ChatViewWrapper(
           allowThinking = task.allowCapability(ModelCapability.LLM_THINKING, model),
         )
 
-        val activeSkills = getActiveSkills()
+        val activeSkills = getActiveSkills(text)
         Log.d(
           TAG,
           "Analytics: generate_action, capability_name=${task.id}, active_skills=${activeSkills.joinToString(",")}, active_mcp_servers_count=$mcpCount, active_mcp_tools_count=$mcpToolsCount",

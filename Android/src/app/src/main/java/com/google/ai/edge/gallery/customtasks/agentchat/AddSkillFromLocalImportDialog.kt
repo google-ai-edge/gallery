@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.google.ai.edge.gallery.R
+import com.google.ai.edge.gallery.proto.Skill
 import com.google.ai.edge.gallery.skills.getDisplayName
 
 private const val TAG = "AGAddSkillFromLocalImportDialog"
@@ -63,7 +64,7 @@ private const val TAG = "AGAddSkillFromLocalImportDialog"
 fun AddSkillFromLocalImportDialog(
   skillManagerViewModel: SkillManagerViewModel,
   onDismissRequest: () -> Unit,
-  onSuccess: () -> Unit,
+  onSuccess: (Skill) -> Unit,
 ) {
   val uiState by skillManagerViewModel.uiState.collectAsState()
   val validating = uiState.validating
@@ -175,9 +176,9 @@ fun AddSkillFromLocalImportDialog(
                     showReplaceSkillConfirmationDialog = true
                   } else {
                     skillManagerViewModel.validateAndAddSkillFromLocalImport(
-                      onSuccess = {
+                      onSuccess = { importedSkill ->
                         onDismissRequest()
-                        onSuccess()
+                        onSuccess(importedSkill)
                       },
                       onValidationError = {},
                     )
@@ -203,9 +204,9 @@ fun AddSkillFromLocalImportDialog(
           onClick = {
             showReplaceSkillConfirmationDialog = false
             skillManagerViewModel.validateAndAddSkillFromLocalImport(
-              onSuccess = {
+              onSuccess = { importedSkill ->
                 onDismissRequest()
-                onSuccess()
+                onSuccess(importedSkill)
               },
               onValidationError = {},
             )

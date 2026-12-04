@@ -506,6 +506,7 @@ open class LlmChatViewModelBase(
     enableConversationConstrainedDecoding: Boolean = false,
     initialMessages: List<Message> = listOf(),
     clearHistory: Boolean = true,
+    clearConversationState: Boolean = clearHistory,
   ) {
     currentTaskId = task.id
     loadAutoCompact(task.id)
@@ -523,6 +524,7 @@ open class LlmChatViewModelBase(
           enableConversationConstrainedDecoding = enableConversationConstrainedDecoding,
           initialMessages = initialMessages,
           clearHistory = clearHistory,
+          clearConversationState = clearConversationState,
         )
       }
   }
@@ -579,6 +581,7 @@ open class LlmChatViewModelBase(
     enableConversationConstrainedDecoding: Boolean = false,
     initialMessages: List<Message> = listOf(),
     clearHistory: Boolean = true,
+    clearConversationState: Boolean = clearHistory,
   ) {
     setIsResettingSession(true)
     try {
@@ -590,8 +593,10 @@ open class LlmChatViewModelBase(
           supportAudio = supportAudio,
           enableConversationConstrainedDecoding = enableConversationConstrainedDecoding,
         )
-      if (clearHistory) {
+      if (clearConversationState) {
         clearConversationState(model)
+      }
+      if (clearHistory) {
         currentSessionId = generateSessionId()
         clearAllMessages(model = model)
       }

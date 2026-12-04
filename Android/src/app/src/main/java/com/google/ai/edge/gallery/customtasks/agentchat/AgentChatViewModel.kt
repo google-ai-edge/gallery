@@ -24,7 +24,9 @@ import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.SystemPromptRepository
 import com.google.ai.edge.gallery.di.IoDispatcher
 import com.google.ai.edge.gallery.proto.ChatSessionProto
+import com.google.ai.edge.gallery.proto.Skill
 import com.google.ai.edge.gallery.skills.ConversationSkillsProvider
+import com.google.ai.edge.gallery.skills.SkillSessionSelection
 import com.google.ai.edge.gallery.skills.SlashSkillMatcher
 import com.google.ai.edge.gallery.tools.ToolAction
 import com.google.ai.edge.gallery.ui.llmchat.LlmChatViewModel
@@ -32,6 +34,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.flow.StateFlow
 
 @HiltViewModel
 class AgentChatViewModel
@@ -55,6 +58,82 @@ constructor(
   private var agentBaseSystemPromptTemplate: String? = null
   private var agentToolsPrompt: String = ""
   private var agentActionChannel: SendChannel<ToolAction>? = null
+
+  /**
+   * Normalized skill names pinned for the active conversation, or `null` when delegating directly
+   * to global skill defaults.
+   */
+  val sessionSkillNames: StateFlow<Set<String>?> = conversationSkillsProvider.sessionSkillNames
+
+  /**
+   * Updates the active conversation's pinned skill names, or clears the session override when
+   * `null`.
+   */
+  fun setSessionSkillNames(skillNames: Collection<String>?) {
+    conversationSkillsProvider.setSessionSkillNames(skillNames)
+  }
+
+  /**
+   * Returns whether [skill] is effectively enabled for the active conversation, consulting
+   * [sessionSkillNames] when pinned and otherwise falling back to global [Skill.getSelected].
+   */
+  fun isSkillEnabled(
+    skill: Skill,
+    sessionSkillNames: Set<String>? = conversationSkillsProvider.sessionSkillNames.value,
+  ): Boolean {
+    return SkillSessionSelection.isSkillEnabled(skill, sessionSkillNames)
+  }
+
+  /**
+   * Reconciles the pinned session skill snapshot after the user dismisses the skills sheet with
+   * changes. Clears the session override when the effective enabled skills match global defaults;
+   * otherwise preserves the confirmed non-default snapshot across the subsequent reset.
+   *
+   * @return `true` if the session snapshot differs from global defaults and should be preserved
+   *   across the reset.
+   */
+  fun reconcileSessionSkillsAfterSheetDismiss(allSkills: List<Skill>): Boolean {
+    val pinned = conversationSkillsProvider.sessionSkillNames.value ?: return false
+    val globalEnabledKeys = SkillSessionSelection.sessionKeys(allSkills.filter { it.selected })
+    val effectiveEnabledKeys =
+      SkillSessionSelection.sessionKeys(
+        allSkills.filter { SkillSessionSelection.isSkillEnabled(it, pinned) }
+      )
+    if (effectiveEnabledKeys == globalEnabledKeys) {
+      conversationSkillsProvider.clearSessionSkills()
+      return false
+    }
+    if (effectiveEnabledKeys != pinned) {
+      conversationSkillsProvider.setSessionSkillNames(effectiveEnabledKeys)
+    }
+    return true
+  }
+
+  /**
+   * Returns the subset of [skills] effectively enabled for the active conversation, optionally
+   * unioned with any skills slash-referenced in [includingSlashInput] (for synchronous analytics
+   * logging before [generateResponse] finishes activating them).
+   */
+  fun effectiveEnabledSkills(
+    skills: List<Skill>,
+    includingSlashInput: String? = null,
+    sessionSkillNames: Set<String>? = conversationSkillsProvider.sessionSkillNames.value,
+  ): List<Skill> {
+    val slashSelectedKeys =
+      if (!includingSlashInput.isNullOrEmpty()) {
+        SlashSkillMatcher.selectedSkills(input = includingSlashInput, skills = skills).mapTo(
+          hashSetOf()
+        ) {
+          ConversationSkillsProvider.sessionKey(it.name)
+        }
+      } else {
+        emptySet()
+      }
+    return skills.filter { skill ->
+      isSkillEnabled(skill, sessionSkillNames) ||
+        ConversationSkillsProvider.sessionKey(skill.name) in slashSelectedKeys
+    }
+  }
 
   /** Updates Agent Skills session configuration used when rebuilding the runtime prompt. */
   fun configureAgentSession(

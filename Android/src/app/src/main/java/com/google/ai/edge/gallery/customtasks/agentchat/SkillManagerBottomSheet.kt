@@ -88,6 +88,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -112,6 +113,8 @@ import com.google.ai.edge.gallery.data.AgentSkillsURLs
 import com.google.ai.edge.gallery.data.MAX_RECOMMENDED_SKILL_COUNT
 import com.google.ai.edge.gallery.firebaseAnalytics
 import com.google.ai.edge.gallery.proto.Skill
+import com.google.ai.edge.gallery.skills.ConversationSkillsProvider
+import com.google.ai.edge.gallery.skills.SkillSessionSelection
 import com.google.ai.edge.gallery.tools.getSkillSecretKey
 import com.google.ai.edge.gallery.ui.common.FloatingBanner
 import com.google.ai.edge.gallery.ui.common.GalleryWebView
@@ -167,6 +170,8 @@ fun SkillManagerBottomSheet(
   agentTools: AgentTools,
   skillManagerViewModel: SkillManagerViewModel,
   onDismiss: (selectedSkillsChanged: Boolean) -> Unit,
+  sessionSkillNames: Set<String>? = null,
+  onSessionSkillNamesChanged: (Set<String>?) -> Unit = {},
 ) {
   val uiState by skillManagerViewModel.uiState.collectAsState()
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -186,7 +191,29 @@ fun SkillManagerBottomSheet(
   var addSkillOptionTypeToConfirm by remember { mutableStateOf<AddSkillOptionType?>(null) }
   var skillToEditIndex by remember { mutableIntStateOf(-1) }
   var searchQuery by remember { mutableStateOf("") }
-  var savedSelectedSkillsNamesAndDescriptions by remember { mutableStateOf("") }
+  val latestSessionSkillNames by rememberUpdatedState(sessionSkillNames)
+  var hasCapturedInitialSnapshot by remember { mutableStateOf(!uiState.loading) }
+  var savedEffectiveSkillsSignature by remember {
+    mutableStateOf(
+      if (!uiState.loading) {
+        SkillSessionSelection.effectiveSkillsSignature(
+          uiState.skills.map { it.skill },
+          sessionSkillNames,
+        )
+      } else {
+        emptyList()
+      }
+    )
+  }
+  var knownSkillNames by remember {
+    mutableStateOf(
+      if (!uiState.loading) {
+        SkillSessionSelection.sessionKeys(uiState.skills.map { it.skill })
+      } else {
+        emptySet()
+      }
+    )
+  }
   var filteredSkills by remember { mutableStateOf(uiState.skills) }
   val listState = rememberLazyListState()
   val uriHandler = LocalUriHandler.current
@@ -201,7 +228,11 @@ fun SkillManagerBottomSheet(
 
   var showSkillLimitBanner by remember { mutableStateOf(false) }
   val selectedSkillsCount by remember {
-    derivedStateOf { uiState.skills.count { it.skill.selected } }
+    derivedStateOf {
+      uiState.skills.count {
+        SkillSessionSelection.isSkillEnabled(it.skill, latestSessionSkillNames)
+      }
+    }
   }
 
   LaunchedEffect(selectedSkillsCount) {
@@ -248,18 +279,39 @@ fun SkillManagerBottomSheet(
     }
   }
 
-  LaunchedEffect(Unit) {
-    savedSelectedSkillsNamesAndDescriptions =
-      skillManagerViewModel.getSelectedSkillsNamesAndDescriptions()
+  LaunchedEffect(uiState.skills, uiState.loading) {
+    if (!uiState.loading) {
+      val currentSkills = uiState.skills.map { it.skill }
+      if (!hasCapturedInitialSnapshot) {
+        savedEffectiveSkillsSignature =
+          SkillSessionSelection.effectiveSkillsSignature(currentSkills, latestSessionSkillNames)
+        knownSkillNames = SkillSessionSelection.sessionKeys(currentSkills)
+        hasCapturedInitialSnapshot = true
+      } else {
+        val syncResult =
+          SkillSessionSelection.syncAddedSkills(
+            currentSkills = currentSkills,
+            knownSkillNames = knownSkillNames,
+            sessionSkillNames = latestSessionSkillNames,
+          )
+        knownSkillNames = syncResult.knownSkillNames
+        if (syncResult.sessionSkillNames != latestSessionSkillNames) {
+          onSessionSkillNamesChanged(syncResult.sessionSkillNames)
+        }
+      }
+    }
+  }
+
+  val hasEffectiveSkillsChanged = {
+    savedEffectiveSkillsSignature !=
+      SkillSessionSelection.effectiveSkillsSignature(
+        skillManagerViewModel.uiState.value.skills.map { it.skill },
+        latestSessionSkillNames,
+      )
   }
 
   ModalBottomSheet(
-    onDismissRequest = {
-      onDismiss(
-        savedSelectedSkillsNamesAndDescriptions !=
-          skillManagerViewModel.getSelectedSkillsNamesAndDescriptions()
-      )
-    },
+    onDismissRequest = { onDismiss(hasEffectiveSkillsChanged()) },
     sheetState = sheetState,
     containerColor = MaterialTheme.colorScheme.surfaceContainer,
   ) {
@@ -344,10 +396,7 @@ fun SkillManagerBottomSheet(
                 onClick = {
                   scope.launch {
                     sheetState.hide()
-                    onDismiss(
-                      savedSelectedSkillsNamesAndDescriptions !=
-                        skillManagerViewModel.getSelectedSkillsNamesAndDescriptions()
-                    )
+                    onDismiss(hasEffectiveSkillsChanged())
                   }
                 },
               ) {
@@ -430,12 +479,24 @@ fun SkillManagerBottomSheet(
               // Select all / Deselect all.
               Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(
-                  onClick = { skillManagerViewModel.setAllSkillsSelected(selected = true) }
+                  onClick = {
+                    skillManagerViewModel.setAllSkillsEnabled(
+                      enabled = true,
+                      sessionSkillNames = latestSessionSkillNames,
+                      onSessionSkillNamesChanged = onSessionSkillNamesChanged,
+                    )
+                  }
                 ) {
                   Text(stringResource(R.string.turn_on_all))
                 }
                 TextButton(
-                  onClick = { skillManagerViewModel.setAllSkillsSelected(selected = false) }
+                  onClick = {
+                    skillManagerViewModel.setAllSkillsEnabled(
+                      enabled = false,
+                      sessionSkillNames = latestSessionSkillNames,
+                      onSessionSkillNamesChanged = onSessionSkillNamesChanged,
+                    )
+                  }
                 ) {
                   Text(stringResource(R.string.turn_off_all))
                 }
@@ -493,12 +554,19 @@ fun SkillManagerBottomSheet(
                     items(builtInSkills, key = { it.skill.name }) { skillState ->
                       SkillItemRow(
                         skillState = skillState,
+                        isEnabled =
+                          SkillSessionSelection.isSkillEnabled(skillState.skill, sessionSkillNames),
                         inMultiSelectMode = inMultiSelectMode,
                         isSelectedForDeletion = false,
                         onSelectionCheckedChange = {},
                         onLongClick = {},
                         onSkillEnabledChange = { newCheckedState ->
-                          skillManagerViewModel.setSkillSelected(skillState, newCheckedState)
+                          skillManagerViewModel.setSkillEnabled(
+                            skillState = skillState,
+                            enabled = newCheckedState,
+                            sessionSkillNames = latestSessionSkillNames,
+                            onSessionSkillNamesChanged = onSessionSkillNamesChanged,
+                          )
                         },
                         onViewClick = {
                           skillToEditIndex = uiState.skills.indexOf(skillState)
@@ -553,6 +621,8 @@ fun SkillManagerBottomSheet(
                     items(customSkills, key = { it.skill.name }) { skillState ->
                       SkillItemRow(
                         skillState = skillState,
+                        isEnabled =
+                          SkillSessionSelection.isSkillEnabled(skillState.skill, sessionSkillNames),
                         inMultiSelectMode = inMultiSelectMode,
                         isSelectedForDeletion =
                           selectedCustomSkillNames.contains(skillState.skill.name),
@@ -571,7 +641,12 @@ fun SkillManagerBottomSheet(
                           }
                         },
                         onSkillEnabledChange = { newCheckedState ->
-                          skillManagerViewModel.setSkillSelected(skillState, newCheckedState)
+                          skillManagerViewModel.setSkillEnabled(
+                            skillState = skillState,
+                            enabled = newCheckedState,
+                            sessionSkillNames = latestSessionSkillNames,
+                            onSessionSkillNamesChanged = onSessionSkillNamesChanged,
+                          )
                         },
                         onViewClick = {
                           skillToEditIndex = uiState.skills.indexOf(skillState)
@@ -636,11 +711,19 @@ fun SkillManagerBottomSheet(
         Button(
           onClick = {
             if (inMultiSelectMode) {
-              skillManagerViewModel.deleteSkills(selectedCustomSkillNames.toSet())
+              skillManagerViewModel.deleteSkills(
+                names = selectedCustomSkillNames.toSet(),
+                sessionSkillNames = latestSessionSkillNames,
+                onSessionSkillNamesChanged = onSessionSkillNamesChanged,
+              )
               inMultiSelectMode = false
               selectedCustomSkillNames.clear()
             } else {
-              skillManagerViewModel.deleteSkill(name = skillToDeleteName)
+              skillManagerViewModel.deleteSkill(
+                name = skillToDeleteName,
+                sessionSkillNames = latestSessionSkillNames,
+                onSessionSkillNamesChanged = onSessionSkillNamesChanged,
+              )
             }
             showDeleteSkillDialog = false
           },
@@ -681,7 +764,16 @@ fun SkillManagerBottomSheet(
     AddSkillFromLocalImportDialog(
       skillManagerViewModel = skillManagerViewModel,
       onDismissRequest = { showAddSkillFromLocalImportDialog = false },
-      onSuccess = { scrollToBottomOfList(scope, listState) },
+      onSuccess = { importedSkill ->
+        scrollToBottomOfList(scope, listState)
+        val pinned = latestSessionSkillNames
+        if (pinned != null && importedSkill.selected) {
+          val key = ConversationSkillsProvider.sessionKey(importedSkill.name)
+          if (key.isNotEmpty() && key !in pinned) {
+            onSessionSkillNamesChanged(pinned + key)
+          }
+        }
+      },
     )
   }
 
@@ -840,6 +932,7 @@ fun ViewCommunitySkillsBottomSheet(onDismiss: () -> Unit) {
 @Composable
 private fun SkillItemRow(
   skillState: SkillState,
+  isEnabled: Boolean = skillState.skill.selected,
   inMultiSelectMode: Boolean,
   isSelectedForDeletion: Boolean,
   onSelectionCheckedChange: (Boolean) -> Unit,
@@ -928,7 +1021,7 @@ private fun SkillItemRow(
 
         // Select switch.
         Switch(
-          checked = skill.selected,
+          checked = isEnabled,
           onCheckedChange = onSkillEnabledChange,
           modifier =
             Modifier.offset(y = (-4).dp).semantics { contentDescription = "Toggle ${skill.name}" },
