@@ -38,7 +38,7 @@ import kotlin.math.pow
 import kotlin.random.Random
 
 private const val AMPLITUDE_VISUAL_SCALE_DOWN = 0.4f
-// Maximum amplitude value from LlmCameraViewModel.convertRmsDbToAmplitude (0..65535 range).
+// Maximum amplitude value of the 16-bit audio level input (0..65535 range).
 // Used to normalize the amplitude input to 0..1 for the visual animation.
 private const val MAX_16BIT_AMPLITUDE = 65535.0
 // Normalized amplitude threshold for detecting high-to-low transitions that reset Perlin noise.

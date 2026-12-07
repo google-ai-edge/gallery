@@ -85,12 +85,33 @@ import kotlinx.coroutines.withContext
 private const val TAG = "AGLiveCameraView"
 private const val FOCUS_AUTO_CANCEL_DURATION_SECONDS = 5L
 
+/** How [LiveCameraView] processes the frames of the continuous camera stream. */
+sealed interface LiveCameraFrameMode {
+  /**
+   * CPU path: CameraX [ImageAnalysis] delivers each frame, which is converted to an upright
+   * [Bitmap] for `onBitmap` and drawn as the preview.
+   */
+  data object Cpu : LiveCameraFrameMode
+
+  /**
+   * GPU path: the CameraX [Preview] renders the frames to a surface, with no per-frame CPU work,
+   * and `onBitmap` is not called.
+   *
+   * @property surfaceProvider Provides the surface for the frames, e.g. one that passes them to an
+   *   OpenGL pipeline. When `null`, they are shown by a hardware [PreviewView]. Pass the same
+   *   instance across recompositions, as a new one rebinds the camera.
+   */
+  data class Gpu(val surfaceProvider: Preview.SurfaceProvider? = null) : LiveCameraFrameMode
+}
+
 /**
- * Displays a live camera feed and delivers frames to [onBitmap], with optional support for taking
- * high-resolution still photos on demand and focusing on specific normalized coordinates.
+ * Displays a live camera feed and delivers its frames to [onBitmap] or, in
+ * [LiveCameraFrameMode.Gpu], to a surface, with optional support for taking high-resolution still
+ * photos on demand and focusing on specific normalized coordinates.
  *
- * @param onBitmap Called for each frame from the continuous camera stream. The caller must call
- *   `imageProxy.close()` when done processing the frame.
+ * @param onBitmap Called for each frame from the continuous camera stream in
+ *   [LiveCameraFrameMode.Cpu]. The caller must call `imageProxy.close()` when done processing the
+ *   frame.
  * @param modifier [Modifier] applied to the preview container when [renderPreview] is `true`.
  * @param preferredSize Target resolution (in pixels) for the continuous camera stream delivered to
  *   [onBitmap] (e.g., `1080` for 1080p).
@@ -106,7 +127,8 @@ private const val FOCUS_AUTO_CANCEL_DURATION_SECONDS = 5L
  * @param outputImageFormat Pixel format of the raw [ImageProxy] passed to [onBitmap] (the [Bitmap]
  *   passed to [onBitmap] and returned by the photo capture function is always `ARGB_8888`).
  * @param renderPreview Whether to draw the camera preview on screen. Set to `false` if you render
- *   the preview yourself (for example, on a custom OpenGL surface).
+ *   the preview yourself (for example, on a custom OpenGL surface). Has no effect in
+ *   [LiveCameraFrameMode.Gpu] with a surface provider, which renders the frames.
  * @param cameraSelector Which camera to use (e.g., front or back camera).
  * @param isPaused When `true`, freezes the on-screen preview (and skips frame decoding if
  *   [skipFramesWhilePaused] is also `true`).
@@ -115,13 +137,11 @@ private const val FOCUS_AUTO_CANCEL_DURATION_SECONDS = 5L
  *   [cameraSelector] is not available on the device.
  * @param skipFramesWhilePaused When `true` and [isPaused] is `true`, drops incoming camera frames
  *   immediately without decoding them into bitmaps.
- * @param enableImageAnalysis When `true`, binds CameraX [ImageAnalysis] and delivers each frame to
- *   [onBitmap]. When `false`, skips [ImageAnalysis] completely and renders [renderPreview] via a
- *   hardware CameraX [PreviewView] (zero-copy GPU surface, no per-frame CPU bitmap conversion).
+ * @param frameMode Whether frames are processed on the CPU or stay on the GPU.
  */
 @Composable
 fun LiveCameraView(
-  onBitmap: (Bitmap, ImageProxy) -> Unit,
+  onBitmap: (Bitmap, ImageProxy) -> Unit = { _, imageProxy -> imageProxy.close() },
   modifier: Modifier = Modifier,
   preferredSize: Int = 500,
   photoCapturePreferredSize: Int? = null,
@@ -135,7 +155,7 @@ fun LiveCameraView(
   onError: (() -> Unit)? = null,
   fallBackToAvailableCamera: Boolean = false,
   skipFramesWhilePaused: Boolean = false,
-  enableImageAnalysis: Boolean = true,
+  frameMode: LiveCameraFrameMode = LiveCameraFrameMode.Cpu,
   onPermissionDeniedChanged: (Boolean) -> Unit = {},
   permissionDeniedContent: (@Composable () -> Unit)? = null,
 ) {
@@ -151,7 +171,12 @@ fun LiveCameraView(
   var isPermissionDenied by remember {
     mutableStateOf(PermissionAccessTracker.isPermissionDenied(context, PermissionAccessKind.CAMERA))
   }
-  val useHardwarePreview = renderPreview && !enableImageAnalysis && !isPermissionDenied
+  val frameSurfaceProvider = (frameMode as? LiveCameraFrameMode.Gpu)?.surfaceProvider
+  val useHardwarePreview =
+    renderPreview &&
+      frameMode is LiveCameraFrameMode.Gpu &&
+      frameSurfaceProvider == null &&
+      !isPermissionDenied
   val previewView =
     remember(context, useHardwarePreview) {
       if (useHardwarePreview) {
@@ -186,8 +211,8 @@ fun LiveCameraView(
 
   LaunchedEffect(isPermissionDenied) { currentOnPermissionDeniedChanged(isPermissionDenied) }
 
-  LaunchedEffect(renderPreview, useHardwarePreview) {
-    if (!renderPreview || useHardwarePreview) {
+  LaunchedEffect(renderPreview, frameMode) {
+    if (!renderPreview || frameMode != LiveCameraFrameMode.Cpu) {
       imageBitmap = null
     }
   }
@@ -222,8 +247,8 @@ fun LiveCameraView(
         outputImageFormat = outputImageFormat,
         cameraSelector = cameraSelector,
         fallBackToAvailableCamera = fallBackToAvailableCamera,
-        enableImageAnalysis = enableImageAnalysis,
-        previewSurfaceProvider = previewView?.surfaceProvider,
+        enableImageAnalysis = frameMode == LiveCameraFrameMode.Cpu,
+        previewSurfaceProvider = frameSurfaceProvider ?: previewView?.surfaceProvider,
         shouldSkipFrame = { currentSkipFramesWhilePaused && currentIsPaused },
         onError = currentOnError,
       )
@@ -273,7 +298,7 @@ fun LiveCameraView(
     photoCapturePreferredSize,
     outputImageFormat,
     fallBackToAvailableCamera,
-    enableImageAnalysis,
+    frameMode,
     previewView,
     isPermissionGranted,
   ) {
