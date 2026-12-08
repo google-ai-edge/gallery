@@ -19,7 +19,11 @@ package com.google.ai.edge.gallery.ui.common
 import android.Manifest
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
 import android.util.Log
 import android.util.Size
 import android.widget.Toast
@@ -36,6 +40,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.SurfaceRequest
 import androidx.camera.core.UseCase
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -95,7 +100,8 @@ sealed interface LiveCameraFrameMode {
 
   /**
    * GPU path: the CameraX [Preview] renders the frames to a surface, with no per-frame CPU work,
-   * and `onBitmap` is not called.
+   * and `onBitmap` is not called. While paused with `skipFramesWhilePaused`, the frames go to a
+   * surface that drops them on the CPU instead, which rebinds the camera on each switch.
    *
    * @property surfaceProvider Provides the surface for the frames, e.g. one that passes them to an
    *   OpenGL pipeline. When `null`, they are shown by a hardware [PreviewView]. Pass the same
@@ -136,7 +142,11 @@ sealed interface LiveCameraFrameMode {
  * @param fallBackToAvailableCamera When `true`, falls back to another available camera if
  *   [cameraSelector] is not available on the device.
  * @param skipFramesWhilePaused When `true` and [isPaused] is `true`, drops incoming camera frames
- *   immediately without decoding them into bitmaps.
+ *   immediately without decoding them into bitmaps. In [LiveCameraFrameMode.Gpu], the frames then
+ *   bypass the surface provider and the preview entirely, so they never wait on GPU work. Use this
+ *   while other GPU work (e.g. LLM inference) runs, since some camera drivers stop delivering
+ *   frames when a GPU consumer holds their buffers for seconds. Each switch rebinds the camera,
+ *   which interrupts the stream for about a second.
  * @param frameMode Whether frames are processed on the CPU or stay on the GPU.
  */
 @Composable
@@ -191,6 +201,13 @@ fun LiveCameraView(
         null
       }
     }
+  val previewSurfaceProvider =
+    selectPreviewSurfaceProvider(
+      frameMode = frameMode,
+      isPaused = isPaused,
+      skipFramesWhilePaused = skipFramesWhilePaused,
+      hardwarePreviewSurfaceProvider = previewView?.surfaceProvider,
+    )
   var imageBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
   var cameraProvider: ProcessCameraProvider? by remember { mutableStateOf(null) }
   var isPermissionRequestInFlight by remember { mutableStateOf(false) }
@@ -248,7 +265,7 @@ fun LiveCameraView(
         cameraSelector = cameraSelector,
         fallBackToAvailableCamera = fallBackToAvailableCamera,
         enableImageAnalysis = frameMode == LiveCameraFrameMode.Cpu,
-        previewSurfaceProvider = frameSurfaceProvider ?: previewView?.surfaceProvider,
+        previewSurfaceProvider = previewSurfaceProvider,
         shouldSkipFrame = { currentSkipFramesWhilePaused && currentIsPaused },
         onError = currentOnError,
       )
@@ -300,6 +317,7 @@ fun LiveCameraView(
     fallBackToAvailableCamera,
     frameMode,
     previewView,
+    previewSurfaceProvider,
     isPermissionGranted,
   ) {
     when {
@@ -703,5 +721,52 @@ private fun resolveAvailableCameraSelector(
     cameraSelector != CameraSelector.DEFAULT_BACK_CAMERA &&
       hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
     else -> cameraSelector
+  }
+}
+
+/**
+ * Returns the [Preview.SurfaceProvider] for the frames in [frameMode], or `null` if there is no
+ * [Preview] (in [LiveCameraFrameMode.Cpu]). In [LiveCameraFrameMode.Gpu], returns
+ * [FrameDroppingSurfaceProvider] if [isPaused] and [skipFramesWhilePaused], otherwise the mode's
+ * surface provider, falling back to [hardwarePreviewSurfaceProvider].
+ */
+@VisibleForTesting
+internal fun selectPreviewSurfaceProvider(
+  frameMode: LiveCameraFrameMode,
+  isPaused: Boolean,
+  skipFramesWhilePaused: Boolean,
+  hardwarePreviewSurfaceProvider: Preview.SurfaceProvider?,
+): Preview.SurfaceProvider? =
+  when {
+    frameMode !is LiveCameraFrameMode.Gpu -> null
+    isPaused && skipFramesWhilePaused -> FrameDroppingSurfaceProvider
+    else -> frameMode.surfaceProvider ?: hardwarePreviewSurfaceProvider
+  }
+
+/**
+ * A [Preview.SurfaceProvider] whose surface drops the camera frames on the CPU without reading
+ * them, so the camera gets each buffer back right away.
+ */
+@VisibleForTesting
+internal object FrameDroppingSurfaceProvider : Preview.SurfaceProvider {
+  override fun onSurfaceRequested(request: SurfaceRequest) {
+    val resolution = request.resolution
+    val reader =
+      ImageReader.newInstance(
+        resolution.width,
+        resolution.height,
+        ImageFormat.PRIVATE,
+        /* maxImages= */ 2,
+      )
+    // A thread of its own, as the main thread can be too busy to return the buffers in time. The
+    // reader and the thread are released on that thread too, after which the reader ignores any
+    // queued image callbacks.
+    val thread = HandlerThread("FrameDropper").apply { start() }
+    val handler = Handler(thread.looper)
+    reader.setOnImageAvailableListener({ it.acquireLatestImage()?.close() }, handler)
+    request.provideSurface(reader.surface, handler::post) {
+      reader.close()
+      thread.quitSafely()
+    }
   }
 }
