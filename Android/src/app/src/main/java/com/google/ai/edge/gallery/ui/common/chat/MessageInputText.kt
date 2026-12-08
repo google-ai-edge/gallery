@@ -659,6 +659,7 @@ fun MessageInputText(
                 val cdPromptInput = stringResource(R.string.cd_prompt_input_text_field)
                 val inputEnabled = !isResettingSession && !modelInitializing
                 val interactionSource = remember { MutableInteractionSource() }
+                val textFieldScrollState = rememberScrollState()
                 var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
                 val pillFillColor = MaterialTheme.colorScheme.primaryContainer
                 val currentFieldText = textFieldState.text.toString()
@@ -703,6 +704,7 @@ fun MessageInputText(
                 BasicTextField(
                   state = textFieldState,
                   lineLimits = lineLimits,
+                  scrollState = textFieldScrollState,
                   outputTransformation = outputTransformation,
                   enabled = inputEnabled,
                   textStyle =
@@ -729,6 +731,7 @@ fun MessageInputText(
                               input = currentFieldText,
                               recognizedRanges = recognizedSkillRanges,
                               pillFillColor = pillFillColor,
+                              verticalScrollOffsetPx = textFieldScrollState.value.toFloat(),
                             )
                           }
                       ) {

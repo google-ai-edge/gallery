@@ -34,6 +34,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -274,7 +275,8 @@ private fun encodeSkillSentinel(index: Int): String = buildString {
 
 /**
  * Draws wider rounded pill backgrounds (and an optional rounded outline) behind precomputed
- * [recognizedRanges] in [layout].
+ * [recognizedRanges] in [layout], shifted by [verticalScrollOffsetPx] and clipped vertically to the
+ * viewport height.
  */
 internal fun DrawScope.drawSlashSkillPills(
   layout: TextLayoutResult,
@@ -282,8 +284,9 @@ internal fun DrawScope.drawSlashSkillPills(
   recognizedRanges: List<IntRange>,
   pillFillColor: Color,
   pillBorderColor: Color? = null,
+  verticalScrollOffsetPx: Float = 0f,
 ) {
-  if (recognizedRanges.isEmpty()) {
+  if (recognizedRanges.isEmpty() || size.width <= 0f || size.height <= 0f) {
     return
   }
   val layoutText = layout.layoutInput.text.text
@@ -308,42 +311,52 @@ internal fun DrawScope.drawSlashSkillPills(
   val strokeCornerRadius = CornerRadius(strokeCornerRadiusPx, strokeCornerRadiusPx)
   val textLength = layout.layoutInput.text.length
 
-  for (range in rangesToDraw) {
-    if (range.first < 0 || range.last >= textLength || range.first > range.last) {
-      continue
-    }
-    val startLine = layout.getLineForOffset(range.first)
-    val endLine = layout.getLineForOffset(range.last)
-    for (line in startLine..endLine) {
-      val lineStart = maxOf(range.first, layout.getLineStart(line))
-      val lineVisibleEnd = layout.getLineEnd(line, visibleEnd = true) - 1
-      val lineEnd = minOf(range.last, lineVisibleEnd)
-      if (lineStart > lineEnd) {
+  clipRect(
+    left = -horizontalOutsetPx,
+    top = 0f,
+    right = size.width + horizontalOutsetPx,
+    bottom = size.height,
+  ) {
+    for (range in rangesToDraw) {
+      if (range.first < 0 || range.last >= textLength || range.first > range.last) {
         continue
       }
-      val startBox = layout.getBoundingBox(lineStart)
-      val endBox = layout.getBoundingBox(lineEnd)
-      val left = minOf(startBox.left, endBox.left) - horizontalOutsetPx
-      val right = maxOf(startBox.right, endBox.right) + horizontalOutsetPx
-      val top = layout.getLineTop(line) + verticalInsetPx
-      val bottom = layout.getLineBottom(line) - verticalInsetPx
-      val width = right - left
-      val height = bottom - top
-      if (width > 0f && height > 0f) {
-        drawRoundRect(
-          color = pillFillColor,
-          topLeft = Offset(left, top),
-          size = Size(width, height),
-          cornerRadius = cornerRadius,
-        )
-        if (pillBorderColor != null && width > strokeWidthPx && height > strokeWidthPx) {
+      val startLine = layout.getLineForOffset(range.first)
+      val endLine = layout.getLineForOffset(range.last)
+      for (line in startLine..endLine) {
+        val lineStart = maxOf(range.first, layout.getLineStart(line))
+        val lineVisibleEnd = layout.getLineEnd(line, visibleEnd = true) - 1
+        val lineEnd = minOf(range.last, lineVisibleEnd)
+        if (lineStart > lineEnd) {
+          continue
+        }
+        val top = layout.getLineTop(line) + verticalInsetPx - verticalScrollOffsetPx
+        val bottom = layout.getLineBottom(line) - verticalInsetPx - verticalScrollOffsetPx
+        if (bottom <= 0f || top >= size.height) {
+          continue
+        }
+        val startBox = layout.getBoundingBox(lineStart)
+        val endBox = layout.getBoundingBox(lineEnd)
+        val left = minOf(startBox.left, endBox.left) - horizontalOutsetPx
+        val right = maxOf(startBox.right, endBox.right) + horizontalOutsetPx
+        val width = right - left
+        val height = bottom - top
+        if (width > 0f && height > 0f) {
           drawRoundRect(
-            color = pillBorderColor,
-            topLeft = Offset(left + halfStrokePx, top + halfStrokePx),
-            size = Size(width - strokeWidthPx, height - strokeWidthPx),
-            cornerRadius = strokeCornerRadius,
-            style = Stroke(width = strokeWidthPx),
+            color = pillFillColor,
+            topLeft = Offset(left, top),
+            size = Size(width, height),
+            cornerRadius = cornerRadius,
           )
+          if (pillBorderColor != null && width > strokeWidthPx && height > strokeWidthPx) {
+            drawRoundRect(
+              color = pillBorderColor,
+              topLeft = Offset(left + halfStrokePx, top + halfStrokePx),
+              size = Size(width - strokeWidthPx, height - strokeWidthPx),
+              cornerRadius = strokeCornerRadius,
+              style = Stroke(width = strokeWidthPx),
+            )
+          }
         }
       }
     }
