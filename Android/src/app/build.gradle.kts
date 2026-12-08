@@ -30,7 +30,7 @@ plugins {
 
 android {
   namespace = "com.google.ai.edge.gallery"
-  compileSdk { this.version = release(37) { minorApiLevel = 0 } }
+  compileSdk { this.version = release(37) { minorApiLevel = 1 } }
 
   defaultConfig {
     applicationId = "com.google.aiedge.gallery"
@@ -132,6 +132,8 @@ dependencies {
   implementation(libs.ktor.client.core)
   implementation(libs.tasks.vision)
   implementation(libs.tasks.retrieval)
+  implementation(libs.tasks.audio)
+  implementation(libs.tasks.decision)
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.transformer)
   implementation(libs.androidx.media3.ui)
@@ -142,7 +144,7 @@ dependencies {
   implementation(libs.mlkit.genai.text.to.speech)
   implementation(libs.mlkit.genai.schema)
   ksp(libs.mlkit.genai.schema.compiler)
-  implementation(libs.tasks.audio)
+  implementation(libs.mlkit.genai.decision)
   implementation(libs.androidx.pdf.core)
   implementation(libs.androidx.pdf.document.service)
 }

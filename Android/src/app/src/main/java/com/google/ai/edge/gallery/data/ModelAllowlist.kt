@@ -333,7 +333,15 @@ data class AllowedModel(
       } else {
         null
       }
-    val resolvedBestForTaskIds = bestForTaskTypes ?: emptyList()
+    val resolvedBestForTaskIds =
+      if (
+        name.startsWith("EmbeddingGemma-2") &&
+          bestForTaskTypes?.contains(BuiltInTaskId.DECISION_LAB) != true
+      ) {
+        (bestForTaskTypes ?: emptyList()) + BuiltInTaskId.DECISION_LAB
+      } else {
+        bestForTaskTypes ?: emptyList()
+      }
     return Model(
       name = name,
       modelId = modelId,

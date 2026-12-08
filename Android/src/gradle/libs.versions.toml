@@ -1,5 +1,5 @@
 [versions]
-agp = "9.0.1"
+agp = "9.1.1"
 kotlin = "2.2.21"
 coreKtx = "1.15.0"
 junit = "4.13.2"
@@ -7,7 +7,7 @@ junitVersion = "1.2.1"
 espressoCore = "3.6.1"
 lifecycleRuntimeKtx = "2.8.7"
 activityCompose = "1.10.1"
-composeBom = "2026.02.00"
+composeBom = "2026.12.00"
 navigation = "2.8.9"
 serializationPlugin = "2.0.21"
 serializationJson = "1.7.3"
@@ -20,7 +20,7 @@ webkit = "1.14.0"
 protobuf = "0.10.0"
 protobufJavaLite = "4.26.1"
 #noinspection GradleDependency
-litertlm = "0.18.1"
+litertlm = "0.20.1"
 commonmark = "1.0.0-alpha02"
 richtext = "1.0.0-alpha02"
 cameraX = "1.4.2"
@@ -42,6 +42,8 @@ mcp = "0.8.0"
 ktor = "3.4.3"
 tasksVision = "1.2.0"
 tasksRetrieval = "1.2.0"
+tasksAudio = "1.2.0"
+tasksDecision = "1.2.3"
 media3 = "1.11.1"
 coil = "2.7.0"
 xrProjected = "1.0.0-alpha14"
@@ -49,7 +51,7 @@ mlkitGenaiCommon = "1.0.0-beta5"
 mlkitGenaiSpeechRecognition = "1.0.0-alpha2"
 mlkitGenaiTextToSpeech = "1.0.0-alpha1"
 mlkitGenaiSchema = "1.0.0-alpha2"
-tasksAudio = "1.2.0"
+mlkitGenaiDecision = "1.0.0-alpha1"
 androidxPdf = "1.0.0-beta01"
 
 [libraries]
@@ -107,6 +109,8 @@ ktor-client-android = { group = "io.ktor", name = "ktor-client-android", version
 ktor-client-core = { group = "io.ktor", name = "ktor-client-core", version.ref = "ktor" }
 tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision", version.ref = "tasksVision" }
 tasks-retrieval = { group = "com.google.mediapipe", name = "tasks-retrieval", version.ref = "tasksRetrieval" }
+tasks-audio = { group = "com.google.mediapipe", name = "tasks-audio", version.ref = "tasksAudio" }
+tasks-decision = { group = "com.google.mediapipe", name = "tasks-decision", version.ref = "tasksDecision" }
 androidx-media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", version.ref = "media3" }
 androidx-media3-transformer = { group = "androidx.media3", name = "media3-transformer", version.ref = "media3" }
 androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
@@ -117,7 +121,7 @@ mlkit-genai-speech-recognition = { group = "com.google.mlkit", name = "genai-spe
 mlkit-genai-text-to-speech = { group = "com.google.mlkit", name = "genai-text-to-speech", version.ref = "mlkitGenaiTextToSpeech" }
 mlkit-genai-schema = { group = "com.google.mlkit", name = "genai-schema", version.ref = "mlkitGenaiSchema" }
 mlkit-genai-schema-compiler = { group = "com.google.mlkit", name = "genai-schema-compiler", version.ref = "mlkitGenaiSchema" }
-tasks-audio = { group = "com.google.mediapipe", name = "tasks-audio", version.ref = "tasksAudio" }
+mlkit-genai-decision = { group = "com.google.mlkit", name = "genai-decision", version.ref = "mlkitGenaiDecision" }
 androidx-pdf-core = { group = "androidx.pdf", name = "pdf-core", version.ref = "androidxPdf" }
 androidx-pdf-document-service = { group = "androidx.pdf", name = "pdf-document-service", version.ref = "androidxPdf" }
 

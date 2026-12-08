@@ -393,6 +393,9 @@ fun TaskConfigDialog(
   val modelConfigs =
     remember(currentConfigs, supportsSpeculativeDecoding, task, model) {
       currentConfigs.toMutableList().apply {
+        if (task.id == BuiltInTaskId.DECISION_LAB) {
+          retainAll { it.key == ConfigKeys.ACCELERATOR }
+        }
         if (task.id != BuiltInTaskId.LLM_TINY_GARDEN) {
           removeIf { it.key == ConfigKeys.RESET_CONVERSATION_TURN_COUNT }
         }

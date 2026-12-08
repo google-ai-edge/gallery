@@ -211,6 +211,7 @@ object BuiltInTaskId {
   const val LLM_AGENT_CHAT = "llm_agent_chat"
   const val SMART_ALBUM = "smart_album"
   const val VIDEO_MOMENT_FINDER = "video_moment_finder"
+  const val DECISION_LAB = "decision_lab"
   const val LLM_XR_LANGUAGE_TEACHER = "llm_xr_language_teacher"
 }
 

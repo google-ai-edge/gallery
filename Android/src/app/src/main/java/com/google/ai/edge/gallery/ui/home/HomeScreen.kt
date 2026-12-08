@@ -26,6 +26,7 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -96,12 +97,14 @@ import androidx.compose.ui.graphics.Brush.Companion.linearGradient
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -117,6 +120,7 @@ import com.google.ai.edge.gallery.GalleryTopAppBar
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.data.AppBarAction
 import com.google.ai.edge.gallery.data.AppBarActionType
+import com.google.ai.edge.gallery.data.BuiltInTaskId
 import com.google.ai.edge.gallery.data.Category
 import com.google.ai.edge.gallery.data.CategoryInfo
 import com.google.ai.edge.gallery.data.Task
@@ -410,6 +414,7 @@ fun HomeScreen(
 
               Column(modifier = Modifier.fillMaxWidth()) {
                 var selectedCategoryIndex by remember { mutableIntStateOf(0) }
+                val featuredDecisionLabTask = tasks.find { it.id == BuiltInTaskId.DECISION_LAB }
 
                 // App title and intro text.
                 Column(
@@ -421,6 +426,18 @@ fun HomeScreen(
                 ) {
                   AppTitle(enableAnimation = enableAnimation)
                   IntroText(enableAnimation = enableAnimation)
+                  when {
+                    featuredDecisionLabTask != null -> {
+                      val titleRes = R.string.explore_latest_demo_title
+                      val descriptionRes = R.string.explore_latest_demo_description
+                      FeaturedIntroText(
+                        titleRes = titleRes,
+                        descriptionRes = descriptionRes,
+                        iconRes = null,
+                        enableAnimation = enableAnimation,
+                      )
+                    }
+                  }
                 }
 
                 // Tab header for categories.
@@ -449,6 +466,7 @@ fun HomeScreen(
                   pagerState = pagerState,
                   sortedCategories = sortedCategories,
                   tasksByCategories = uiState.tasksByCategory,
+                  featuredDecisionLabTask = featuredDecisionLabTask,
                   enableAnimation = enableAnimation,
                   navigateToTaskScreen = navigateToTaskScreen,
                 )
@@ -594,6 +612,66 @@ private fun IntroText(enableAnimation: Boolean) {
 }
 
 @Composable
+private fun FeaturedIntroText(
+  @StringRes titleRes: Int,
+  @StringRes descriptionRes: Int,
+  @DrawableRes iconRes: Int? = R.drawable.gemma_logo,
+  enableAnimation: Boolean,
+) {
+  // fade in + slide up.
+  val progress =
+    if (!enableAnimation) {
+      1f
+    } else {
+      rememberDelayedAnimationProgress(
+        initialDelay = TITLE_SECOND_LINE_ANIMATION_START,
+        animationDurationMs = CONTENT_COMPOSABLES_ANIMATION_DURATION,
+        animationLabel = "intro text animation",
+      )
+    }
+  Row(
+    modifier =
+      Modifier.padding(top = 24.dp).graphicsLayer {
+        alpha = progress
+        translationY = (CONTENT_COMPOSABLES_OFFSET_Y.dp * (1 - progress)).toPx()
+      },
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    if (iconRes != null) {
+      Icon(
+        ImageVector.vectorResource(iconRes),
+        contentDescription = null,
+        modifier = Modifier.size(24.dp),
+        tint = MaterialTheme.colorScheme.primary,
+      )
+    }
+    Text(
+      text = stringResource(titleRes),
+      style =
+        MaterialTheme.typography.headlineSmall.copy(
+          fontWeight = FontWeight.Medium,
+          fontSize = 20.sp,
+          lineHeight = 24.sp,
+        ),
+      color = MaterialTheme.colorScheme.onSurface,
+      maxLines = 1,
+      autoSize = TextAutoSize.StepBased(minFontSize = 14.sp, maxFontSize = 20.sp, stepSize = 1.sp),
+    )
+  }
+
+  Text(
+    stringResource(descriptionRes),
+    style = MaterialTheme.typography.bodyMedium,
+    modifier =
+      Modifier.graphicsLayer {
+        alpha = progress
+        translationY = (CONTENT_COMPOSABLES_OFFSET_Y.dp * (1 - progress)).toPx()
+      },
+  )
+}
+
+@Composable
 private fun CategoryTabHeader(
   sortedCategories: List<CategoryInfo>,
   selectedIndex: Int,
@@ -677,6 +755,7 @@ private fun TaskList(
   pagerState: PagerState,
   sortedCategories: List<CategoryInfo>,
   tasksByCategories: Map<String, List<Task>>,
+  featuredDecisionLabTask: Task?,
   enableAnimation: Boolean,
   navigateToTaskScreen: (Task) -> Unit,
 ) {
@@ -702,6 +781,45 @@ private fun TaskList(
     // Use 5 iterations to make sure all visible task cards are animated.
     delay(((TASK_CARD_ANIMATION_DURATION + TASK_CARD_ANIMATION_DELAY_OFFSET) * 5).toLong())
     initialAnimationDone = true
+  }
+
+  val featuredTasks = buildList {
+    if (featuredDecisionLabTask != null) {
+      add(featuredDecisionLabTask)
+    }
+  }
+  if (featuredTasks.isNotEmpty()) {
+    Column(
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+      modifier =
+        Modifier.padding(horizontal = 24.dp).graphicsLayer {
+          alpha = progress
+          translationY = (CONTENT_COMPOSABLES_OFFSET_Y.dp * (1 - progress)).toPx()
+        },
+    ) {
+      for ((index, task) in featuredTasks.withIndex()) {
+        TaskCard(
+          task = task,
+          index = index,
+          animate = !initialAnimationDone && enableAnimation,
+          onClick = { navigateToTaskScreen(task) },
+          modifier = Modifier.fillMaxWidth(),
+          description = task.shortDescription,
+        )
+      }
+
+      Text(
+        text = stringResource(R.string.explore_other_use_cases),
+        style =
+          MaterialTheme.typography.headlineSmall.copy(
+            fontWeight = FontWeight.Medium,
+            fontSize = 20.sp,
+            lineHeight = 24.sp,
+          ),
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.padding(top = 22.dp, bottom = 16.dp),
+      )
+    }
   }
 
   HorizontalPager(
