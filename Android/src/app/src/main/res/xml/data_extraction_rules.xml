@@ -19,15 +19,11 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <!-- Exclude large device-bound on-device inference cache directory from cloud backup. -->
+        <exclude domain="file" path=".mlkit_prefix_cache/" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <!-- Exclude device-bound on-device inference cache directory from device transfer. -->
+        <exclude domain="file" path=".mlkit_prefix_cache/" />
     </device-transfer>
-    -->
 </data-extraction-rules>
