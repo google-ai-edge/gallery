@@ -20,8 +20,6 @@
    See https://developer.android.com/about/versions/12/backup-restore
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <!-- Exclude large device-bound on-device inference cache directory from Auto Backup. -->
+    <exclude domain="file" path=".mlkit_prefix_cache/" />
 </full-backup-content>
