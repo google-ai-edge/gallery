@@ -433,13 +433,17 @@ limitations under the License.
 
       // Load last 5 history entries
       const historyList = document.getElementById('history-list');
-      historyList.innerHTML = '';
+      historyList.replaceChildren();
 
       const sortedDates = Object.keys(allData).sort().reverse().slice(0, 5);
 
       if (sortedDates.length === 0) {
-        historyList.innerHTML = '<div class="empty-state">Your journey starts here. Log your first mood!</div>';
+        const emptyState = document.createElement('div');
+        emptyState.className = 'empty-state';
+        emptyState.textContent = 'Your journey starts here. Log your first mood!';
+        historyList.appendChild(emptyState);
       } else {
+        const svgNS = 'http://www.w3.org/2000/svg';
         sortedDates.forEach(d => {
           const item = allData[d];
           const li = document.createElement('li');
@@ -449,14 +453,39 @@ limitations under the License.
           const dateObj = parseISODate(d);
           const dateLabel = dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 
-          li.innerHTML = `
-            <div class="history-date">${dateLabel}</div>
-            <div class="history-score-pill" style="background: hsl(${(item.score-1)*12}, 70%, 60%)">${item.score}</div>
-            <div class="history-comment">${item.comment || 'No notes.'}</div>
-            <button class="delete-btn" onclick="deleteEntry('${d}')" title="Delete entry">
-                <svg fill="currentColor" viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
-            </button>
-          `;
+          const dateDiv = document.createElement('div');
+          dateDiv.className = 'history-date';
+          dateDiv.textContent = dateLabel;
+
+          const score = Number(item.score);
+          const scoreDiv = document.createElement('div');
+          scoreDiv.className = 'history-score-pill';
+          if (Number.isFinite(score)) {
+            scoreDiv.style.background = `hsl(${(score - 1) * 12}, 70%, 60%)`;
+          }
+          scoreDiv.textContent = item.score ?? '-';
+
+          const commentDiv = document.createElement('div');
+          commentDiv.className = 'history-comment';
+          commentDiv.textContent = item.comment || 'No notes.';
+
+          const deleteBtn = document.createElement('button');
+          deleteBtn.className = 'delete-btn';
+          deleteBtn.title = 'Delete entry';
+          deleteBtn.addEventListener('click', () => deleteEntry(d));
+
+          const svg = document.createElementNS(svgNS, 'svg');
+          svg.setAttribute('fill', 'currentColor');
+          svg.setAttribute('viewBox', '0 0 24 24');
+          const path = document.createElementNS(svgNS, 'path');
+          path.setAttribute(
+            'd',
+            'M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z',
+          );
+          svg.appendChild(path);
+          deleteBtn.appendChild(svg);
+
+          li.append(dateDiv, scoreDiv, commentDiv, deleteBtn);
           historyList.appendChild(li);
         });
       }

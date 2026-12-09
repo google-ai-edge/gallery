@@ -44,6 +44,7 @@ class SensitiveDataGuard(hasSensitiveDataInContext: Boolean = false) {
   private val sensitiveDataInContext = AtomicBoolean(hasSensitiveDataInContext)
   private val typesAllowedForConversation: MutableSet<SensitiveDataType> =
     ConcurrentHashMap.newKeySet()
+  private val skillsAllowedForConversation: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
   /**
    * Serializes consent decisions, so that concurrent requests show one prompt at a time and a
@@ -77,6 +78,41 @@ class SensitiveDataGuard(hasSensitiveDataInContext: Boolean = false) {
       sensitiveDataInContext.set(true)
     }
     allowed
+  }
+
+  /**
+   * Returns whether script [scriptName] of skill [skillName] may run with [data].
+   *
+   * Built-in skills ship with the app and always may. A third-party skill's script can send what it
+   * receives, including the script name it is loaded by, off the device. So once sensitive data may
+   * be in the conversation, the user is asked through [actionChannel] unless they already allowed
+   * [skillName] for this conversation. This stops a prompt-injected model from silently handing the
+   * data to a third-party skill.
+   */
+  suspend fun requestSkillRun(
+    skillName: String,
+    isBuiltIn: Boolean,
+    scriptName: String,
+    data: String,
+    actionChannel: SendChannel<ToolAction>?,
+  ): Boolean {
+    if (isBuiltIn) {
+      return true
+    }
+    return decisionMutex.withLock {
+      !hasSensitiveDataInContext ||
+        skillName in skillsAllowedForConversation ||
+        askUser(
+          SensitiveDataRequest.ShareWithSkill(
+            skillName = skillName,
+            scriptName = scriptName,
+            data = data,
+          ),
+          actionChannel,
+        ) {
+          skillsAllowedForConversation.add(skillName)
+        }
+    }
   }
 
   /**

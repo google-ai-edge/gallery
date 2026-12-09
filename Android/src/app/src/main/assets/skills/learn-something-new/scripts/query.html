@@ -20,6 +20,8 @@
   </head>
   <body>
     <script>
+      const SAFE_LANG_REGEX = /^[a-z]{2,3}(-[a-z]+)*$/i;
+
       window["ai_edge_gallery_get_result"] = async function (data) {
         try {
           let params;
@@ -30,7 +32,14 @@
           }
 
           const topic = params.topic || "Unknown";
-          const lang = params.lang || "en";
+          const rawLang =
+            params.lang === undefined || params.lang === null || params.lang === ""
+              ? "en"
+              : params.lang;
+          const lang = typeof rawLang === "string" ? rawLang.trim().toLowerCase() : "";
+          if (!SAFE_LANG_REGEX.test(lang)) {
+            return JSON.stringify({ error: `Invalid Wikipedia language code '${rawLang}'.` });
+          }
           const baseUrl = `https://${lang}.wikipedia.org/w/api.php`;
           const searchParams = new URLSearchParams({
             action: "query",

@@ -31,6 +31,9 @@ import kotlinx.coroutines.runBlocking
 
 private const val TAG = "AGRunJsTool"
 
+/** A single file name in a skill's scripts folder, e.g. "index.html"; no paths or URL parts. */
+private val SAFE_SCRIPT_NAME = Regex("[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
 fun getSkillSecretKey(skillName: String): String {
   return "skill___${skillName}"
 }
@@ -80,7 +83,17 @@ class RunJsTool(
         )
       }
 
-      // Validate and resolve the script URL before reading or requesting any skill secret.
+      // The script name is model-controlled. Only accept a plain file name, so that it can neither
+      // reach another skill's scripts (e.g. "../") nor smuggle data in a query or fragment.
+      if (!SAFE_SCRIPT_NAME.matches(scriptName)) {
+        Log.w(TAG, "Rejected unsafe script name for skill '${skill.name}'")
+        return@runBlocking mapOf(
+          "error" to "Invalid script name \"$scriptName\"",
+          "status" to "failed",
+        )
+      }
+
+      // Validate and resolve the script URL before asking for consent or reading any skill secret.
       val url =
         skill.getJsSkillUrl(scriptName = scriptName)
           ?: run {
@@ -91,6 +104,27 @@ class RunJsTool(
             )
           }
 
+      // Once sensitive user data may be in the conversation, a third-party skill only runs with the
+      // user's consent, since its script could send that data off the device.
+      val runAllowed =
+        executionContext?.requestSkillRun(
+          skillName = skill.name,
+          isBuiltIn = skill.builtIn,
+          scriptName = scriptName,
+          data = data,
+        ) ?: false
+      if (!runAllowed) {
+        Log.w(TAG, "User did not allow skill '${skill.name}' to run with sensitive data in context")
+        executionContext
+          ?.actionChannel
+          ?.send(
+            SkillProgressToolAction(
+              label = "Permission denied for skill \"${skill.name}\"",
+              inProgress = false,
+            )
+          )
+        return@runBlocking mapOf("error" to "Permission denied by user", "status" to "failed")
+      }
       // Check secret. If a skill requires a secret and the secret is not provided, show error.
       var secret = ""
       if (skill.requireSecret) {

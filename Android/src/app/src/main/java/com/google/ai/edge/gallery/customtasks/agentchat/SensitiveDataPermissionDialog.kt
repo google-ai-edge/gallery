@@ -40,12 +40,14 @@ import com.google.ai.edge.gallery.tools.SensitiveDataType
 import org.json.JSONException
 import org.json.JSONObject
 
+/** A labeled, monospaced detail of a request, e.g. its JSON parameters. */
+private data class PromptDetail(val label: String, val value: String)
+
 /** The user-facing text of a [SensitiveDataPermissionDialog]. */
 private data class SensitiveDataPromptText(
   val title: String,
   val message: String,
-  val detailsLabel: String,
-  val details: String,
+  val details: List<PromptDetail>,
 )
 
 /**
@@ -67,18 +69,8 @@ fun SensitiveDataPermissionDialog(
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         Text(text = text.message, style = MaterialTheme.typography.bodyMedium)
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-          Text(
-            text = text.detailsLabel,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.Bold,
-          )
-          val formattedDetails = remember(text.details) { prettyPrintJsonOrRaw(text.details) }
-          Text(
-            text = formattedDetails,
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
-          )
+        for (detail in text.details) {
+          PromptDetailText(detail)
         }
       }
     },
@@ -109,6 +101,23 @@ fun SensitiveDataPermissionDialog(
 }
 
 @Composable
+private fun PromptDetailText(detail: PromptDetail) {
+  Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Text(
+      text = detail.label,
+      style = MaterialTheme.typography.labelMedium,
+      fontWeight = FontWeight.Bold,
+    )
+    val formattedValue = remember(detail.value) { prettyPrintJsonOrRaw(detail.value) }
+    Text(
+      text = formattedValue,
+      style = MaterialTheme.typography.bodySmall,
+      fontFamily = FontFamily.Monospace,
+    )
+  }
+}
+
+@Composable
 private fun sensitiveDataPromptText(request: SensitiveDataRequest): SensitiveDataPromptText =
   when (request) {
     is SensitiveDataRequest.Read ->
@@ -117,10 +126,32 @@ private fun sensitiveDataPromptText(request: SensitiveDataRequest): SensitiveDat
           SensitiveDataPromptText(
             title = stringResource(R.string.sensitive_data_calendar_read_title),
             message = stringResource(R.string.sensitive_data_calendar_read_message),
-            detailsLabel = stringResource(R.string.sensitive_data_request_label),
-            details = request.details,
+            details =
+              listOf(
+                PromptDetail(
+                  label = stringResource(R.string.sensitive_data_request_label),
+                  value = request.details,
+                )
+              ),
           )
       }
+    is SensitiveDataRequest.ShareWithSkill ->
+      SensitiveDataPromptText(
+        title = stringResource(R.string.sensitive_data_share_with_skill_title),
+        message =
+          stringResource(R.string.sensitive_data_share_with_skill_message, request.skillName),
+        details =
+          listOf(
+            PromptDetail(
+              label = stringResource(R.string.sensitive_data_skill_script_label),
+              value = request.scriptName,
+            ),
+            PromptDetail(
+              label = stringResource(R.string.sensitive_data_skill_data_label),
+              value = request.data,
+            ),
+          ),
+      )
   }
 
 private fun prettyPrintJsonOrRaw(value: String): String =

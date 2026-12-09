@@ -21,13 +21,21 @@ limitations under the License.
   </head>
   <body>
     <script>
+      const SAFE_LANG_REGEX = /^[a-z]{2,3}(-[a-z]+)*$/i;
+
       /**
        * Performs a fuzzy search to get the intro, then fetches Section 0 HTML to parse the infobox.
        * @param {string} topic - The search keywords.
        * @param {string} lang - The two-letter language code.
        */
       async function fetchWikiFuzzyAndInfobox(topic, lang) {
-        const baseUrl = `https://${lang}.wikipedia.org/w/api.php`;
+        const normalizedLang = typeof lang === "string" ? lang.trim().toLowerCase() : "";
+        if (!SAFE_LANG_REGEX.test(normalizedLang)) {
+          return {
+            error: `Invalid Wikipedia language code '${lang}'.`,
+          };
+        }
+        const baseUrl = `https://${normalizedLang}.wikipedia.org/w/api.php`;
         // Step 1: Fuzzy search to get the exact title and the clean introduction
         const searchParams = new URLSearchParams({
           action: "query",
@@ -106,7 +114,7 @@ limitations under the License.
         }
         // Step 4: Apply language-based safety caps
         let maxChars;
-        switch (lang.toLowerCase()) {
+        switch (normalizedLang) {
           case "zh":
             maxChars = 1500;
             break;

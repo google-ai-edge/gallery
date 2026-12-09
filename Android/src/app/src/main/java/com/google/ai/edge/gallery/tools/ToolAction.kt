@@ -126,6 +126,16 @@ sealed interface SensitiveDataRequest {
    * @property details The model-supplied parameters of the read (e.g. the date to read).
    */
   data class Read(val type: SensitiveDataType, val details: String) : SensitiveDataRequest
+
+  /**
+   * A third-party skill's script is about to run while sensitive data may be in the conversation.
+   *
+   * @property skillName The name of the skill.
+   * @property scriptName The model-chosen script file to load, which the skill also receives.
+   * @property data The model-supplied data passed to the script.
+   */
+  data class ShareWithSkill(val skillName: String, val scriptName: String, val data: String) :
+    SensitiveDataRequest
 }
 
 /**

@@ -42,6 +42,24 @@ data class ToolExecutionContext(
    */
   suspend fun requestSensitiveRead(type: SensitiveDataType, details: String): Boolean =
     sensitiveDataGuard.requestRead(type = type, details = details, actionChannel = actionChannel)
+
+  /**
+   * Returns whether [scriptName] of a skill may run with [data], asking the user on [actionChannel]
+   * if needed. See [SensitiveDataGuard.requestSkillRun].
+   */
+  suspend fun requestSkillRun(
+    skillName: String,
+    isBuiltIn: Boolean,
+    scriptName: String,
+    data: String,
+  ): Boolean =
+    sensitiveDataGuard.requestSkillRun(
+      skillName = skillName,
+      isBuiltIn = isBuiltIn,
+      scriptName = scriptName,
+      data = data,
+      actionChannel = actionChannel,
+    )
 }
 
 /**
