@@ -660,10 +660,10 @@ abstract class ChatViewModel(
   }
 
   /**
-   * Returns optional per-session enabled skill names to persist when saving the current session, or
-   * `null` for tasks that do not track per-session skills.
+   * Returns optional per-session enabled skill names to persist when saving the current session for
+   * [model], or `null` for tasks or models that do not track per-session skills.
    */
-  protected open suspend fun sessionEnabledSkillNames(): List<String>? = null
+  protected open suspend fun sessionEnabledSkillNames(model: Model? = null): List<String>? = null
 
   /**
    * Snapshots and persists the current in-memory messages for [model] to the active session history
@@ -677,7 +677,7 @@ abstract class ChatViewModel(
     val currentMessages = _uiState.value.messagesByModel[model.name]?.toList().orEmpty()
     if (currentMessages.isNotEmpty()) {
       try {
-        val enabledSkillNames = sessionEnabledSkillNames()
+        val enabledSkillNames = sessionEnabledSkillNames(model)
         val protoMessages =
           ChatMessageMapper.serializeMessages(currentMessages, sessionId, llmSessionManager)
         llmSessionManager.saveSessionHistory(

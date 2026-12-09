@@ -228,7 +228,7 @@ open class LlmChatViewModelBase(
       setInProgress(true)
       setPreparing(true)
 
-      val normalizedInput = normalizeInputForRequest(input = input)
+      val normalizedInput = normalizeInputForRequest(model = model, input = input)
       val needsRuntimeReset = prepareRuntimeForRequest(model = model, input = normalizedInput)
       val wasStopped = sessionStoppedByModel[model.name] == true
       if (wasStopped || needsRuntimeReset) {
@@ -253,12 +253,12 @@ open class LlmChatViewModelBase(
               sessionId = currentSessionId,
               model = model,
               taskId = resetOptions?.taskId ?: currentTaskId,
-              actionChannel = resetOptions?.actionChannel ?: defaultActionChannel(),
+              actionChannel = resetOptions?.actionChannel ?: defaultActionChannel(model),
               supportImage = resetOptions?.supportImage ?: model.supportImage,
               supportAudio = resetOptions?.supportAudio ?: model.supportAudio,
               enableConversationConstrainedDecoding =
                 resetOptions?.enableConversationConstrainedDecoding
-                  ?: defaultEnableConversationConstrainedDecoding(),
+                  ?: defaultEnableConversationConstrainedDecoding(model),
               systemInstruction = systemInstruction,
               initialMessages = initialMessages,
             )
@@ -530,7 +530,7 @@ open class LlmChatViewModelBase(
   }
 
   /** Normalizes [input] before runtime preparation and model execution. */
-  protected open suspend fun normalizeInputForRequest(input: String): String = input
+  protected open suspend fun normalizeInputForRequest(model: Model, input: String): String = input
 
   /**
    * Hook invoked before sending [input] so subclasses can prepare conversation runtime state and
@@ -570,10 +570,10 @@ open class LlmChatViewModelBase(
   }
 
   /** Hook providing the default [ToolAction] channel before a session reset is recorded. */
-  protected open fun defaultActionChannel(): SendChannel<ToolAction>? = null
+  protected open fun defaultActionChannel(model: Model): SendChannel<ToolAction>? = null
 
   /** Hook providing whether constrained decoding should be enabled by default before reset. */
-  protected open fun defaultEnableConversationConstrainedDecoding(): Boolean = false
+  protected open fun defaultEnableConversationConstrainedDecoding(model: Model): Boolean = false
 
   private suspend fun executeResetSession(
     task: Task,

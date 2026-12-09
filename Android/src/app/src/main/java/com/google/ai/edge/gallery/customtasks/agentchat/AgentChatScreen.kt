@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.ai.edge.gallery.GalleryEvent
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.common.LOCAL_URL_BASE
@@ -205,23 +206,30 @@ fun AgentChatScreen(
 
   val toolsPrompt = remember(mcpUiState) { mcpManagerViewModel.getToolsPrompt() }
 
-  LaunchedEffect(uiSystemPrompt, mcpToolsCount) {
-    curSystemPrompt = getEffectiveBaseSystemPrompt(uiSystemPrompt, mcpToolsCount > 0)
+  val selectedModel = modelManagerUiState.selectedModel
+  val modelInitStatus by selectedModel.initStatusFlow.collectAsStateWithLifecycle()
+
+  LaunchedEffect(uiSystemPrompt, mcpToolsCount, selectedModel.isAiCore) {
+    curSystemPrompt =
+      if (selectedModel.isAiCore) {
+        resolveAiCoreAgentSystemPrompt(uiSystemPrompt)
+      } else {
+        getEffectiveBaseSystemPrompt(uiSystemPrompt, mcpToolsCount > 0)
+      }
   }
 
-  LaunchedEffect(curSystemPrompt, toolsPrompt, agentTools) {
+  LaunchedEffect(curSystemPrompt, toolsPrompt, agentTools, selectedModel.isAiCore) {
     viewModel.configureAgentSession(
       baseSystemPrompt = curSystemPrompt,
-      toolsPrompt = toolsPrompt,
-      actionChannel = agentTools.sendActionChannel,
+      toolsPrompt = if (selectedModel.isAiCore) "" else toolsPrompt,
+      actionChannel = if (selectedModel.isAiCore) null else agentTools.sendActionChannel,
     )
   }
 
-  val selectedModel = modelManagerUiState.selectedModel
-  val modelInitStatus by selectedModel.initStatusFlow.collectAsState()
-
-  DisposableEffect(selectedModel.name, task.id) {
-    if (selectedModel.setupAgentSkillTopK()) {
+  DisposableEffect(selectedModel.name, selectedModel.isAiCore, task.id) {
+    // Preserve allowlist topK for chat-only AICore models instead of forcing LiteRT's greedy
+    // topK = 1 override used for tool calling.
+    if (!selectedModel.isAiCore && selectedModel.setupAgentSkillTopK()) {
       modelManagerViewModel.updateConfigValuesUpdateTrigger()
     }
 
@@ -247,15 +255,19 @@ fun AgentChatScreen(
     taskId = BuiltInTaskId.LLM_AGENT_CHAT,
     navigateUp = navigateUp,
     viewModel = viewModel,
-    skillCount = skillCount,
-    mcpCount = mcpCount,
-    mcpToolsCount = mcpToolsCount,
+    skillCount = if (selectedModel.isAiCore) 0 else skillCount,
+    mcpCount = if (selectedModel.isAiCore) 0 else mcpCount,
+    mcpToolsCount = if (selectedModel.isAiCore) 0 else mcpToolsCount,
     onFirstToken = { model ->
+      if (model.isAiCore) return@LlmChatScreen
       scope.launch(Dispatchers.Main) {
         updateProgressPanel(viewModel = viewModel, model = model, agentTools = agentTools)
       }
     },
     onGenerateResponseDone = { model ->
+      // Skip LiteRT tool result lookups so AICore turns never lazily construct runJsTool or render
+      // stale artifacts from an earlier LiteRT turn.
+      if (model.isAiCore) return@LlmChatScreen
       scope.launch(Dispatchers.Main) {
         // Show any image produced by tools.
         agentTools.resultImageToShow?.let { resultImage ->
@@ -300,31 +312,46 @@ fun AgentChatScreen(
         updateProgressPanel(viewModel = viewModel, model = model, agentTools = agentTools)
       }
     },
-    onResetSessionClickedOverride = { task, _, initialMessages, clearHistory ->
-      resetSessionWithCurrentSkillsAndMcps(
-        viewModel,
-        modelManagerViewModel,
-        skillManagerViewModel,
-        task,
-        curSystemPrompt,
-        agentTools,
-        initialMessages = initialMessages,
-        clearHistory = clearHistory,
-      )
+    onResetSessionClickedOverride = { task, model, initialMessages, clearHistory ->
+      if (model.isAiCore) {
+        resetAiCoreSession(
+          viewModel = viewModel,
+          task = task,
+          model = model,
+          curSystemPrompt = curSystemPrompt,
+          initialMessages = initialMessages,
+          clearHistory = clearHistory,
+        )
+      } else {
+        resetSessionWithCurrentSkillsAndMcps(
+          viewModel,
+          modelManagerViewModel,
+          skillManagerViewModel,
+          task,
+          curSystemPrompt,
+          agentTools,
+          initialMessages = initialMessages,
+          clearHistory = clearHistory,
+        )
+      }
     },
-    availableSkills = availableSkills,
+    availableSkills = if (selectedModel.isAiCore) emptyList() else availableSkills,
     onSkillClicked = { showSkillManagerBottomSheet = true },
     onMcpClicked = { showMcpManagerBottomSheet = true },
     showImagePicker = true,
     showAudioPicker = true,
     showTextFilePicker = true,
     getActiveSkills = { input ->
-      viewModel
-        .effectiveEnabledSkills(
-          skills = skillManagerViewModel.uiState.value.skills.map { it.skill },
-          includingSlashInput = input,
-        )
-        .map { skill -> skillManagerViewModel.getSkillShortId(skill) }
+      if (selectedModel.isAiCore) {
+        emptyList()
+      } else {
+        viewModel
+          .effectiveEnabledSkills(
+            skills = skillManagerViewModel.uiState.value.skills.map { it.skill },
+            includingSlashInput = input,
+          )
+          .map { skill -> skillManagerViewModel.getSkillShortId(skill) }
+      }
     },
     composableBelowMessageList = { model ->
       val actionChannel = agentTools.receiveActionChannel
@@ -572,9 +599,9 @@ fun AgentChatScreen(
     },
     allowEditingSystemPrompt = true,
     curSystemPrompt = curSystemPrompt,
+    defaultSystemPrompt = if (selectedModel.isAiCore) "" else task.defaultSystemPrompt,
     onSystemPromptChanged = { newPrompt ->
-      curSystemPrompt = newPrompt
-      viewModel.applySystemPromptChange(
+      viewModel.applyAgentSystemPromptChange(
         task = task,
         model = modelManagerViewModel.uiState.value.selectedModel,
         newPrompt = newPrompt,
@@ -614,71 +641,90 @@ fun AgentChatScreen(
                 modifier = Modifier.padding(top = 12.dp, bottom = 16.dp),
                 textAlign = TextAlign.Center,
               )
-              Text(
-                AnnotatedString.fromHtml(
-                  stringResource(
-                    R.string.agent_skills_intro,
-                    AgentSkillsURLs.REPOSITORY,
-                    AgentSkillsURLs.DISCUSSIONS,
-                    stringResource(R.string.agent_skills),
-                  )
-                ),
-                style =
-                  MaterialTheme.typography.headlineSmall.copy(fontSize = 16.sp, lineHeight = 22.sp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-              )
+              if (model.isAiCore) {
+                Text(
+                  text = stringResource(R.string.aicore_agent_chat_only_intro),
+                  style =
+                    MaterialTheme.typography.headlineSmall.copy(
+                      fontSize = 16.sp,
+                      lineHeight = 22.sp,
+                    ),
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  textAlign = TextAlign.Center,
+                )
+              } else {
+                Text(
+                  AnnotatedString.fromHtml(
+                    stringResource(
+                      R.string.agent_skills_intro,
+                      AgentSkillsURLs.REPOSITORY,
+                      AgentSkillsURLs.DISCUSSIONS,
+                      stringResource(R.string.agent_skills),
+                    )
+                  ),
+                  style =
+                    MaterialTheme.typography.headlineSmall.copy(
+                      fontSize = 16.sp,
+                      lineHeight = 22.sp,
+                    ),
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  textAlign = TextAlign.Center,
+                )
+              }
             }
           }
         }
 
-        Row(
-          modifier =
-            Modifier.align(Alignment.BottomCenter)
-              .horizontalScroll(rememberScrollState())
-              .padding(horizontal = 12.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          for (promptChip in getTryOutChips(LocalContext.current)) {
-            if (
-              promptChip.skillName == "learn-something-new" &&
-                selectedModel.name != "Gemma-4-E4B-it"
-            ) {
-              continue
-            }
-            FilledTonalButton(
-              enabled =
-                initStatus is Model.InitializationStatus.Initialized && !uiState.isResettingSession,
-              onClick = {
-                // Skill is selected, trigger sending the message.
-                val chipSkill = skillManagerViewModel.getSkill(promptChip.skillName)
-                if (chipSkill != null && viewModel.isSkillEnabled(chipSkill, sessionSkillNames)) {
-                  sendMessageTrigger =
-                    SendMessageTrigger(
-                      model = model,
-                      messages =
-                        listOf(ChatMessageText(content = promptChip.prompt, side = ChatSide.USER)),
+        if (!model.isAiCore) {
+          Row(
+            modifier =
+              Modifier.align(Alignment.BottomCenter)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            for (promptChip in getTryOutChips(LocalContext.current)) {
+              if (
+                promptChip.skillName == "learn-something-new" &&
+                  selectedModel.name != "Gemma-4-E4B-it"
+              ) {
+                continue
+              }
+              FilledTonalButton(
+                enabled =
+                  initStatus is Model.InitializationStatus.Initialized &&
+                    !uiState.isResettingSession,
+                onClick = {
+                  // Skill is selected, trigger sending the message.
+                  val chipSkill = skillManagerViewModel.getSkill(promptChip.skillName)
+                  if (chipSkill != null && viewModel.isSkillEnabled(chipSkill, sessionSkillNames)) {
+                    sendMessageTrigger =
+                      SendMessageTrigger(
+                        model = model,
+                        messages =
+                          listOf(ChatMessageText(content = promptChip.prompt, side = ChatSide.USER)),
+                      )
+                    firebaseAnalytics?.logEvent(
+                      GalleryEvent.BUTTON_CLICKED.id,
+                      Bundle().apply {
+                        putString("event_type", "agent_skills_prompt_chip")
+                        putString("button_id", promptChip.label)
+                      },
                     )
-                  firebaseAnalytics?.logEvent(
-                    GalleryEvent.BUTTON_CLICKED.id,
-                    Bundle().apply {
-                      putString("event_type", "agent_skills_prompt_chip")
-                      putString("button_id", promptChip.label)
-                    },
-                  )
-                }
-                // Skill is not selected, show alert dialog.
-                else {
-                  disabledSkillName = promptChip.skillName
-                  showAlertForDisabledSkill = true
-                }
-              },
-              contentPadding = PaddingValues(horizontal = 12.dp),
-            ) {
-              Icon(promptChip.icon, contentDescription = null, modifier = Modifier.size(20.dp))
-              Spacer(modifier = Modifier.width(4.dp))
-              Text(promptChip.label)
+                  }
+                  // Skill is not selected, show alert dialog.
+                  else {
+                    disabledSkillName = promptChip.skillName
+                    showAlertForDisabledSkill = true
+                  }
+                },
+                contentPadding = PaddingValues(horizontal = 12.dp),
+              ) {
+                Icon(promptChip.icon, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(promptChip.label)
+              }
             }
           }
         }
@@ -910,6 +956,32 @@ private fun resetSessionWithCurrentSkillsAndMcps(
     initialMessages = litertMessages,
     clearHistory = clearHistory,
     clearConversationState = shouldClearConversationState,
+  )
+}
+
+/**
+ * Resets an AICore Agent Skills session without loading LiteRT skills, MCP tool prompts, or running
+ * [formatAgentSystemInstructions]. Restored [initialMessages] are forwarded so `AICoreModelHelper`
+ * seeds its chat history directly.
+ */
+private fun resetAiCoreSession(
+  viewModel: AgentChatViewModel,
+  task: Task,
+  model: Model,
+  curSystemPrompt: String,
+  initialMessages: List<ChatMessage>,
+  clearHistory: Boolean,
+) {
+  val litertMessages = initialMessages.mapNotNull { convertToLitertMessage(it) }
+  viewModel.resetSession(
+    task = task,
+    model = model,
+    systemInstruction = resolveAiCoreAgentSystemPrompt(curSystemPrompt).ifEmpty { null },
+    supportImage = model.supportImage,
+    supportAudio = model.supportAudio,
+    enableConversationConstrainedDecoding = false,
+    initialMessages = litertMessages,
+    clearHistory = clearHistory,
   )
 }
 
