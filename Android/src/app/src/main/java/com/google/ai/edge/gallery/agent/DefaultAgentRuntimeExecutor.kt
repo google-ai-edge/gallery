@@ -116,6 +116,7 @@ open class DefaultAgentRuntimeExecutor(
       if (!config.systemInstruction.isNullOrEmpty()) Contents.of(config.systemInstruction) else null
     val executionContext = toolExecutionContextFor(sessionId = effectiveSessionId, config = config)
 
+    val isAiCore = config.model.isAiCore
     val sessionConfig =
       SessionConfig(
         model = config.model,
@@ -123,7 +124,7 @@ open class DefaultAgentRuntimeExecutor(
         supportImage = config.supportImage,
         supportAudio = config.supportAudio,
         systemInstruction = effectiveSystemInstruction,
-        tools = toolsProvider.getLiteRtToolProviders(),
+        tools = if (isAiCore) emptyList() else toolsProvider.getLiteRtToolProviders(),
         enableConversationConstrainedDecoding = config.enableConversationConstrainedDecoding,
       )
 
@@ -135,10 +136,14 @@ open class DefaultAgentRuntimeExecutor(
       )
     )
 
-    toolDispatcher.setupExecutionContext(
-      tools = toolsProvider.getAvailableTools(),
-      context = executionContext,
-    )
+    // AICore runs chat-only through AICoreModelHelper; skip LiteRT tool bindings so tool wrappers
+    // and their lazy dependencies are not initialized or attached.
+    if (!isAiCore) {
+      toolDispatcher.setupExecutionContext(
+        tools = toolsProvider.getAvailableTools(),
+        context = executionContext,
+      )
+    }
 
     // Load the runtime without a conversation, then create the conversation exactly once through
     // the session manager so that it owns the session config from the start.
@@ -188,10 +193,12 @@ open class DefaultAgentRuntimeExecutor(
       activeSession.get() ?: error("Model not initialized in DefaultAgentRuntimeExecutor")
     val curModel = session.sessionConfig.model
 
-    toolDispatcher.setupExecutionContext(
-      tools = toolsProvider.getAvailableTools(),
-      context = session.toolExecutionContext,
-    )
+    if (!curModel.isAiCore) {
+      toolDispatcher.setupExecutionContext(
+        tools = toolsProvider.getAvailableTools(),
+        context = session.toolExecutionContext,
+      )
+    }
 
     val images = request.attachments.filterIsInstance<Attachment.ImageBitmap>().map { it.bitmap }
     val audioClips =
@@ -292,6 +299,7 @@ open class DefaultAgentRuntimeExecutor(
 
     val effectiveSystemInstruction =
       if (!config.systemInstruction.isNullOrEmpty()) Contents.of(config.systemInstruction) else null
+    val isAiCore = config.model.isAiCore
     val sessionConfig =
       SessionConfig(
         model = config.model,
@@ -299,7 +307,7 @@ open class DefaultAgentRuntimeExecutor(
         supportImage = config.supportImage,
         supportAudio = config.supportAudio,
         systemInstruction = effectiveSystemInstruction,
-        tools = toolsProvider.getLiteRtToolProviders(),
+        tools = if (isAiCore) emptyList() else toolsProvider.getLiteRtToolProviders(),
         enableConversationConstrainedDecoding = config.enableConversationConstrainedDecoding,
       )
 
@@ -311,10 +319,12 @@ open class DefaultAgentRuntimeExecutor(
       )
     )
 
-    toolDispatcher.setupExecutionContext(
-      tools = toolsProvider.getAvailableTools(),
-      context = executionContext,
-    )
+    if (!isAiCore) {
+      toolDispatcher.setupExecutionContext(
+        tools = toolsProvider.getAvailableTools(),
+        context = executionContext,
+      )
+    }
 
     llmSessionManager.resetSession(
       sessionId = effectiveSessionId,

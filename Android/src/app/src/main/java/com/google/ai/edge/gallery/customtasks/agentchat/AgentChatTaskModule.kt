@@ -160,6 +160,26 @@ constructor(
     systemInstruction: Contents?,
     onDone: (String) -> Unit,
   ) {
+    // AICore runs chat-only via AICoreModelHelper without LiteRT skills, MCP servers, or tool-
+    // routing prompt expansion so LiteRT FLOW A / FLOW B instructions never leak into Gemini Nano.
+    if (model.isAiCore) {
+      val aiCoreSystemPrompt =
+        resolveAiCoreAgentSystemPrompt(systemInstruction?.toString()).ifEmpty { null }
+      coroutineScope.launch(Dispatchers.Default) {
+        val config =
+          AgentRuntimeConfig(
+            model = model,
+            taskId = task.id,
+            supportImage = task.isVisionEnabled(model),
+            supportAudio = task.isAudioEnabled(model),
+            enableConversationConstrainedDecoding = false,
+            systemInstruction = aiCoreSystemPrompt,
+          )
+        executor.initialize(context = context, config = config, onDone = onDone)
+      }
+      return
+    }
+
     val initialSystemPrompt = systemInstruction?.toString() ?: task.defaultSystemPrompt
     coroutineScope.launch(Dispatchers.Default) {
       val skillsJob = launch {
@@ -269,8 +289,22 @@ internal object AgentChatTaskModule {
 
 // Check whether the system prompt is the default one.
 fun isDefaultSystemPrompt(prompt: String): Boolean {
-  return prompt == DEFAULT_SYSTEM_PROMPT_TRIMMED ||
-    prompt == DEFAULT_SYSTEM_PROMPT_SKILLS_ONLY_TRIMMED
+  val trimmed = prompt.trim()
+  return trimmed == DEFAULT_SYSTEM_PROMPT_TRIMMED ||
+    trimmed == DEFAULT_SYSTEM_PROMPT_SKILLS_ONLY_TRIMMED
+}
+
+/**
+ * Resolves the effective system prompt for an AICore model in Agent Skills.
+ *
+ * Replaces null, blank, or LiteRT default tool-routing templates with `""` (matching AI Chat) so
+ * LiteRT instructions never leak into Gemini Nano.
+ */
+internal fun resolveAiCoreAgentSystemPrompt(prompt: String?): String {
+  if (prompt.isNullOrBlank() || isDefaultSystemPrompt(prompt)) {
+    return ""
+  }
+  return prompt
 }
 
 // Returns the effective default system prompt depending on whether MCP tools are enabled.

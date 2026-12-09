@@ -16,12 +16,14 @@
 
 package com.google.ai.edge.gallery.customtasks.agentchat
 
+import androidx.lifecycle.viewModelScope
 import com.google.ai.edge.gallery.agent.AgentChatExecutor
 import com.google.ai.edge.gallery.agent.AgentRuntimeExecutor
 import com.google.ai.edge.gallery.agent.sessions.LlmSessionManager
 import com.google.ai.edge.gallery.data.DataStoreRepository
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.SystemPromptRepository
+import com.google.ai.edge.gallery.data.Task
 import com.google.ai.edge.gallery.di.IoDispatcher
 import com.google.ai.edge.gallery.proto.ChatSessionProto
 import com.google.ai.edge.gallery.proto.Skill
@@ -29,12 +31,14 @@ import com.google.ai.edge.gallery.skills.ConversationSkillsProvider
 import com.google.ai.edge.gallery.skills.SkillSessionSelection
 import com.google.ai.edge.gallery.skills.SlashSkillMatcher
 import com.google.ai.edge.gallery.tools.ToolAction
+import com.google.ai.edge.gallery.ui.common.chat.ChatMessageInfo
 import com.google.ai.edge.gallery.ui.llmchat.LlmChatViewModel
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 @HiltViewModel
 class AgentChatViewModel
@@ -55,6 +59,7 @@ constructor(
     ioDispatcher = ioDispatcher,
   ) {
 
+  private val agentSystemPromptRepository: SystemPromptRepository = systemPromptRepository
   private var agentBaseSystemPromptTemplate: String? = null
   private var agentToolsPrompt: String = ""
   private var agentActionChannel: SendChannel<ToolAction>? = null
@@ -156,6 +161,10 @@ constructor(
   }
 
   override fun restoreConversationState(session: ChatSessionProto, model: Model) {
+    if (model.isAiCore) {
+      conversationSkillsProvider.clearSessionSkills()
+      return
+    }
     if (session.hasEnabledSkills()) {
       conversationSkillsProvider.setSessionSkillNames(session.enabledSkills.skillNamesList)
     } else {
@@ -163,7 +172,10 @@ constructor(
     }
   }
 
-  override suspend fun sessionEnabledSkillNames(): List<String>? {
+  override suspend fun sessionEnabledSkillNames(model: Model?): List<String>? {
+    if (model?.isAiCore == true) {
+      return null
+    }
     val pinnedKeys = conversationSkillsProvider.sessionSkillNames.value
     if (pinnedKeys != null) {
       val allSkills = conversationSkillsProvider.getAllSkills()
@@ -180,12 +192,50 @@ constructor(
     return conversationSkillsProvider.getAvailableSkills().map { it.name }
   }
 
-  override fun defaultActionChannel(): SendChannel<ToolAction>? = agentActionChannel
+  /**
+   * Applies a system prompt change for Agent Skills.
+   *
+   * When an AICore model restores default (blank) or submits a LiteRT default template, clears any
+   * persisted custom override and resets the session with a `null` system instruction while keeping
+   * [uiSystemPrompt] on `task.defaultSystemPrompt` so switching back to LiteRT restores its default
+   * template cleanly.
+   */
+  fun applyAgentSystemPromptChange(
+    task: Task,
+    model: Model,
+    newPrompt: String,
+    systemPromptUpdatedMessage: String,
+  ) {
+    if (model.isAiCore && (newPrompt.isBlank() || isDefaultSystemPrompt(newPrompt))) {
+      setUISystemPrompt(task.defaultSystemPrompt)
+      viewModelScope.launch {
+        agentSystemPromptRepository.clearCustomSystemPrompt(task.id)
+        resetSession(
+          task = task,
+          model = model,
+          systemInstruction = null,
+          supportImage = model.supportImage,
+          supportAudio = model.supportAudio,
+          onDone = { addMessage(model, ChatMessageInfo(content = systemPromptUpdatedMessage)) },
+        )
+      }
+      return
+    }
+    applySystemPromptChange(
+      task = task,
+      model = model,
+      newPrompt = newPrompt,
+      systemPromptUpdatedMessage = systemPromptUpdatedMessage,
+    )
+  }
 
-  override fun defaultEnableConversationConstrainedDecoding(): Boolean = true
+  override fun defaultActionChannel(model: Model): SendChannel<ToolAction>? =
+    if (model.isAiCore) null else agentActionChannel
 
-  override suspend fun normalizeInputForRequest(input: String): String {
-    if (input.isEmpty()) {
+  override fun defaultEnableConversationConstrainedDecoding(model: Model): Boolean = !model.isAiCore
+
+  override suspend fun normalizeInputForRequest(model: Model, input: String): String {
+    if (model.isAiCore || input.isEmpty()) {
       return input
     }
     return SlashSkillMatcher.normalizeSkillSlashes(
@@ -195,7 +245,7 @@ constructor(
   }
 
   override suspend fun prepareRuntimeForRequest(model: Model, input: String): Boolean {
-    if (input.isEmpty()) {
+    if (model.isAiCore || input.isEmpty()) {
       return false
     }
     val allSkills = conversationSkillsProvider.getAllSkills()
@@ -221,6 +271,10 @@ constructor(
     model: Model,
     baseSystemInstruction: String?,
   ): String? {
+    if (model.isAiCore) {
+      return resolveAiCoreAgentSystemPrompt(baseSystemInstruction ?: agentBaseSystemPromptTemplate)
+        .ifEmpty { null }
+    }
     val rawTemplate =
       agentBaseSystemPromptTemplate
         ?: baseSystemInstruction?.takeIf { it.isNotEmpty() }

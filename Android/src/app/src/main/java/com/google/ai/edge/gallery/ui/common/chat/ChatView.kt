@@ -138,6 +138,7 @@ fun ChatView(
   emptyStateComposable: @Composable (Model) -> Unit = {},
   allowEditingSystemPrompt: Boolean = false,
   curSystemPrompt: String = "",
+  defaultSystemPrompt: String = task.defaultSystemPrompt,
   onSystemPromptChanged: (String) -> Unit = {},
   sendMessageTrigger: SendMessageTrigger? = null,
   availableSkills: List<Skill> = emptyList(),
@@ -345,6 +346,7 @@ fun ChatView(
               },
               allowEditingSystemPrompt = allowEditingSystemPrompt,
               curSystemPrompt = curSystemPrompt,
+              defaultSystemPrompt = defaultSystemPrompt,
               onSystemPromptChanged = onSystemPromptChanged,
               onHistoryClicked = {
                 Log.d(
