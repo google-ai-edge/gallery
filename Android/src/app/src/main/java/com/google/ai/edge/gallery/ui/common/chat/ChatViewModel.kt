@@ -28,6 +28,7 @@ import com.google.ai.edge.gallery.agent.AgentRuntimeExecutor
 import com.google.ai.edge.gallery.agent.sessions.ContextCompactionOutcome
 import com.google.ai.edge.gallery.agent.sessions.ContextCompactionSource
 import com.google.ai.edge.gallery.agent.sessions.LlmSessionManager
+import com.google.ai.edge.gallery.agent.sessions.generateSessionId
 import com.google.ai.edge.gallery.common.metrics.InferenceMetrics
 import com.google.ai.edge.gallery.common.processLlmResponse
 import com.google.ai.edge.gallery.data.Config
@@ -298,6 +299,33 @@ abstract class ChatViewModel(
           state.contextCompactionStatusByModel + (model.name to ContextCompactionStatus.IDLE),
       )
     }
+  }
+
+  /** Hook invoked after clearing [prevModel]'s UI state during a model switch. */
+  protected open fun onModelSwitchReset(prevModel: Model) {}
+
+  /**
+   * Starts a fresh chat session when switching from [prevModel] to a different [curModel].
+   *
+   * Rotates [currentSessionId] so subsequent turns on [curModel] persist to a separate session
+   * (leaving [prevModel]'s saved history intact in persistent storage), cancels any in-flight
+   * context compaction, clears [prevModel]'s in-memory UI state, and notifies subclasses via
+   * [onModelSwitchReset]. No-op when [prevModel] and [curModel] share the same name.
+   */
+  open fun resetStateForModelSwitch(prevModel: Model, curModel: Model) {
+    if (prevModel.name == curModel.name) {
+      return
+    }
+    cancelCompaction()
+    currentSessionId = generateSessionId()
+    _uiState.update { state ->
+      state.copy(
+        messagesByModel = state.messagesByModel - prevModel.name,
+        streamingMessagesByModel = state.streamingMessagesByModel - prevModel.name,
+        contextCompactionStatusByModel = state.contextCompactionStatusByModel - prevModel.name,
+      )
+    }
+    onModelSwitchReset(prevModel)
   }
 
   /**

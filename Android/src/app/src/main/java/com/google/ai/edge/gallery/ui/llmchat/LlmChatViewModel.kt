@@ -556,6 +556,11 @@ open class LlmChatViewModelBase(
   /** Hook invoked when starting a new conversation or restoring a persisted session. */
   protected open fun clearConversationState(model: Model? = null) {}
 
+  override fun onModelSwitchReset(prevModel: Model) {
+    sessionStoppedByModel.remove(prevModel.name)
+    clearConversationState(prevModel)
+  }
+
   /**
    * Restores subclass-owned per-conversation state when loading [session] into [model]. Defaults to
    * clearing any previous conversation state.

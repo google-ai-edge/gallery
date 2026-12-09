@@ -334,6 +334,7 @@ fun ChatView(
               onBackClicked = { handleNavigateUp() },
               onModelSelected = { prevModel, curModel ->
                 if (prevModel.name != curModel.name) {
+                  viewModel.resetStateForModelSwitch(prevModel = prevModel, curModel = curModel)
                   modelManagerViewModel.cleanupModel(
                     context = context,
                     task = task,
