@@ -75,7 +75,8 @@ interface LlmModelHelper {
    * @param taskId the task id where the model is being used.
    * @param supportImage whether to support image input.
    * @param supportAudio whether to support audio input.
-   * @param onDone callback invoked when initialization is completed successfully.
+   * @param onDone callback invoked once when initialization completes, with an empty string on
+   *   success or an error message on failure.
    * @param systemInstruction instruction provided to guide the model's behavior.
    * @param tools tools available for the model to use.
    * @param enableConversationConstrainedDecoding whether to enable constrained decoding for
@@ -99,40 +100,53 @@ interface LlmModelHelper {
   )
 
   /**
-   * Loads the model's runtime (e.g. its inference engine) without creating a conversation.
+   * Atomically ensures the model runtime is loaded and has an active conversation configured with
+   * the given parameters.
    *
-   * Unlike [initialize], this does not create a conversation, so callers that configure the
-   * conversation separately (e.g. through a session manager) create it exactly once by calling
-   * [resetConversationOrThrow] after a successful load. Callers must do so before running
-   * inference; whether inference works without it is runtime-specific and not part of this
-   * contract.
+   * On cold start (`model.instance == null`), loads the runtime engine and creates the initial
+   * conversation before marking [model] initialized, so callers never observe a loaded runtime
+   * without a conversation. If cancelled mid-load, releases any partially created native resources,
+   * resets initialization state, and rethrows [kotlinx.coroutines.CancellationException].
    *
-   * Suspends until loading finishes. If the model is already loaded, reuses the loaded runtime and
-   * returns null immediately.
+   * On warm start (`model.instance != null`), reuses the loaded runtime and recreates the
+   * conversation via [resetConversationOrThrow].
+   *
+   * Suspends until preparation finishes.
    *
    * @param context the application context.
-   * @param model the model to be loaded.
+   * @param model the model to prepare.
    * @param taskId the task id where the model is being used.
-   * @param supportImage whether the runtime should be loaded with image input support.
-   * @param supportAudio whether the runtime should be loaded with audio input support.
+   * @param supportImage whether to support image input.
+   * @param supportAudio whether to support audio input.
+   * @param systemInstruction optional system instruction to guide the model's behavior.
+   * @param tools tools available for the model to use.
+   * @param enableConversationConstrainedDecoding whether to enable constrained decoding for tools.
+   * @param initialMessages messages used to seed initial conversation history.
+   * @param enableResponseFormat whether the conversation accepts a per-message response format
+   *   (`responseJsonSchema` in [runInference]).
    * @param onProgress invoked with human-readable progress updates (e.g. download progress) while
    *   the model is loading. Not invoked for the final result.
-   * @return null if the model loaded successfully, or an error message otherwise.
-   * @throws kotlinx.coroutines.CancellationException if loading is cancelled, either by the caller
-   *   or by [cleanUp].
+   * @return null if the model and conversation were prepared successfully, or an error message
+   *   otherwise.
+   * @throws kotlinx.coroutines.CancellationException if preparation is cancelled, either by the
+   *   caller or by [cleanUp].
    */
-  suspend fun loadModel(
+  suspend fun prepareConversation(
     context: Context,
     model: Model,
     taskId: String,
     supportImage: Boolean,
     supportAudio: Boolean,
+    systemInstruction: Contents? = null,
+    tools: List<ToolProvider> = emptyList(),
+    enableConversationConstrainedDecoding: Boolean = false,
+    initialMessages: List<Message> = emptyList(),
+    enableResponseFormat: Boolean = false,
     onProgress: (String) -> Unit = {},
   ): String?
 
   /**
-   * Resets the conversation context for the specified model, or creates it if the model was loaded
-   * with [loadModel] and has no conversation yet.
+   * Resets the conversation context for the specified model.
    *
    * @param model the model whose conversation context needs to be reset.
    * @param supportImage whether to preserve support for image input.
@@ -161,8 +175,7 @@ interface LlmModelHelper {
    * Like [resetConversation], but throws if the conversation cannot be created instead of leaving
    * the model without a usable conversation.
    *
-   * Use this when the caller must know whether the conversation exists, e.g. when creating the
-   * first conversation after [loadModel]. Takes the same parameters as [resetConversation].
+   * Takes the same parameters as [resetConversation].
    *
    * @throws IllegalStateException if [model] is not loaded.
    * @throws Exception any error raised while creating the conversation.

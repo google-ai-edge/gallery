@@ -16,6 +16,7 @@
 
 package com.google.ai.edge.gallery.agent.sessions
 
+import android.content.Context
 import android.graphics.Bitmap
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.proto.ChatMessageProto
@@ -54,6 +55,33 @@ interface LlmSessionManager {
   /** Reactive stream of persisted chat sessions, ordered by recency. */
   val chatSessions: Flow<List<ChatSessionProto>>
     get() = emptyFlow()
+
+  /**
+   * Atomically prepares the model runtime and configures the initial conversation for [sessionId]
+   * under the per-model serialization lock.
+   *
+   * On cold start, loads the model runtime and creates the initial conversation before marking the
+   * model initialized. On warm start, reuses the loaded runtime and recreates the conversation.
+   * Updates [activeSessionId] and records [config] only when preparation succeeds.
+   *
+   * @param context The Android [Context] used to load model assets and runtimes.
+   * @param sessionId The session identifier to initialize. Defaults to [activeSessionId] or a new
+   *   ID.
+   * @param config The [SessionConfig] for the session.
+   * @param initialMessages The messages used to seed the conversation context. Defaults to empty.
+   * @param enableConversationConstrainedDecoding Whether conversation constrained decoding is
+   *   enabled.
+   * @param onProgress Invoked with human-readable progress updates while the model is loading.
+   * @return null on success, or an error message if loading or conversation creation failed.
+   */
+  suspend fun initializeSession(
+    context: Context,
+    sessionId: String = activeSessionId ?: generateSessionId(),
+    config: SessionConfig,
+    initialMessages: List<Message> = emptyList(),
+    enableConversationConstrainedDecoding: Boolean = config.enableConversationConstrainedDecoding,
+    onProgress: (String) -> Unit = {},
+  ): String?
 
   /**
    * Creates a new LLM session, initializes the conversation context on the config's model, sets it
@@ -198,6 +226,17 @@ interface LlmSessionManager {
    * @param model The model to stop.
    */
   fun stopResponse(sessionId: String, model: Model)
+
+  /**
+   * Stops any active operation on [model], waits for exclusive access to [model], releases its
+   * runtime resources via `LlmModelHelper.cleanUp`, and invokes [onDone].
+   *
+   * Safe to call from any thread without blocking while an operation is in flight.
+   *
+   * @param model The model whose runtime resources should be cleaned up.
+   * @param onDone Callback invoked once cleanup completes.
+   */
+  fun cleanUpModel(model: Model, onDone: () -> Unit = {})
 
   /**
    * Links a feedback submission ID to a session for tracking. This unifies chat history and

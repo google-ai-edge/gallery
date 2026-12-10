@@ -630,7 +630,8 @@ constructor(
   private val pendingCleanups = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
 
   /**
-   * Number of cleanups [cleanupModel] has registered in [pendingCleanups], by model name.
+   * Number of non-stale cleanups [cleanupModel] has run (whether registered in [pendingCleanups] or
+   * arriving after `model.instance` was cleared), by model name.
    *
    * If it changes while [initializeModel] waits for a cleanup, the model was torn down again (e.g.
    * the user left the screen again), so the initialization is dropped instead of loading an engine
@@ -1575,14 +1576,35 @@ constructor(
       }
 
       // Clean up.
-      cleanupModel(context = context, task = task, model = model)
+      if (model.instance != null) {
+        cleanupModel(context = context, task = task, model = model)
+        if (!awaitPendingCleanup(model)) {
+          Log.d(TAG, "Model '${model.name}' was cleaned up again while waiting. Skipping.")
+          return@launch
+        }
+        if (model.initializing) {
+          model.cleanUpAfterInit = false
+          Log.d(TAG, "Model '${model.name}' is being initialized. Skipping.")
+          return@launch
+        }
+      }
 
       // Start initialization.
       Log.d(TAG, "Initializing model '${model.name}'...")
+      model.cleanUpAfterInit = false
+      val cleanupCountBeforeInit = cleanupCounts.getOrDefault(model.name, 0)
       model.markInitializationStarted()
 
       val onDoneFn: (error: String) -> Unit = { error ->
+        val cleanedUpDuringInit =
+          cleanupCounts.getOrDefault(model.name, 0) != cleanupCountBeforeInit
         when {
+          error.isNotEmpty() -> {
+            model.cleanUpAfterInit = false
+            model.markInitializationFailed(error)
+            Log.d(TAG, "Model '${model.name}' failed to initialize")
+            onError(error)
+          }
           model.instance != null -> {
             Log.d(TAG, "Model '${model.name}' initialized successfully")
             val backend = getModelCurrentAccelerator(model)
@@ -1590,18 +1612,16 @@ constructor(
 
             if (model.cleanUpAfterInit) {
               Log.d(TAG, "Model '${model.name}' needs cleaning up after init.")
-              cleanupModel(context = context, task = task, model = model)
               model.cleanUpAfterInit = false
-              model.resetInitialization()
+              cleanupModel(context = context, task = task, model = model)
             } else {
               model.markInitialized()
             }
             onDone()
           }
-          error.isNotEmpty() -> {
-            model.markInitializationFailed(error)
-            Log.d(TAG, "Model '${model.name}' failed to initialize")
-            onError(error)
+          cleanedUpDuringInit -> {
+            model.cleanUpAfterInit = false
+            Log.d(TAG, "Model '${model.name}' was cleaned up before onDone ran; keeping Idle.")
           }
           else -> {
             model.markInitialized(null)
@@ -1641,6 +1661,7 @@ constructor(
       model.cleanUpAfterInit = false
       val customTask = getCustomTaskByTaskId(id = task.id)
       if (customTask == null) {
+        model.resetInitialization()
         onDone()
         return
       }
@@ -1656,6 +1677,9 @@ constructor(
       // cleanup's reset can't undo an initialization started after this entry completes.
       val previousCleanup = pendingCleanups.put(model.name, pendingCleanup)
       val finishCleanup = {
+        // Reset only after any earlier cleanup has completed so a faster overlapping cleanup never
+        // clears `model.instance` while the earlier cleanup is still tearing down native handles.
+        model.resetInitialization()
         // Remove before completing: a waiter can resume inside complete() (e.g. on Main.immediate)
         // and must not find this already-completed entry again. Only removes this cleanup's own
         // entry, never a newer one.
@@ -1665,7 +1689,6 @@ constructor(
         onDone()
       }
       val onDoneFn: () -> Unit = {
-        model.resetInitialization()
         if (previousCleanup == null || previousCleanup.isCompleted) {
           finishCleanup()
         } else {
@@ -1693,6 +1716,10 @@ constructor(
         onDone = onDoneFn,
       )
     } else {
+      // Count even when pendingCleanups is empty or model.instance is null: an initialization
+      // awaiting an earlier cleanup may not have resumed on Main yet when this cleanup arrives, so
+      // bumping cleanupCounts lets awaitPendingCleanup detect it and drop the initialization.
+      cleanupCounts.merge(model.name, 1, Int::plus)
       // When model is being initialized and we are trying to clean it up at same time, we mark it
       // to clean up and it will be cleaned up after initialization is done.
       if (model.initializing) {

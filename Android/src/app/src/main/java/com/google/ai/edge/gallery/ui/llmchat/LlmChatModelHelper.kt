@@ -59,12 +59,18 @@ import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ToolProvider
 import java.util.Collections
 import java.util.concurrent.CancellationException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -76,8 +82,7 @@ private const val EXTRA_CONTEXT_EPHEMERAL_INFERENCE = "aicore_ephemeral_inferenc
  *
  * @param engine The underlying LiteRT-LM [Engine] managing model weights and hardware acceleration.
  * @param conversation The active [Conversation] session handling prompt history and token
- *   generation, or null when the engine is loaded but no conversation has been created yet (after
- *   [LlmChatModelHelper.loadModel], or after a failed [LlmChatModelHelper.resetConversation]).
+ *   generation, or null after a failed [LlmChatModelHelper.resetConversation].
  * @param metricsTracker Optional [MetricsTracker] collecting per-turn latency, throughput, memory,
  *   and battery telemetry. Null when the instance is handed in from an external cache (e.g. a
  *   shared agent conversation manager), because the engine initialization for that path runs
@@ -86,11 +91,12 @@ private const val EXTRA_CONTEXT_EPHEMERAL_INFERENCE = "aicore_ephemeral_inferenc
  */
 data class LlmModelInstance(
   val engine: Engine,
-  var conversation: Conversation?,
+  @Volatile var conversation: Conversation?,
   val metricsTracker: MetricsTracker? = null,
 ) : LlmConversationInstance {
   val activeEphemeralConversations: MutableSet<Conversation> =
     Collections.synchronizedSet(mutableSetOf())
+  internal val pendingEphemeralCloses: MutableSet<CountDownLatch> = ConcurrentHashMap.newKeySet()
 
   /**
    * Returns the active [conversation].
@@ -108,10 +114,22 @@ data class LlmModelInstance(
 
 object LlmChatModelHelper : LlmModelHelper {
   // Indexed by model name.
-  private val cleanUpListeners: MutableMap<String, CleanUpListener> = mutableMapOf()
+  private val cleanUpListeners = ConcurrentHashMap<String, CleanUpListener>()
 
   @Suppress("GlobalCoroutineDispatchers", "AndroidLintDispatcherUsage")
   internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+  internal var metricsTrackerFactory:
+    (
+      context: Context, model: Model, taskId: String, dispatcher: CoroutineDispatcher,
+    ) -> MetricsTracker =
+    { context, model, taskId, dispatcher ->
+      MetricsTracker.create(
+        context = context,
+        model = model,
+        taskId = taskId,
+        ioDispatcher = dispatcher,
+      )
+    }
 
   override fun initialize(
     context: Context,
@@ -154,37 +172,132 @@ object LlmChatModelHelper : LlmModelHelper {
     onDone(error ?: "")
   }
 
-  override suspend fun loadModel(
+  override suspend fun prepareConversation(
     context: Context,
     model: Model,
     taskId: String,
     supportImage: Boolean,
     supportAudio: Boolean,
+    systemInstruction: Contents?,
+    tools: List<ToolProvider>,
+    enableConversationConstrainedDecoding: Boolean,
+    initialMessages: List<Message>,
+    enableResponseFormat: Boolean,
     onProgress: (String) -> Unit,
-  ): String? =
-    withContext(ioDispatcher) {
-      if (model.instance != null) {
-        Log.d(TAG, "Model '${model.name}' already loaded in LlmChatModelHelper. Skipping.")
-        model.markInitialized()
-        return@withContext null
+  ): String? {
+    val committedInstanceRef = AtomicReference<LlmModelInstance?>(null)
+    return try {
+      withContext(ioDispatcher) {
+        val existingInstance = model.instance as? LlmModelInstance
+        if (existingInstance != null) {
+          Log.d(
+            TAG,
+            "Model '${model.name}' already loaded in LlmChatModelHelper; resetting conversation.",
+          )
+          return@withContext try {
+            resetConversationOrThrow(
+              model = model,
+              supportImage = supportImage,
+              supportAudio = supportAudio,
+              systemInstruction = systemInstruction,
+              tools = tools,
+              enableConversationConstrainedDecoding = enableConversationConstrainedDecoding,
+              initialMessages = initialMessages,
+              enableResponseFormat = enableResponseFormat,
+            )
+            model.markInitialized()
+            null
+          } catch (e: CancellationException) {
+            if (existingInstance.conversation == null) {
+              try {
+                tearDownInstance(existingInstance)
+              } finally {
+                model.resetInitialization()
+              }
+            }
+            throw e
+          } catch (e: Exception) {
+            Log.e(TAG, "Failed to reset conversation for model '${model.name}'", e)
+            // Warm-start reset closed the previous conversation and failed to create a new one,
+            // leaving the engine without a conversation. Tear it down and mark initialization
+            // failed so `Initialized => conversation != null` holds on both cold and warm paths.
+            val errorMsg =
+              cleanUpMediapipeTaskErrorMessage(e.message ?: "Failed to reset conversation.")
+            try {
+              tearDownInstance(existingInstance)
+            } finally {
+              model.markInitializationFailed(errorMsg)
+            }
+            errorMsg
+          } catch (t: Throwable) {
+            Log.e(TAG, "Failed to reset conversation for model '${model.name}'", t)
+            try {
+              tearDownInstance(existingInstance)
+            } finally {
+              model.markInitializationFailed(t)
+            }
+            throw t
+          }
+        }
+        val callerContext = currentCoroutineContext()
+        loadEngine(
+          context = context,
+          model = model,
+          taskId = taskId,
+          supportImage = supportImage,
+          supportAudio = supportAudio,
+          isActive = { callerContext.isActive },
+          onInstanceCommitted = { committedInstanceRef.set(it) },
+        ) { engine ->
+          createConversation(
+            engine = engine,
+            model = model,
+            systemInstruction = systemInstruction,
+            tools = tools,
+            enableConversationConstrainedDecoding = enableConversationConstrainedDecoding,
+            initialMessages = initialMessages,
+            enableResponseFormat = enableResponseFormat,
+          )
+        }
       }
-      loadEngine(
-        context = context,
-        model = model,
-        taskId = taskId,
-        supportImage = supportImage,
-        supportAudio = supportAudio,
-        createInitialConversation = null,
-      )
+    } catch (e: CancellationException) {
+      // Cancellation can arrive between `model.markInitialized(instance)` and `withContext`
+      // returning to the caller. If this call committed the active instance, tear it down cleanly.
+      val committedInstance = committedInstanceRef.get()
+      if (committedInstance != null && model.instance === committedInstance) {
+        withContext(NonCancellable + ioDispatcher) {
+          if (model.instance === committedInstance) {
+            tearDownInstance(committedInstance)
+            model.resetInitialization()
+          }
+        }
+      }
+      throw e
     }
+  }
+
+  private sealed interface LoadState {
+    /** Engine/conversation creation is in flight and no terminal status has been published. */
+    data object InProgress : LoadState
+
+    /** [Model.markInitialized] succeeded and ownership transferred to [Model.instance]. */
+    data object Committed : LoadState
+
+    /** Uncommitted load exited via cancellation or handled exception; status already published. */
+    data object TerminalUncommitted : LoadState
+
+    /** Uncommitted load aborted via a non-Exception [Throwable]; resources must close first. */
+    data class FatalFailure(val error: Throwable) : LoadState
+  }
 
   /**
-   * Creates and initializes the LiteRT-LM engine for [model], then marks the model initialized with
-   * a new [LlmModelInstance].
+   * Creates and initializes the LiteRT-LM engine and its initial conversation for [model], then
+   * atomically marks [model] initialized with the new [LlmModelInstance].
    *
-   * @param createInitialConversation creates the conversation stored on the new instance, or null
-   *   to load the engine without a conversation.
-   * @return null if the engine loaded successfully, or an error message otherwise.
+   * If [isActive] becomes false before [model] is marked initialized, closes any created native
+   * resources, resets initialization state, and throws [CancellationException].
+   *
+   * @return null if the engine and conversation loaded successfully, or an error message otherwise.
    */
   @OptIn(ExperimentalApi::class) // opt-in experimental flags
   private fun loadEngine(
@@ -193,78 +306,97 @@ object LlmChatModelHelper : LlmModelHelper {
     taskId: String,
     supportImage: Boolean,
     supportAudio: Boolean,
-    createInitialConversation: ((Engine) -> Conversation)?,
+    isActive: () -> Boolean = { true },
+    onInstanceCommitted: (LlmModelInstance) -> Unit = {},
+    createInitialConversation: (Engine) -> Conversation,
   ): String? {
+    fun throwIfCancelled() {
+      if (!isActive()) {
+        throw CancellationException("Model preparation cancelled for '${model.name}'.")
+      }
+    }
+
+    throwIfCancelled()
     model.markInitializationStarted()
-    // Prepare options.
-    val maxTokens =
-      model.getIntConfigValue(key = ConfigKeys.MAX_TOKENS, defaultValue = DEFAULT_MAX_TOKEN)
-    val visionBackend =
-      when (model.currentVisionAccelerator) {
-        Accelerator.CPU -> Backend.CPU()
-        Accelerator.GPU -> Backend.GPU()
-        Accelerator.NPU -> Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
-        Accelerator.TPU -> Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
-        else -> Backend.GPU()
-      }
-    val shouldEnableImage = supportImage
-    val shouldEnableAudio = supportAudio
-    val preferredBackend =
-      when (model.currentAccelerator ?: Accelerator.GPU) {
-        Accelerator.CPU -> Backend.CPU()
-        Accelerator.GPU -> Backend.GPU()
-        Accelerator.NPU -> Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
-        Accelerator.TPU -> Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
-      }
-    Log.d(TAG, "Preferred backend: $preferredBackend")
-
-    val modelPath = model.getPath(context = context)
-    val engineConfig =
-      EngineConfig(
-        modelPath = modelPath,
-        backend = preferredBackend,
-        visionBackend = if (shouldEnableImage) visionBackend else null, // must be GPU for Gemma 3n
-        audioBackend = if (shouldEnableAudio) Backend.CPU() else null, // must be CPU for Gemma 3n
-        maxNumTokens = maxTokens,
-        cacheDir =
-          if (modelPath.startsWith("/data/local/tmp"))
-            context.getExternalFilesDir(null)?.absolutePath
-          else null,
-      )
-
-    var supportsSpeculativeDecoding = false
-    // Check if the model file supports speculative decoding and visual token budget selection.
+    var metricsTracker: MetricsTracker? = null
+    var initializedEngine: Engine? = null
+    var createdConversation: Conversation? = null
+    var loadState: LoadState = LoadState.InProgress
     try {
-      ModelInfo.from(model.getPath(context)).use { modelInfo ->
-        if (modelInfo is ModelInfo.Llm) {
-          supportsSpeculativeDecoding = modelInfo.hasSpeculativeDecodingSupport()
+      // Prepare options.
+      val maxTokens =
+        model.getIntConfigValue(key = ConfigKeys.MAX_TOKENS, defaultValue = DEFAULT_MAX_TOKEN)
+      val visionBackend =
+        when (model.currentVisionAccelerator) {
+          Accelerator.CPU -> Backend.CPU()
+          Accelerator.GPU -> Backend.GPU()
+          Accelerator.NPU ->
+            Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
+          Accelerator.TPU ->
+            Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
+          else -> Backend.GPU()
         }
-      }
-    } catch (e: Exception) {
-      // Ignore exceptions and assume not supported.
-    }
-    var speculativeDecoding = false
-    // Check if the model supports speculative decoding for the given task type and if the
-    // speculative decoding is enabled in the settings.
-    if (
-      supportsSpeculativeDecoding &&
-        model.allowCapability(capability = ModelCapability.SPECULATIVE_DECODING, taskId = taskId)
-    ) {
-      speculativeDecoding =
-        model.getBooleanConfigValue(
-          key = ConfigKeys.ENABLE_SPECULATIVE_DECODING,
-          defaultValue = false,
+      val shouldEnableImage = supportImage
+      val shouldEnableAudio = supportAudio
+      val preferredBackend =
+        when (model.currentAccelerator ?: Accelerator.GPU) {
+          Accelerator.CPU -> Backend.CPU()
+          Accelerator.GPU -> Backend.GPU()
+          Accelerator.NPU ->
+            Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
+          Accelerator.TPU ->
+            Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
+        }
+      Log.d(TAG, "Preferred backend: $preferredBackend")
+
+      val modelPath = model.getPath(context = context)
+      val engineConfig =
+        EngineConfig(
+          modelPath = modelPath,
+          backend = preferredBackend,
+          visionBackend =
+            if (shouldEnableImage) visionBackend else null, // must be GPU for Gemma 3n
+          audioBackend = if (shouldEnableAudio) Backend.CPU() else null, // must be CPU for Gemma 3n
+          maxNumTokens = maxTokens,
+          cacheDir =
+            if (modelPath.startsWith("/data/local/tmp"))
+              context.getExternalFilesDir(null)?.absolutePath
+            else null,
         )
-    }
-    val metricsTracker =
-      MetricsTracker.create(
-        context = context,
-        model = model,
-        taskId = taskId,
-        ioDispatcher = ioDispatcher,
-      )
-    // Create an instance of LiteRT LM engine and conversation.
-    try {
+
+      throwIfCancelled()
+
+      var supportsSpeculativeDecoding = false
+      // Check if the model file supports speculative decoding and visual token budget selection.
+      try {
+        ModelInfo.from(model.getPath(context)).use { modelInfo ->
+          if (modelInfo is ModelInfo.Llm) {
+            supportsSpeculativeDecoding = modelInfo.hasSpeculativeDecodingSupport()
+          }
+        }
+      } catch (e: Exception) {
+        // Ignore exceptions and assume not supported.
+      }
+      var speculativeDecoding = false
+      // Check if the model supports speculative decoding for the given task type and if the
+      // speculative decoding is enabled in the settings.
+      if (
+        supportsSpeculativeDecoding &&
+          model.allowCapability(capability = ModelCapability.SPECULATIVE_DECODING, taskId = taskId)
+      ) {
+        speculativeDecoding =
+          model.getBooleanConfigValue(
+            key = ConfigKeys.ENABLE_SPECULATIVE_DECODING,
+            defaultValue = false,
+          )
+      }
+
+      throwIfCancelled()
+
+      val tracker = metricsTrackerFactory(context, model, taskId, ioDispatcher)
+      metricsTracker = tracker
+
+      // Create an instance of LiteRT LM engine and conversation.
       val enableBenchmark = false
       ExperimentalFlags.enableBenchmark = enableBenchmark
       ExperimentalFlags.enableSpeculativeDecoding = speculativeDecoding
@@ -276,31 +408,99 @@ object LlmChatModelHelper : LlmModelHelper {
         ExperimentalFlags.enableSpeculativeDecoding = false
         ExperimentalFlags.enableBenchmark = false
       }
+      initializedEngine = engine
 
-      val conversation =
-        try {
-          createInitialConversation?.invoke(engine)
-        } catch (e: Exception) {
-          try {
-            engine.close()
-          } catch (_: Exception) {}
-          throw e
+      throwIfCancelled()
+
+      val conversation = createInitialConversation(engine)
+      createdConversation = conversation
+
+      throwIfCancelled()
+
+      val instance =
+        LlmModelInstance(engine = engine, conversation = conversation, metricsTracker = tracker)
+      model.markInitialized(instance)
+      onInstanceCommitted(instance)
+      loadState = LoadState.Committed
+      if (!isActive()) {
+        if (model.instance === instance) {
+          tearDownInstance(instance)
+          model.resetInitialization()
         }
-      model.markInitialized(
-        LlmModelInstance(
-          engine = engine,
-          conversation = conversation,
-          metricsTracker = metricsTracker,
+        throwIfCancelled()
+      }
+      try {
+        tracker.onModelInitialized()
+      } catch (e: Exception) {
+        Log.w(
+          TAG,
+          "Failed to notify metrics tracker of model initialization for '${model.name}'",
+          e,
         )
-      )
+      }
+      return null
+    } catch (e: CancellationException) {
+      if (loadState != LoadState.Committed) {
+        model.resetInitialization()
+        loadState = LoadState.TerminalUncommitted
+      }
+      throw e
     } catch (e: Exception) {
       val errorMsg = cleanUpMediapipeTaskErrorMessage(e.message ?: "Unknown error")
-      model.markInitializationFailed(errorMsg)
-      metricsTracker.onModelInitialized()
+      if (loadState != LoadState.Committed) {
+        model.markInitializationFailed(errorMsg)
+        loadState = LoadState.TerminalUncommitted
+        try {
+          metricsTracker?.onModelInitialized()
+        } catch (metricsException: Exception) {
+          Log.w(
+            TAG,
+            "Failed to notify metrics tracker of initialization failure for '${model.name}'",
+            metricsException,
+          )
+        }
+      }
       return errorMsg
+    } catch (t: Throwable) {
+      if (loadState != LoadState.Committed) {
+        loadState = LoadState.FatalFailure(t)
+      }
+      throw t
+    } finally {
+      if (loadState != LoadState.Committed) {
+        try {
+          closeQuietly(createdConversation, "uncommitted conversation")
+          closeQuietly(initializedEngine, "uncommitted engine")
+          try {
+            metricsTracker?.close()
+          } catch (e: Exception) {
+            Log.w(TAG, "Failed to close metrics tracker: ${e.message}", e)
+          }
+        } finally {
+          when (val state = loadState) {
+            is LoadState.FatalFailure -> model.markInitializationFailed(state.error)
+            LoadState.InProgress -> {
+              if (model.initStatusFlow.value is Model.InitializationStatus.Initializing) {
+                model.resetInitialization()
+              }
+            }
+            LoadState.Committed,
+            LoadState.TerminalUncommitted -> Unit
+          }
+        }
+      }
     }
-    metricsTracker.onModelInitialized()
-    return null
+  }
+
+  private fun closeQuietly(resource: AutoCloseable?, label: String) {
+    if (resource == null) {
+      return
+    }
+    try {
+      resource.close()
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to close $label: ${e.message}", e)
+    }
   }
 
   override fun resetConversation(
@@ -414,13 +614,7 @@ object LlmChatModelHelper : LlmModelHelper {
   }
 
   @OptIn(ExperimentalApi::class) // opt-in experimental flags
-  override fun cleanUp(model: Model, onDone: () -> Unit) {
-    if (model.instance == null) {
-      return
-    }
-
-    val instance = model.instance as LlmModelInstance
-
+  private fun tearDownInstance(instance: LlmModelInstance) {
     val snapshotEphemerals = instance.activeEphemeralConversations.toList()
     instance.activeEphemeralConversations.clear()
     for (ephemeral in snapshotEphemerals) {
@@ -429,27 +623,50 @@ object LlmChatModelHelper : LlmModelHelper {
       } catch (e: Exception) {
         Log.w(TAG, "Failed to cancel ephemeral conversation during cleanup: ${e.message}")
       }
-      try {
-        ephemeral.close()
-      } catch (e: Exception) {
-        Log.w(TAG, "Failed to close ephemeral conversation during cleanup: ${e.message}")
+      closeQuietly(ephemeral, "ephemeral conversation")
+    }
+    closeQuietly(instance.conversation, "conversation")
+    instance.conversation = null
+    // Wait for any in-flight async ephemeral Conversation.close() calls to finish before
+    // destroying the parent Engine, preventing native use-after-free in EngineAdvancedImpl.
+    drainPendingEphemeralCloses(instance)
+    closeQuietly(instance.engine, "engine")
+
+    try {
+      instance.metricsTracker?.resetSession()
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to reset metrics tracker session during cleanup: ${e.message}", e)
+    }
+    try {
+      instance.metricsTracker?.close()
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to close metrics tracker during cleanup: ${e.message}", e)
+    }
+  }
+
+  private fun drainPendingEphemeralCloses(instance: LlmModelInstance) {
+    while (true) {
+      val pending = instance.pendingEphemeralCloses.toList()
+      if (pending.isEmpty()) {
+        return
+      }
+      for (latch in pending) {
+        try {
+          latch.await()
+        } catch (_: InterruptedException) {
+          Thread.currentThread().interrupt()
+          return
+        }
       }
     }
+  }
 
-    try {
-      instance.conversation?.close()
-    } catch (e: Exception) {
-      Log.e(TAG, "Failed to close the conversation: ${e.message}")
+  @OptIn(ExperimentalApi::class) // opt-in experimental flags
+  override fun cleanUp(model: Model, onDone: () -> Unit) {
+    val instance = model.instance as? LlmModelInstance
+    if (instance != null) {
+      tearDownInstance(instance)
     }
-
-    try {
-      instance.engine.close()
-    } catch (e: Exception) {
-      Log.e(TAG, "Failed to close the engine: ${e.message}")
-    }
-
-    instance.metricsTracker?.resetSession()
-    instance.metricsTracker?.close()
 
     val onCleanUp = cleanUpListeners.remove(model.name)
     if (onCleanUp != null) {
@@ -501,11 +718,6 @@ object LlmChatModelHelper : LlmModelHelper {
       return
     }
 
-    // Set listener.
-    if (!cleanUpListeners.containsKey(model.name)) {
-      cleanUpListeners[model.name] = cleanUpListener
-    }
-
     val isEphemeral = extraContext[EXTRA_CONTEXT_EPHEMERAL_INFERENCE] == "true"
     val conversation =
       if (isEphemeral) {
@@ -540,35 +752,34 @@ object LlmChatModelHelper : LlmModelHelper {
       }
 
     val ephemeralClosed = AtomicBoolean(false)
-    var scopeCompletionHandle: DisposableHandle? = null
+    val scopeCompletionHandle = AtomicReference<DisposableHandle?>(null)
     fun closeEphemeralConversationOnce() {
       if (!isEphemeral || !ephemeralClosed.compareAndSet(false, true)) return
-      scopeCompletionHandle?.dispose()
-      scopeCompletionHandle = null
-      instance.activeEphemeralConversations.remove(conversation)
-      // Offload native Conversation.close() onto ioDispatcher so MessageCallback threads never
-      // self-join their own native LiteRT-LM worker thread.
-      CoroutineScope(ioDispatcher).launch {
-        try {
-          conversation.close()
-        } catch (e: Exception) {
-          Log.w(TAG, "Failed to close ephemeral conversation: ${e.message}", e)
-        }
-      }
-    }
-
-    if (isEphemeral) {
-      instance.activeEphemeralConversations.add(conversation)
-      scopeCompletionHandle =
-        coroutineScope?.coroutineContext?.get(Job)?.invokeOnCompletion { cause ->
-          if (cause != null) {
-            try {
-              conversation.cancelProcess()
-            } catch (e: Exception) {
-              Log.w(TAG, "Failed to cancel ephemeral conversation on scope cancellation", e)
-            }
+      scopeCompletionHandle.getAndSet(null)?.dispose()
+      // Register closeLatch before removing conversation from activeEphemeralConversations so
+      // tearDownInstance() cannot slip between removal and registration and destroy the parent
+      // Engine before Conversation.close() returns.
+      val closeLatch = CountDownLatch(1)
+      instance.pendingEphemeralCloses.add(closeLatch)
+      try {
+        instance.activeEphemeralConversations.remove(conversation)
+        // Offload native Conversation.close() onto ioDispatcher so MessageCallback threads never
+        // self-join their own native LiteRT-LM worker thread.
+        CoroutineScope(ioDispatcher).launch {
+          try {
+            conversation.close()
+          } catch (e: Exception) {
+            Log.w(TAG, "Failed to close ephemeral conversation: ${e.message}", e)
+          } finally {
+            closeLatch.countDown()
+            instance.pendingEphemeralCloses.remove(closeLatch)
           }
         }
+      } catch (t: Throwable) {
+        closeLatch.countDown()
+        instance.pendingEphemeralCloses.remove(closeLatch)
+        throw t
+      }
     }
 
     // Step 1: Start the turn before processing the input, so its latency includes the input
@@ -576,7 +787,29 @@ object LlmChatModelHelper : LlmModelHelper {
     if (!isEphemeral) {
       instance.metricsTracker?.startTurn(conversation.asSession())
     }
+    var dispatched = false
     try {
+      if (isEphemeral) {
+        instance.activeEphemeralConversations.add(conversation)
+        scopeCompletionHandle.set(
+          coroutineScope?.coroutineContext?.get(Job)?.invokeOnCompletion { cause ->
+            if (cause != null) {
+              try {
+                conversation.cancelProcess()
+              } catch (e: Exception) {
+                Log.w(TAG, "Failed to cancel ephemeral conversation on scope cancellation", e)
+              }
+            }
+          }
+        )
+      }
+      // Register listener only after conversation resolution and inside try/finally so early
+      // errors or throws never leak an entry in cleanUpListeners.
+      if (!isEphemeral) {
+        cleanUpListeners[model.name] = cleanUpListener
+      } else {
+        cleanUpListeners.putIfAbsent(model.name, cleanUpListener)
+      }
       // Step 2: Assemble multimodal prompt attachments (images, audio clips, and text).
       val contents = mutableListOf<Content>()
       for (image in images) {
@@ -614,6 +847,7 @@ object LlmChatModelHelper : LlmModelHelper {
           }
 
           override fun onDone() {
+            cleanUpListeners.remove(model.name, cleanUpListener)
             if (isEphemeral) {
               closeEphemeralConversationOnce()
             } else {
@@ -628,6 +862,7 @@ object LlmChatModelHelper : LlmModelHelper {
           }
 
           override fun onError(throwable: Throwable) {
+            cleanUpListeners.remove(model.name, cleanUpListener)
             closeEphemeralConversationOnce()
             if (throwable is CancellationException) {
               // Native cancellation via cancelProcess() completed on the worker thread; finalize
@@ -654,18 +889,27 @@ object LlmChatModelHelper : LlmModelHelper {
         finalExtraContext,
         maxOutputToken = maxOutputTokens,
       )
-    } catch (e: Exception) {
-      if (isEphemeral) {
-        closeEphemeralConversationOnce()
-      } else {
+      dispatched = true
+    } catch (t: Throwable) {
+      if (!isEphemeral) {
         // No engine callback follows a failure before the message is sent, so end the turn here.
         val unused =
           instance.metricsTracker?.endTurn(
             statusCode = InferenceStatus.Code.ERROR,
-            errorMessage = e.message ?: "Unknown error",
+            errorMessage = t.message ?: t::class.simpleName ?: "Unknown error",
           )
       }
-      throw e
+      throw t
+    } finally {
+      if (!dispatched) {
+        try {
+          if (isEphemeral) {
+            closeEphemeralConversationOnce()
+          }
+        } finally {
+          cleanUpListeners.remove(model.name, cleanUpListener)
+        }
+      }
     }
   }
 }
