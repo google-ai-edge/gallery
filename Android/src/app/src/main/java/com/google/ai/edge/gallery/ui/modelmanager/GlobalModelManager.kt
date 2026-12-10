@@ -208,7 +208,12 @@ fun GlobalModelManager(
   }
   val allTasks by remember { derivedStateOf(referentialEqualityPolicy()) { uiState.tasks } }
   val loadingModelAllowlist by remember { derivedStateOf { uiState.loadingModelAllowlist } }
-  val supplementaryModelsSize by remember { derivedStateOf { uiState.supplementaryModels.size } }
+  val supplementaryModels by remember {
+    derivedStateOf(referentialEqualityPolicy()) { uiState.supplementaryModels }
+  }
+  val speechSupplementaryModelsCount by remember {
+    derivedStateOf { countSpeechSupplementaryModels(uiState.supplementaryModels) }
+  }
   val builtInModels = remember { mutableStateListOf<Model>() }
   val importedModels = remember { mutableStateListOf<Model>() }
   val taskCandidates = remember { mutableStateListOf<Task>() }
@@ -247,7 +252,8 @@ fun GlobalModelManager(
   var highlightedModelName by remember { mutableStateOf<String?>(null) }
   val supplementaryUiState =
     supplementaryModelsViewModel?.uiState?.collectAsStateWithLifecycle()?.value
-  val supplementaryModelCount = supplementaryUiState?.visibleModelCount ?: supplementaryModelsSize
+  val supplementaryModelCount =
+    supplementaryUiState?.visibleModelCount ?: speechSupplementaryModelsCount
   val supplementaryActions =
     rememberSupplementaryModelsActions(
       supplementaryModelsViewModel = supplementaryModelsViewModel,
@@ -475,13 +481,12 @@ fun GlobalModelManager(
       }
     }
 
-  LaunchedEffect(modelImportingUpdateTrigger, allTasks, supplementaryModelsSize) {
+  LaunchedEffect(modelImportingUpdateTrigger, allTasks, supplementaryModels) {
     val allowlistModels = viewModel.allowlistModels
     val allowlistOrderMap = allowlistModels.withIndex().associate { it.value.name to it.index }
 
     val sortedModels =
-      (viewModel.getAllModels() +
-          uiState.supplementaryModels.filter { it.modelType == ModelType.TRACKING })
+      (viewModel.getAllModels() + supplementaryModels.filter { it.modelType == ModelType.TRACKING })
         // Filter to include only top-level models (those without a parent).
         .filter { !it.isVariant }
         .distinctBy { it.name }
@@ -757,6 +762,7 @@ fun GlobalModelManager(
                     expanded = expanded,
                     isBenchmarkSupported = item.model.supportModelBenchmark,
                     showBenchmarkActionButton = true,
+                    canShowTryIt = canShowTryItInGlobalModelManager(item.model),
                     onExpanded = { modelItemExpandedStates[item.model.name] = it },
                     tosViewModel = tosViewModel,
                     highlightedModelName = highlightedModelName,
@@ -1105,3 +1111,10 @@ private fun getFileName(context: Context, uri: Uri): String? {
   }
   return null
 }
+
+internal fun countSpeechSupplementaryModels(models: List<Model>): Int = models.count {
+  it.modelType != ModelType.TRACKING
+}
+
+internal fun canShowTryItInGlobalModelManager(model: Model): Boolean =
+  model.modelType != ModelType.TRACKING
