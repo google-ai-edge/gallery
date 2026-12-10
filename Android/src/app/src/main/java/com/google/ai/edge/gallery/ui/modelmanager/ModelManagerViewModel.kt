@@ -2533,6 +2533,15 @@ constructor(
           nameToModel.put(model.name, model)
           for (taskType in allowedModel.taskTypes.orEmpty()) {
             if (taskType == BuiltInTaskId.LLM_TEST) continue
+            val isAiCoreAgentSkillsEnabled =
+                false
+            if (
+              taskType == BuiltInTaskId.LLM_AGENT_CHAT &&
+                model.isAiCore &&
+                !isAiCoreAgentSkillsEnabled
+            ) {
+              continue
+            }
             val task = curTasks.find { it.id == taskType }
             task?.models?.add(model)
 
