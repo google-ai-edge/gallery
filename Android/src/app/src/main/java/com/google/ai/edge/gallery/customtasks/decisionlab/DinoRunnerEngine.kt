@@ -404,7 +404,7 @@ internal fun planDinoControls(
           wantsDuck = false,
           wantsSprint = true,
           gravityScale = 1f,
-          displayAction = DinoAction.SPRINT,
+          displayAction = if (trackState.dinoY > 1f) DinoAction.JUMP else DinoAction.SPRINT,
         )
       DinoAction.WAIT ->
         DinoControlPlan(
@@ -425,7 +425,12 @@ internal fun planDinoControls(
       wantsDuck = false,
       wantsSprint = sprintFarTrack,
       gravityScale = 1f,
-      displayAction = if (sprintFarTrack) DinoAction.SPRINT else DinoAction.WAIT,
+      displayAction =
+        when {
+          trackState.dinoY > 1f -> DinoAction.JUMP
+          sprintFarTrack -> DinoAction.SPRINT
+          else -> DinoAction.WAIT
+        },
     )
   }
 
@@ -466,7 +471,12 @@ internal fun planDinoControls(
       wantsDuck = inDuckZone,
       wantsSprint = false,
       gravityScale = if (trackState.dinoY > 0.5f && dist <= 125f) 4.2f else 1f,
-      displayAction = if (inDuckZone) DinoAction.DUCK else DinoAction.WAIT,
+      displayAction =
+        when {
+          inDuckZone -> DinoAction.DUCK
+          trackState.dinoY > 1f -> DinoAction.JUMP
+          else -> DinoAction.WAIT
+        },
     )
   }
 
