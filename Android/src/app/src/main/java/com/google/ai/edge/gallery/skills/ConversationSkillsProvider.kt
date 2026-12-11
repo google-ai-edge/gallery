@@ -179,6 +179,9 @@ class ConversationSkillsProvider(private val baseProvider: SkillsProvider) : Ski
         return if (targetKey in pinnedKeys) exactMatch else null
       }
       val normalizedTarget = SlashSkillMatcher.normalizedName(skillName)
+      if (normalizedTarget.isEmpty()) {
+        return null
+      }
       return allSkills.firstOrNull { skill ->
         sessionKey(skill.name) in pinnedKeys &&
           SlashSkillMatcher.normalizedName(skill.name) == normalizedTarget
