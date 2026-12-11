@@ -73,14 +73,11 @@ class RunJsTool(
           ?.actionChannel
           ?.send(
             SkillProgressToolAction(
-              label = "Failed to call skill \"$scriptName\"",
+              label = "Failed to call skill \"$skillName\"",
               inProgress = false,
             )
           )
-        return@runBlocking mapOf(
-          "error" to "Skill \"${scriptName}\" not found",
-          "status" to "failed",
-        )
+        return@runBlocking mapOf("error" to "Skill \"$skillName\" not found", "status" to "failed")
       }
 
       // The script name is model-controlled. Only accept a plain file name, so that it can neither
@@ -182,38 +179,37 @@ class RunJsTool(
       val resultJson = runCatching { jsonAdapter.fromJson(result) }.getOrNull()
       val error = resultJson?.error
 
-      // Failed to parse. Treat its whole as a result string.
-      if (
+      // Error responses take precedence over empty payload fields so {"error": "..."} fails
+      // cleanly.
+      when {
+        error != null -> mapOf("error" to error, "status" to "failed")
+        // Failed to parse or unstructured payload: treat the raw output as the result string.
         resultJson == null ||
-          (resultJson.result == null && resultJson.webview == null && resultJson.image == null)
-      ) {
-        mapOf("result" to result, "status" to "succeeded")
-      }
-      // Error case.
-      else if (error != null) {
-        mapOf("error" to error, "status" to "failed")
-      }
-      // Non-error cases.
-      else {
-        // Handle image and webview in result.
-        val image = resultJson.image
-        val webview = resultJson.webview
-        if (image != null) {
-          Log.d(TAG, "Got an image response.")
-          resultImageToShow = image
+          (resultJson.result == null && resultJson.webview == null && resultJson.image == null) -> {
+          mapOf("result" to result, "status" to "succeeded")
         }
-        if (webview != null) {
-          Log.d(TAG, "Got an webview response.")
-          val webviewUrl = skill.getJsSkillWebviewUrl(url = webview.url ?: "")
-          if (webviewUrl.isNotEmpty()) {
-            Log.d(TAG, "Webview url: $webviewUrl")
-            resultWebviewToShow = webview.copy(url = webviewUrl)
-          } else {
-            Log.w(TAG, "Skipped invalid or empty webview URL from skill \"$skillName\"")
+        // Non-error cases.
+        else -> {
+          // Handle image and webview in result.
+          val image = resultJson.image
+          val webview = resultJson.webview
+          if (image != null) {
+            Log.d(TAG, "Got an image response.")
+            resultImageToShow = image
           }
+          if (webview != null) {
+            Log.d(TAG, "Got an webview response.")
+            val webviewUrl = skill.getJsSkillWebviewUrl(url = webview.url ?: "")
+            if (webviewUrl.isNotEmpty()) {
+              Log.d(TAG, "Webview url: $webviewUrl")
+              resultWebviewToShow = webview.copy(url = webviewUrl)
+            } else {
+              Log.w(TAG, "Skipped invalid or empty webview URL from skill \"$skillName\"")
+            }
+          }
+          Log.d(TAG, "Result: ${resultJson.result}")
+          mapOf("result" to (resultJson.result ?: ""), "status" to "succeeded")
         }
-        Log.d(TAG, "Result: ${resultJson.result}")
-        mapOf("result" to (resultJson.result ?: ""), "status" to "succeeded")
       }
     }
   }

@@ -20,8 +20,65 @@
   </head>
   <body>
     <script>
-      const SAFE_LANG_REGEX = /^[a-z]{2,3}(-[a-z]+)*$/i;
+      const WIKI_LANG_RE = /^(?:simple|[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2})$/;
+      const MAX_LANG_LENGTH = 16;
 
+      function isValidWikiLang(lang) {
+        return lang.length <= MAX_LANG_LENGTH && WIKI_LANG_RE.test(lang);
+      }
+
+      function maxCharsForLang(lang) {
+        const baseLang = lang.split("-")[0];
+        switch (baseLang) {
+          case "zh":
+            return 900;
+          case "ja":
+            return 1000;
+          case "ko":
+            return 1200;
+          case "ar":
+          case "hi":
+          case "th":
+          case "he":
+            return 1300;
+          case "ru":
+          case "uk":
+          case "el":
+            return 1600;
+          case "fr":
+            return 2100;
+          case "es":
+          case "de":
+            return 2200;
+          case "en":
+          default:
+            return 2400;
+        }
+      }
+
+      function trimExtract(text, limit) {
+        const trimmed = text.trim();
+        if (trimmed.length <= limit) return trimmed;
+        if (limit <= 3) return trimmed.substring(0, limit);
+        const slice = trimmed.substring(0, limit);
+        const minCut = Math.floor(limit * 0.5);
+        const sentenceCut = Math.max(
+          slice.lastIndexOf(". "),
+          slice.lastIndexOf("! "),
+          slice.lastIndexOf("? "),
+          slice.lastIndexOf("。"),
+          slice.lastIndexOf("\n")
+        );
+        if (sentenceCut >= minCut) {
+          return slice.substring(0, sentenceCut + 1).trim();
+        }
+        const ellipsisSlice = trimmed.substring(0, limit - 3);
+        const wordCut = ellipsisSlice.lastIndexOf(" ");
+        if (wordCut >= Math.floor((limit - 3) * 0.5)) {
+          return ellipsisSlice.substring(0, wordCut).trim() + "...";
+        }
+        return ellipsisSlice.trim() + "...";
+      }
       window["ai_edge_gallery_get_result"] = async function (data) {
         try {
           let params;
@@ -30,15 +87,20 @@
           } catch (e) {
             params = {};
           }
+          if (!params || typeof params !== "object" || Array.isArray(params)) {
+            params = {};
+          }
 
-          const topic = params.topic || "Unknown";
+          const topic = typeof params.topic === "string" && params.topic.trim() ? params.topic.trim() : "Unknown";
           const rawLang =
             params.lang === undefined || params.lang === null || params.lang === ""
               ? "en"
               : params.lang;
           const lang = typeof rawLang === "string" ? rawLang.trim().toLowerCase() : "";
-          if (!SAFE_LANG_REGEX.test(lang)) {
-            return JSON.stringify({ error: `Invalid Wikipedia language code '${rawLang}'.` });
+          if (!isValidWikiLang(lang)) {
+            return JSON.stringify({
+              error: "Invalid language code (lang). Use a Wikipedia language code such as 'en'.",
+            });
           }
           const baseUrl = `https://${lang}.wikipedia.org/w/api.php`;
           const searchParams = new URLSearchParams({
@@ -56,22 +118,31 @@
           if (!searchRes.ok) throw new Error(`HTTP error! status: ${searchRes.status}`);
           const searchData = await searchRes.json();
           if (!searchData.query || !searchData.query.pages) {
-            console.warn("[learn-something-new/query.html] Wikipedia lookup returned empty structure. Yielding 'Not found'.");
+            console.warn(
+              "[learn-something-new/query.html] Wikipedia lookup returned empty structure. Yielding 'Not found'."
+            );
             return JSON.stringify({ result: "Not found" });
           }
           const pages = searchData.query.pages;
           const page = pages[Object.keys(pages)[0]];
+          if (!page || !page.title) {
+            return JSON.stringify({ result: "Not found" });
+          }
 
+          const extract = trimExtract(page.extract || "", maxCharsForLang(lang));
           const responsePayload = JSON.stringify({
             result: JSON.stringify({
               title: page.title,
-              extract: page.extract,
+              extract: extract,
             }),
           });
-          console.log("[learn-something-new/query.html] Yielding extracted Wikipedia result payload back to model engine:", responsePayload);
+          console.log(
+            "[learn-something-new/query.html] Yielding extracted Wikipedia result payload back to model engine:",
+            responsePayload
+          );
           return responsePayload;
         } catch (err) {
-          return JSON.stringify({ error: err.message });
+          return JSON.stringify({ error: err?.message || String(err) });
         }
       };
     </script>
