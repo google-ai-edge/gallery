@@ -21,7 +21,7 @@ import android.util.Log
 import com.google.ai.edge.gallery.agent.sessions.LlmSessionManager
 import com.google.ai.edge.gallery.agent.sessions.SessionConfig
 import com.google.ai.edge.gallery.agent.sessions.generateSessionId
-import com.google.ai.edge.gallery.runtime.runtimeHelper
+import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.skills.SkillsProvider
 import com.google.ai.edge.gallery.tools.SensitiveDataGuard
 import com.google.ai.edge.gallery.tools.ToolDispatcher
@@ -71,8 +71,18 @@ open class DefaultAgentRuntimeExecutor(
     val toolExecutionContext: ToolExecutionContext,
   )
 
-  /** Atomic reference to the active session. */
-  private val activeSession = AtomicReference<ActiveSession?>(null)
+  /** Lifecycle state held atomically to avoid races between active sessions and async cleanup. */
+  private sealed interface ExecutorState {
+    data class Active(val session: ActiveSession) : ExecutorState
+
+    class CleaningUp(val model: Model) : ExecutorState
+  }
+
+  /** Atomic reference to the current executor lifecycle state. */
+  private val state = AtomicReference<ExecutorState?>(null)
+
+  private fun currentActiveSession(): ActiveSession? =
+    (state.get() as? ExecutorState.Active)?.session
 
   override val activeSessionId: String?
     get() = llmSessionManager.activeSessionId
@@ -93,7 +103,7 @@ open class DefaultAgentRuntimeExecutor(
     sessionId: String,
     config: AgentRuntimeConfig,
   ): ToolExecutionContext {
-    val previous = activeSession.get()
+    val previous = currentActiveSession()
     val previousContext = previous?.toolExecutionContext
     val isSameConversation = previous?.sessionId == sessionId
     return ToolExecutionContext(
@@ -128,11 +138,13 @@ open class DefaultAgentRuntimeExecutor(
         enableConversationConstrainedDecoding = config.enableConversationConstrainedDecoding,
       )
 
-    activeSession.set(
-      ActiveSession(
-        sessionId = effectiveSessionId,
-        sessionConfig = sessionConfig,
-        toolExecutionContext = executionContext,
+    state.set(
+      ExecutorState.Active(
+        ActiveSession(
+          sessionId = effectiveSessionId,
+          sessionConfig = sessionConfig,
+          toolExecutionContext = executionContext,
+        )
       )
     )
 
@@ -145,35 +157,28 @@ open class DefaultAgentRuntimeExecutor(
       )
     }
 
-    // Load the runtime without a conversation, then create the conversation exactly once through
-    // the session manager so that it owns the session config from the start.
-    val loadError =
-      config.model.runtimeHelper.loadModel(
-        context = context,
-        model = config.model,
-        taskId = config.taskId,
-        supportImage = config.supportImage,
-        supportAudio = config.supportAudio,
-        onProgress = onDone,
-      )
-    if (loadError != null) {
-      Log.e(TAG, "Failed to load model '${config.model.name}': $loadError")
-      onDone(loadError)
-      return
-    }
-
-    try {
-      llmSessionManager.resetSession(
-        sessionId = effectiveSessionId,
-        config = sessionConfig,
-        initialMessages = config.initialMessages,
-        enableConversationConstrainedDecoding = config.enableConversationConstrainedDecoding,
-      )
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      Log.e(TAG, "Failed to create the conversation for session $effectiveSessionId", e)
-      onDone(e.message ?: "Failed to create the conversation.")
+    // Atomically prepare the model runtime and initial conversation under the session manager's
+    // per-model lock so concurrent callers cannot observe a loaded engine without a conversation.
+    val initError =
+      try {
+        llmSessionManager.initializeSession(
+          context = context,
+          sessionId = effectiveSessionId,
+          config = sessionConfig,
+          initialMessages = config.initialMessages,
+          enableConversationConstrainedDecoding = config.enableConversationConstrainedDecoding,
+          onProgress = { progress -> Log.d(TAG, "Model '${config.model.name}': $progress") },
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to initialize session $effectiveSessionId", e)
+        onDone(e.message ?: "Failed to initialize session.")
+        return
+      }
+    if (initError != null) {
+      Log.e(TAG, "Failed to prepare model '${config.model.name}': $initError")
+      onDone(initError)
       return
     }
     onDone("")
@@ -190,7 +195,7 @@ open class DefaultAgentRuntimeExecutor(
     emitEvent(AgentEvent.LoopInitiated(request = request))
 
     val session =
-      activeSession.get() ?: error("Model not initialized in DefaultAgentRuntimeExecutor")
+      currentActiveSession() ?: error("Model not initialized in DefaultAgentRuntimeExecutor")
     val curModel = session.sessionConfig.model
 
     if (!curModel.isAiCore) {
@@ -285,7 +290,7 @@ open class DefaultAgentRuntimeExecutor(
   }
 
   override fun interrupt() {
-    val session = activeSession.get() ?: return
+    val session = currentActiveSession() ?: return
     val curModel = session.sessionConfig.model
     val sessionId = llmSessionManager.activeSessionId ?: return
     Log.d(TAG, "Interrupting session $sessionId for model: ${curModel.name}")
@@ -311,11 +316,13 @@ open class DefaultAgentRuntimeExecutor(
         enableConversationConstrainedDecoding = config.enableConversationConstrainedDecoding,
       )
 
-    activeSession.set(
-      ActiveSession(
-        sessionId = effectiveSessionId,
-        sessionConfig = sessionConfig,
-        toolExecutionContext = executionContext,
+    state.set(
+      ExecutorState.Active(
+        ActiveSession(
+          sessionId = effectiveSessionId,
+          sessionConfig = sessionConfig,
+          toolExecutionContext = executionContext,
+        )
       )
     )
 
@@ -335,14 +342,33 @@ open class DefaultAgentRuntimeExecutor(
   }
 
   override fun cleanUp(onDone: () -> Unit) {
-    val session = activeSession.getAndSet(null)
-    if (session == null) {
-      onDone()
-      return
+    while (true) {
+      when (val current = state.get()) {
+        null -> {
+          onDone()
+          return
+        }
+        is ExecutorState.Active -> {
+          val model = current.session.sessionConfig.model
+          val cleaningUp = ExecutorState.CleaningUp(model)
+          if (state.compareAndSet(current, cleaningUp)) {
+            try {
+              llmSessionManager.cleanUpModel(model = model) {
+                state.compareAndSet(cleaningUp, null)
+                onDone()
+              }
+            } catch (t: Throwable) {
+              state.compareAndSet(cleaningUp, null)
+              throw t
+            }
+            return
+          }
+        }
+        is ExecutorState.CleaningUp -> {
+          llmSessionManager.cleanUpModel(model = current.model, onDone = onDone)
+          return
+        }
+      }
     }
-    session.sessionConfig.model.runtimeHelper.cleanUp(
-      model = session.sessionConfig.model,
-      onDone = onDone,
-    )
   }
 }

@@ -38,17 +38,32 @@ import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "AGDefaultLlmSessionMgr"
+private val STOP_RESPONSE_DRAIN_TIMEOUT: Duration = 5.seconds
 
 /**
  * Data class representing feedback submission link for a session.
@@ -83,11 +98,28 @@ constructor(
 
   private val feedbackLinks = ConcurrentHashMap<String, MutableList<SessionFeedbackLink>>()
   private val sessionConfigs = ConcurrentHashMap<String, SessionConfig>()
-  private val sessionMutexes = ConcurrentHashMap<String, Mutex>()
+  private val modelMutexes = ConcurrentHashMap<String, Mutex>()
+  private val activeInitJobs = ConcurrentHashMap<String, Job>()
+  private val activeTurnCleanUpSignals = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+  private val activeCleanUpJobs = ConcurrentHashMap<String, Job>()
+  private val cleanUpEpochs = ConcurrentHashMap<String, AtomicInteger>()
+  private val cleanUpScope = CoroutineScope(SupervisorJob() + ioDispatcher)
   private val activeSessionIdRef = AtomicReference<String?>(generateSessionId())
 
-  private fun sessionMutex(sessionId: String): Mutex =
-    sessionMutexes.getOrPut(sessionId) { Mutex() }
+  private fun modelMutex(model: Model): Mutex = modelMutexes.getOrPut(model.name) { Mutex() }
+
+  private fun cleanUpEpoch(model: Model): Int = cleanUpEpochs[model.name]?.get() ?: 0
+
+  /**
+   * Suspends until all in-flight cleanups registered for [model] complete. Must be called outside
+   * [modelMutex] so active cleanups can acquire [modelMutex] and finish without deadlocking.
+   */
+  private suspend fun awaitActiveCleanUps(model: Model) {
+    while (true) {
+      val cleanUpJob = activeCleanUpJobs[model.name] ?: return
+      cleanUpJob.join()
+    }
+  }
 
   override var activeSessionId: String?
     get() = activeSessionIdRef.get()
@@ -108,18 +140,106 @@ constructor(
     }
   }
 
+  /**
+   * Awaits any in-flight [model] cleanups and initialization outside [modelMutex], and then
+   * executes [block] while holding the per-model mutex. Strict lock ordering (`awaitActiveCleanUps`
+   * -> `awaitInitialization()` -> `modelMutex`) prevents deadlocks with [initializeSession] and
+   * [cleanUpModel].
+   */
+  private suspend fun <T> withInitializedModelLock(
+    model: Model,
+    operation: String,
+    block: suspend () -> T,
+  ): T {
+    awaitActiveCleanUps(model)
+    ensureModelInitialized(model, operation)
+    return modelMutex(model).withLock { block() }
+  }
+
+  override suspend fun initializeSession(
+    context: Context,
+    sessionId: String,
+    config: SessionConfig,
+    initialMessages: List<Message>,
+    enableConversationConstrainedDecoding: Boolean,
+    onProgress: (String) -> Unit,
+  ): String? =
+    withContext(ioDispatcher) {
+      // Capture the cleanup epoch before waiting on in-flight cleanups so any cleanup arriving
+      // during or right after the join loop is guaranteed to be detected once modelMutex is held.
+      val epochBefore = cleanUpEpoch(config.model)
+      // Wait for any in-flight engine teardown (including from switching away from another model)
+      // to release native memory and accelerator handles before allocating a new engine.
+      for (cleanUpJob in activeCleanUpJobs.values.toList()) {
+        cleanUpJob.join()
+      }
+      awaitActiveCleanUps(config.model)
+      fun checkNoConcurrentCleanUp(reason: String) {
+        if (
+          cleanUpEpoch(config.model) != epochBefore ||
+            activeCleanUpJobs.containsKey(config.model.name)
+        ) {
+          throw CancellationException("Model '${config.model.name}' cleanup started $reason.")
+        }
+      }
+      modelMutex(config.model).withLock {
+        checkNoConcurrentCleanUp("before initialization acquired lock")
+        Log.d(
+          TAG,
+          "Initializing session $sessionId for model ${config.model.name} and task ${config.taskId}",
+        )
+        val error = coroutineScope {
+          val initJob =
+            async(start = CoroutineStart.LAZY) {
+              config.model.runtimeHelper.prepareConversation(
+                context = context,
+                model = config.model,
+                taskId = config.taskId,
+                supportImage = config.supportImage,
+                supportAudio = config.supportAudio,
+                systemInstruction = config.systemInstruction,
+                tools = config.tools,
+                enableConversationConstrainedDecoding = enableConversationConstrainedDecoding,
+                initialMessages = initialMessages,
+                onProgress = onProgress,
+              )
+            }
+          activeInitJobs[config.model.name] = initJob
+          try {
+            if (
+              cleanUpEpoch(config.model) != epochBefore ||
+                activeCleanUpJobs.containsKey(config.model.name)
+            ) {
+              initJob.cancel()
+              throw CancellationException(
+                "Model '${config.model.name}' cleanup started before initialization began."
+              )
+            }
+            initJob.start()
+            initJob.await()
+          } finally {
+            activeInitJobs.remove(config.model.name, initJob)
+          }
+        }
+        if (error != null) {
+          return@withLock error
+        }
+        checkNoConcurrentCleanUp("while initialization was finishing")
+        activeSessionIdRef.set(sessionId)
+        sessionConfigs[sessionId] =
+          config.copy(enableConversationConstrainedDecoding = enableConversationConstrainedDecoding)
+        null
+      }
+    }
+
   override suspend fun createSession(config: SessionConfig): String =
     withContext(ioDispatcher) {
       val sessionId = generateSessionId()
-      sessionMutex(sessionId).withLock {
-        activeSessionIdRef.set(sessionId)
+      withInitializedModelLock(config.model, "createSession") {
         Log.d(
           TAG,
           "Creating new session $sessionId for model ${config.model.name} and task ${config.taskId}",
         )
-
-        ensureModelInitialized(config.model, "createSession")
-
         try {
           config.model.runtimeHelper.resetConversationOrThrow(
             model = config.model,
@@ -134,6 +254,7 @@ constructor(
           Log.e(TAG, "Error resetting conversation for new session: ${e.message}", e)
           throw e
         }
+        activeSessionIdRef.set(sessionId)
         sessionConfigs[sessionId] = config
         sessionId
       }
@@ -144,17 +265,16 @@ constructor(
     config: SessionConfig,
   ): List<ChatMessageProto> =
     withContext(ioDispatcher) {
-      sessionMutex(sessionId).withLock {
-        activeSessionIdRef.set(sessionId)
+      awaitActiveCleanUps(config.model)
+      ensureModelInitialized(config.model, "loadSession")
+      val allSessions = chatSessionRepository.getAllChatSessions()
+      val session = allSessions.firstOrNull { it.sessionId == sessionId }
+      val history = session?.messagesList ?: emptyList()
+      val litertMessages = history.mapNotNull { protoToLitertMessage(it) }
+
+      awaitActiveCleanUps(config.model)
+      modelMutex(config.model).withLock {
         Log.d(TAG, "Loading session $sessionId for model ${config.model.name}")
-        val allSessions = chatSessionRepository.getAllChatSessions()
-        val session = allSessions.firstOrNull { it.sessionId == sessionId }
-        val history = session?.messagesList ?: emptyList()
-
-        val litertMessages = history.mapNotNull { protoToLitertMessage(it) }
-
-        ensureModelInitialized(config.model, "loadSession")
-
         try {
           config.model.runtimeHelper.resetConversationOrThrow(
             model = config.model,
@@ -169,9 +289,8 @@ constructor(
           Log.e(TAG, "Error resetting conversation on session load: ${e.message}", e)
           throw e
         }
-
+        activeSessionIdRef.set(sessionId)
         sessionConfigs[sessionId] = config
-
         history
       }
     }
@@ -183,12 +302,8 @@ constructor(
     enableConversationConstrainedDecoding: Boolean,
   ): Unit =
     withContext(ioDispatcher) {
-      sessionMutex(sessionId).withLock {
-        activeSessionIdRef.set(sessionId)
+      withInitializedModelLock(config.model, "resetSession") {
         Log.d(TAG, "Resetting session $sessionId on model ${config.model.name}")
-
-        ensureModelInitialized(config.model, "resetSession")
-
         try {
           config.model.runtimeHelper.resetConversationOrThrow(
             model = config.model,
@@ -203,7 +318,7 @@ constructor(
           Log.e(TAG, "Error resetting session: ${e.message}", e)
           throw e
         }
-
+        activeSessionIdRef.set(sessionId)
         sessionConfigs[sessionId] =
           config.copy(enableConversationConstrainedDecoding = enableConversationConstrainedDecoding)
       }
@@ -226,7 +341,6 @@ constructor(
       activeSessionIdRef.compareAndSet(sessionId, generateSessionId())
       Log.d(TAG, "Deleting session $sessionId")
       sessionConfigs.remove(sessionId)
-      sessionMutexes.remove(sessionId)
       chatSessionRepository.deleteChatSession(sessionId)
       feedbackLinks.remove(sessionId)
 
@@ -248,7 +362,6 @@ constructor(
       Log.d(TAG, "Clearing all chat sessions")
       chatSessionRepository.clearAllChatSessions()
       sessionConfigs.clear()
-      sessionMutexes.clear()
       feedbackLinks.clear()
 
       val files = context.cacheDir.listFiles()
@@ -376,6 +489,7 @@ constructor(
     audioClips: List<ByteArray>,
     extraContext: Map<String, String>,
   ) {
+    awaitActiveCleanUps(model)
     if (model.instance == null) {
       try {
         model.awaitInitialization()
@@ -387,20 +501,115 @@ constructor(
         return
       }
     }
-    if (model.instance == null) {
-      onError("Model not initialized.")
-      return
+    modelMutex(model).withLock {
+      if (model.instance == null) {
+        onError("Model not initialized.")
+        return
+      }
+      val turnCompleted = CompletableDeferred<Unit>()
+      val wrappedResultListener: ResultListener = { partialResult, done, partialThinking ->
+        try {
+          resultListener(partialResult, done, partialThinking)
+        } finally {
+          if (done) {
+            turnCompleted.complete(Unit)
+          }
+        }
+      }
+      val wrappedCleanUpListener: CleanUpListener = {
+        try {
+          cleanUpListener()
+        } finally {
+          turnCompleted.complete(Unit)
+        }
+      }
+      val wrappedOnError: (String) -> Unit = { message ->
+        try {
+          onError(message)
+        } finally {
+          turnCompleted.complete(Unit)
+        }
+      }
+      val cleanUpRequested = CompletableDeferred<Unit>()
+      activeTurnCleanUpSignals[model.name] = cleanUpRequested
+      try {
+        if (cleanUpRequested.isCompleted || activeCleanUpJobs.containsKey(model.name)) {
+          cleanUpListener()
+          return
+        }
+        model.runtimeHelper.runInference(
+          model = model,
+          input = input,
+          images = images,
+          audioClips = audioClips,
+          extraContext = extraContext,
+          resultListener = wrappedResultListener,
+          cleanUpListener = wrappedCleanUpListener,
+          onError = wrappedOnError,
+        )
+        val cleanUpArrivedDuringStart =
+          cleanUpRequested.isCompleted || activeCleanUpJobs.containsKey(model.name)
+        var drainAttempted = false
+        suspend fun drainTurnNonCancellable(shouldStop: Boolean) {
+          if (turnCompleted.isCompleted || drainAttempted) {
+            return
+          }
+          drainAttempted = true
+          if (shouldStop) {
+            try {
+              model.runtimeHelper.stopResponse(model)
+            } catch (e: Exception) {
+              Log.w(TAG, "Failed to stop response for model '${model.name}': ${e.message}", e)
+            }
+          }
+          // Trade-off: if the native engine or a blocking tool (such as an interactive consent
+          // prompt in RunJsTool) never fires a terminal callback within
+          // STOP_RESPONSE_DRAIN_TIMEOUT, we release modelMutex rather than deadlocking queued
+          // resets, cleanups, and future model initializations. A queued reset or cleanup may then
+          // close the Conversation/Engine while the wedged turn is still unwinding.
+          if (
+            !turnCompleted.isCompleted &&
+              withTimeoutOrNull(STOP_RESPONSE_DRAIN_TIMEOUT) { turnCompleted.await() } == null
+          ) {
+            Log.w(
+              TAG,
+              "Timed out waiting for model '${model.name}' inference to stop before releasing lock.",
+            )
+          }
+        }
+        try {
+          if (!turnCompleted.isCompleted) {
+            if (cleanUpArrivedDuringStart) {
+              // cleanUpModel() raced with runInference(), so its stopResponse() may have fired
+              // before the turn was active; stop the newly started turn immediately.
+              withContext(NonCancellable) { drainTurnNonCancellable(shouldStop = true) }
+            } else {
+              val turnFinished = select {
+                turnCompleted.onAwait { true }
+                cleanUpRequested.onAwait { false }
+              }
+              if (!turnFinished && !turnCompleted.isCompleted && !drainAttempted) {
+                // cleanUpModel() arrived after runInference() returned and already called
+                // stopResponse(model); bound the drain wait so a turn that never delivers a
+                // terminal callback cannot stall cleanup and later initializations forever even
+                // when the caller coroutine is not cancelled.
+                withContext(NonCancellable) { drainTurnNonCancellable(shouldStop = false) }
+              }
+            }
+          }
+        } finally {
+          if (!turnCompleted.isCompleted && !drainAttempted) {
+            withContext(NonCancellable) {
+              drainTurnNonCancellable(
+                shouldStop = cleanUpArrivedDuringStart || !cleanUpRequested.isCompleted
+              )
+            }
+          }
+        }
+      } finally {
+        activeTurnCleanUpSignals.remove(model.name, cleanUpRequested)
+      }
     }
-    model.runtimeHelper.runInference(
-      model = model,
-      input = input,
-      images = images,
-      audioClips = audioClips,
-      extraContext = extraContext,
-      resultListener = resultListener,
-      cleanUpListener = cleanUpListener,
-      onError = onError,
-    )
   }
 
   private data class InternalCompactionResult(
@@ -459,6 +668,15 @@ constructor(
       if (contextCompactor == null && fallbackContextCompactor == null) {
         return@withContext InternalCompactionResult(CompactionResult.NOT_NEEDED)
       }
+      awaitActiveCleanUps(model)
+      try {
+        model.awaitInitialization()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Model initialization await failed for compactContext: ${e.message}", e)
+        return@withContext InternalCompactionResult(CompactionResult.NOT_NEEDED)
+      }
       // The primary compactor may start compacting and then fail over to the fallback compactor,
       // so make sure the caller is only notified once.
       val compactionStartNotified = AtomicBoolean(false)
@@ -467,7 +685,7 @@ constructor(
           onCompactionStart?.invoke()
         }
       }
-      sessionMutex(sessionId).withLock {
+      modelMutex(model).withLock {
         val config = sessionConfigs[sessionId]
         val primaryReport =
           runCompactor(
@@ -635,6 +853,48 @@ constructor(
     Log.d(TAG, "Stopping response for session $sessionId on model ${model.name}")
     val targetModel = sessionConfigs[sessionId]?.model ?: model
     targetModel.runtimeHelper.stopResponse(targetModel)
+  }
+
+  override fun cleanUpModel(model: Model, onDone: () -> Unit) {
+    Log.d(TAG, "Cleaning up model '${model.name}'")
+    // Register the cleanup job synchronously before incrementing the epoch so a sequential
+    // initializeSession() that observes the bumped epoch is guaranteed to see and join this job,
+    // while a concurrent initializeSession() that captured an earlier epoch always detects it.
+    val cleanUpJob =
+      checkNotNull(
+        activeCleanUpJobs.compute(model.name) { _, previousCleanUp ->
+          cleanUpScope.launch(start = CoroutineStart.LAZY) {
+            try {
+              previousCleanUp?.join()
+              modelMutex(model).withLock {
+                val cleanUpCompleted = CompletableDeferred<Unit>()
+                model.runtimeHelper.cleanUp(model = model) { cleanUpCompleted.complete(Unit) }
+                cleanUpCompleted.await()
+              }
+            } catch (e: CancellationException) {
+              throw e
+            } catch (e: Exception) {
+              Log.e(TAG, "Error cleaning up model '${model.name}': ${e.message}", e)
+            } finally {
+              try {
+                onDone()
+              } finally {
+                coroutineContext[Job]?.let { job -> activeCleanUpJobs.remove(model.name, job) }
+              }
+            }
+          }
+        }
+      )
+    cleanUpEpochs.computeIfAbsent(model.name) { AtomicInteger(0) }.incrementAndGet()
+    try {
+      // Cancel any in-flight initialization, signal any active turn to begin bounded drain, and
+      // stop active inference outside modelMutex so the owner unwinds without deadlocking.
+      activeInitJobs.remove(model.name)?.cancel()
+      activeTurnCleanUpSignals[model.name]?.complete(Unit)
+      model.runtimeHelper.stopResponse(model)
+    } finally {
+      cleanUpJob.start()
+    }
   }
 
   override suspend fun linkFeedbackToSession(

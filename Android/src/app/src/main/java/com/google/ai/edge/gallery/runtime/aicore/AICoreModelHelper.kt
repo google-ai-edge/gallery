@@ -32,6 +32,7 @@ import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.markInitializationFailed
 import com.google.ai.edge.gallery.data.markInitializationStarted
 import com.google.ai.edge.gallery.data.markInitialized
+import com.google.ai.edge.gallery.data.resetInitialization
 import com.google.ai.edge.gallery.runtime.CleanUpListener
 import com.google.ai.edge.gallery.runtime.EXTRA_CONTEXT_MAX_OUTPUT_TOKENS
 import com.google.ai.edge.gallery.runtime.EXTRA_CONTEXT_MULTI_TURN_VISION_SESSION
@@ -56,19 +57,25 @@ import com.google.mlkit.genai.prompt.modelConfig
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.reflect.KClass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val TAG = "AICoreModelHelper"
 
@@ -126,77 +133,216 @@ object AICoreModelHelper : LlmModelHelper {
     val systemInstructionText = systemInstruction?.toString()?.takeIf { it.isNotBlank() }
     initJobs.remove(model.name)?.cancel()
     model.markInitializationStarted()
-    val job = scope.launch {
-      try {
-        val result =
-          initializeModelInstance(
-            context = context,
+    val createdInstanceRef = AtomicReference<AICoreModelInstance?>(null)
+    val job =
+      scope.launch(start = CoroutineStart.LAZY) {
+        val currentJob = coroutineContext[Job]
+        try {
+          val result =
+            initializeModelInstance(
+              context = context,
+              model = model,
+              initialMessages = initialMessages,
+              systemInstructionText = systemInstructionText,
+              onProgress = { progress -> Log.d(TAG, "Model '${model.name}': $progress") },
+              onInstanceAssigned = { createdInstanceRef.set(it) },
+            )
+          currentCoroutineContext().ensureActive()
+          if (currentJob != null) {
+            initJobs.remove(model.name, currentJob)
+          }
+          when (result) {
+            InitResult.Success -> onDone("")
+            is InitResult.Failure -> onDone(result.error)
+          }
+        } catch (e: CancellationException) {
+          Log.i(TAG, "Initialization was cancelled for model '${model.name}'.")
+          rollbackFailedInitialization(
             model = model,
-            initialMessages = initialMessages,
-            systemInstructionText = systemInstructionText,
-            onProgress = onDone,
+            trackedJob = currentJob,
+            createdInstance = createdInstanceRef.get(),
+            failure = null,
           )
-        when (result) {
-          is InitResult.Success -> onDone(result.message)
-          is InitResult.Failure -> onDone(result.error)
+          throw e
+        } catch (t: Throwable) {
+          rollbackFailedInitialization(
+            model = model,
+            trackedJob = currentJob,
+            createdInstance = createdInstanceRef.get(),
+            failure = t,
+          )
+          throw t
+        } finally {
+          if (currentJob != null) {
+            initJobs.remove(model.name, currentJob)
+          }
         }
-      } catch (e: CancellationException) {
-        Log.i(TAG, "Initialization was cancelled for model '${model.name}'.")
-        throw e
+      }
+    initJobs[model.name] = job
+    job.invokeOnCompletion { cause ->
+      val ownedEntry = initJobs.remove(model.name, job)
+      if (
+        cause is CancellationException &&
+          ownedEntry &&
+          model.initStatusFlow.value is Model.InitializationStatus.Initializing
+      ) {
+        model.resetInitialization()
       }
     }
-    trackInitJob(model, job)
+    job.start()
   }
 
-  override suspend fun loadModel(
+  override suspend fun prepareConversation(
     context: Context,
     model: Model,
     taskId: String,
     supportImage: Boolean,
     supportAudio: Boolean,
+    systemInstruction: Contents?,
+    tools: List<ToolProvider>,
+    enableConversationConstrainedDecoding: Boolean,
+    initialMessages: List<Message>,
+    enableResponseFormat: Boolean,
     onProgress: (String) -> Unit,
   ): String? {
-    if (model.instance is AICoreModelInstance) {
-      Log.d(TAG, "Model '${model.name}' already loaded in AICoreModelHelper. Skipping.")
-      model.markInitialized()
-      return null
+    currentCoroutineContext().ensureActive()
+    val existingInstance = model.instance as? AICoreModelInstance
+    if (existingInstance != null) {
+      Log.d(
+        TAG,
+        "Model '${model.name}' already loaded in AICoreModelHelper; resetting conversation.",
+      )
+      return try {
+        resetConversationOrThrow(
+          model = model,
+          supportImage = supportImage,
+          supportAudio = supportAudio,
+          systemInstruction = systemInstruction,
+          tools = tools,
+          enableConversationConstrainedDecoding = enableConversationConstrainedDecoding,
+          initialMessages = initialMessages,
+          enableResponseFormat = enableResponseFormat,
+        )
+        model.markInitialized()
+        null
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to reset conversation for model '${model.name}'", e)
+        val errorMsg =
+          cleanUpMediapipeTaskErrorMessage(e.message ?: "Failed to reset conversation.")
+        try {
+          tearDownInstance(existingInstance)
+        } finally {
+          model.markInitializationFailed(errorMsg)
+        }
+        errorMsg
+      } catch (t: Throwable) {
+        Log.e(TAG, "Failed to reset conversation for model '${model.name}'", t)
+        try {
+          tearDownInstance(existingInstance)
+        } finally {
+          model.markInitializationFailed(t)
+        }
+        throw t
+      }
     }
+    val systemInstructionText = systemInstruction?.toString()?.takeIf { it.isNotBlank() }
     initJobs.remove(model.name)?.cancel()
     model.markInitializationStarted()
-    // Run as a tracked child so that cleanUp() can cancel an in-flight load. Cancellation then
-    // propagates to the caller as a CancellationException.
-    val result = coroutineScope {
-      val job =
-        async(defaultDispatcher) {
-          initializeModelInstance(
-            context = context,
-            model = model,
-            initialMessages = emptyList(),
-            systemInstructionText = null,
-            onProgress = onProgress,
-          )
+    // Run as a tracked child so that cleanUp() can cancel an in-flight load. Catching outside
+    // coroutineScope guarantees `job` is joined before we inspect or tear down any instance it may
+    // have committed right as cancellation arrived.
+    val createdInstanceRef = AtomicReference<AICoreModelInstance?>(null)
+    var trackedJob: Job? = null
+    val result =
+      try {
+        coroutineScope {
+          val job =
+            async(defaultDispatcher, start = CoroutineStart.LAZY) {
+              initializeModelInstance(
+                context = context,
+                model = model,
+                initialMessages = initialMessages,
+                systemInstructionText = systemInstructionText,
+                onProgress = onProgress,
+                onInstanceAssigned = { createdInstanceRef.set(it) },
+              )
+            }
+          trackedJob = job
+          initJobs[model.name] = job
+          job.start()
+          job.await()
         }
-      trackInitJob(model, job)
-      job.await()
-    }
+      } catch (e: CancellationException) {
+        rollbackFailedInitialization(
+          model = model,
+          trackedJob = trackedJob,
+          createdInstance = createdInstanceRef.get(),
+          failure = null,
+        )
+        throw e
+      } catch (t: Throwable) {
+        rollbackFailedInitialization(
+          model = model,
+          trackedJob = trackedJob,
+          createdInstance = createdInstanceRef.get(),
+          failure = t,
+        )
+        throw t
+      } finally {
+        trackedJob?.let { initJobs.remove(model.name, it) }
+      }
     return when (result) {
-      is InitResult.Success -> null
+      InitResult.Success -> null
       is InitResult.Failure -> result.error
+    }
+  }
+
+  /**
+   * Tears down any instance assigned by a cancelled or failed initialization and resets or fails
+   * [model]'s initialization status when this attempt still owns the active instance or `initJobs`
+   * entry. Pass `failure = null` for cancellation (resets to `Idle`), or the thrown [Throwable] to
+   * mark initialization failed.
+   */
+  private suspend fun rollbackFailedInitialization(
+    model: Model,
+    trackedJob: Job?,
+    createdInstance: AICoreModelInstance?,
+    failure: Throwable?,
+  ) {
+    val ownedEntry = trackedJob == null || initJobs.remove(model.name, trackedJob)
+    fun updateModelStatus() {
+      if (failure == null) {
+        model.resetInitialization()
+      } else {
+        model.markInitializationFailed(failure)
+      }
+    }
+    when {
+      createdInstance != null -> {
+        withContext(NonCancellable) {
+          try {
+            tearDownInstance(createdInstance)
+          } finally {
+            if (model.instance === createdInstance) {
+              updateModelStatus()
+            }
+          }
+        }
+      }
+      ownedEntry && model.initStatusFlow.value is Model.InitializationStatus.Initializing -> {
+        updateModelStatus()
+      }
     }
   }
 
   /** Final result of [initializeModelInstance]. */
   private sealed interface InitResult {
-    /** [Model.instance] was set. [message] describes how it became available. */
-    data class Success(val message: String) : InitResult
+    /** [Model.instance] was set. */
+    data object Success : InitResult
 
     data class Failure(val error: String) : InitResult
-  }
-
-  /** Registers [job] as the in-flight initialization of [model] so that [cleanUp] can cancel it. */
-  private fun trackInitJob(model: Model, job: Job) {
-    initJobs[model.name] = job
-    job.invokeOnCompletion { initJobs.remove(model.name, job) }
   }
 
   /**
@@ -213,20 +359,23 @@ object AICoreModelHelper : LlmModelHelper {
     initialMessages: List<Message>,
     systemInstructionText: String?,
     onProgress: (String) -> Unit,
+    onInstanceAssigned: (AICoreModelInstance) -> Unit = {},
   ): InitResult {
     val generativeModel = generativeModelProvider(model)
     var assignedToModelInstance = false
     suspend fun assignModelInstance() {
       generativeModel.warmup()
       updateTokenLimit(model, generativeModel)
-      assignedToModelInstance = true
-      model.markInitialized(
+      currentCoroutineContext().ensureActive()
+      val newInstance =
         createModelInstance(
           generativeModel = generativeModel,
           initialMessages = initialMessages,
           systemInstructionText = systemInstructionText,
         )
-      )
+      model.markInitialized(newInstance)
+      onInstanceAssigned(newInstance)
+      assignedToModelInstance = true
     }
 
     val result =
@@ -235,7 +384,7 @@ object AICoreModelHelper : LlmModelHelper {
         when (status) {
           FeatureStatus.AVAILABLE -> {
             assignModelInstance()
-            InitResult.Success("Feature is available")
+            InitResult.Success
           }
           FeatureStatus.DOWNLOADABLE,
           FeatureStatus.DOWNLOADING -> {
@@ -257,7 +406,7 @@ object AICoreModelHelper : LlmModelHelper {
             when (finalStatus) {
               is DownloadStatus.DownloadCompleted -> {
                 assignModelInstance()
-                InitResult.Success("Download completed")
+                InitResult.Success
               }
               is DownloadStatus.DownloadFailed ->
                 InitResult.Failure("Download failed: ${finalStatus.e.message}")
@@ -445,29 +594,39 @@ object AICoreModelHelper : LlmModelHelper {
     Log.d(TAG, "Resetting done")
   }
 
+  private fun tearDownInstance(
+    instance: AICoreModelInstance,
+    previousJob: Job? = instance.inferenceJob,
+  ) {
+    try {
+      previousJob?.cancel()
+      instance.inferenceJob = null
+      instance.fallbackScope.cancel()
+      retireActiveSessionImages(instance, afterJob = previousJob)
+      instance.generativeModel.close()
+    } catch (e: Exception) {
+      Log.e(TAG, "Failed to close the engine: ${e.message}")
+    }
+  }
+
   override fun cleanUp(model: Model, onDone: () -> Unit) {
     initJobs.remove(model.name)?.cancel()
     downloadJobs.remove(model.name)?.cancel()
 
     val instance = model.instance as? AICoreModelInstance
+    val previousJob = instance?.inferenceJob
+    val hadActiveJob = previousJob != null && !previousJob.isCompleted
     if (instance != null) {
-      try {
-        val previousJob = instance.inferenceJob
-        previousJob?.cancel()
-        instance.inferenceJob = null
-        instance.fallbackScope.cancel()
-        retireActiveSessionImages(instance, afterJob = previousJob)
-        instance.generativeModel.close()
-      } catch (e: Exception) {
-        Log.e(TAG, "Failed to close the engine: ${e.message}")
-      }
+      tearDownInstance(instance, previousJob = previousJob)
     }
 
     val onCleanUp = cleanUpListeners.remove(model.name)
-    if (onCleanUp != null) {
+    // When an in-flight inferenceJob was just cancelled, let its invokeOnCompletion deliver
+    // guardedCleanUpListener() strictly after the job terminates.
+    if (!hadActiveJob && onCleanUp != null) {
       onCleanUp()
     }
-    model.instance = null
+    model.resetInitialization()
 
     // Mitigation of OOM relies on the JVM GC now that references are cleared.
     onDone()
@@ -477,7 +636,6 @@ object AICoreModelHelper : LlmModelHelper {
   override fun stopResponse(model: Model) {
     val instance = model.instance as? AICoreModelInstance ?: return
     instance.inferenceJob?.cancel()
-    cleanUpListeners[model.name]?.invoke()
   }
 
   override suspend fun countTokens(model: Model, text: String): Int? {
@@ -536,8 +694,6 @@ object AICoreModelHelper : LlmModelHelper {
     }
     val scope = coroutineScope ?: instance.fallbackScope
 
-    cleanUpListeners[model.name] = cleanUpListener
-
     val isEphemeral = extraContext[EXTRA_CONTEXT_EPHEMERAL_INFERENCE]?.toBoolean() == true
     if (!isEphemeral) {
       instance.multiTurnVisionSession =
@@ -590,24 +746,56 @@ object AICoreModelHelper : LlmModelHelper {
       }
 
     previousJob?.cancel()
-    instance.inferenceJob = scope.launch {
-      executeRunInference(
-        instance = instance,
-        historyText = historyText,
-        currentTurnText = currentTurnText,
-        systemInstructionText = systemInstructionText,
-        temperature = temperature,
-        topK = topK,
-        maxOutputTokens = maxOutputTokens,
-        images = requestImages,
-        input = input,
-        generableClassName = generableClassName,
-        isEphemeral = isEphemeral,
-        resultListener = resultListener,
-        cleanUpListener = cleanUpListener,
-        onError = onError,
-      )
+    val turnTerminated = AtomicBoolean(false)
+    val guardedCleanUpListener: CleanUpListener = {
+      if (turnTerminated.compareAndSet(false, true)) {
+        cleanUpListener()
+      }
     }
+    val tryClaimTerminalDelivery: () -> Boolean = {
+      turnTerminated.compareAndSet(false, true).also { claimed ->
+        if (claimed) {
+          cleanUpListeners.remove(model.name, guardedCleanUpListener)
+        }
+      }
+    }
+    val job =
+      scope.launch(start = CoroutineStart.LAZY) {
+        executeRunInference(
+          instance = instance,
+          historyText = historyText,
+          currentTurnText = currentTurnText,
+          systemInstructionText = systemInstructionText,
+          temperature = temperature,
+          topK = topK,
+          maxOutputTokens = maxOutputTokens,
+          images = requestImages,
+          input = input,
+          generableClassName = generableClassName,
+          isEphemeral = isEphemeral,
+          resultListener = resultListener,
+          tryClaimTerminalDelivery = tryClaimTerminalDelivery,
+          onError = onError,
+        )
+      }
+    cleanUpListeners[model.name] = guardedCleanUpListener
+    // Notify terminal callback at most once and strictly after inferenceJob terminates (including
+    // when cancelled before entering executeRunInference's try block or aborted by a non-Exception
+    // Throwable such as an Error).
+    job.invokeOnCompletion { cause ->
+      cleanUpListeners.remove(model.name, guardedCleanUpListener)
+      when (cause) {
+        null -> Unit
+        is CancellationException -> guardedCleanUpListener()
+        else -> {
+          if (tryClaimTerminalDelivery()) {
+            onError("Error: ${cause.message ?: cause::class.simpleName}")
+          }
+        }
+      }
+    }
+    instance.inferenceJob = job
+    job.start()
   }
 
   /**
@@ -676,10 +864,9 @@ object AICoreModelHelper : LlmModelHelper {
     generableClassName: String? = null,
     isEphemeral: Boolean = false,
     resultListener: ResultListener,
-    cleanUpListener: CleanUpListener,
+    tryClaimTerminalDelivery: () -> Boolean,
     onError: (message: String) -> Unit,
   ) {
-    var hasDeliveredDone = false
     try {
       val request =
         buildGenerateContentRequest(
@@ -704,8 +891,9 @@ object AICoreModelHelper : LlmModelHelper {
           instance.chatHistory.add(AICoreChatMessage(isUser = true, text = input))
           instance.chatHistory.add(AICoreChatMessage(isUser = false, text = jsonOutput))
         }
-        hasDeliveredDone = true
-        resultListener(jsonOutput, true, null)
+        if (tryClaimTerminalDelivery()) {
+          resultListener(jsonOutput, true, null)
+        }
         return
       }
 
@@ -732,17 +920,17 @@ object AICoreModelHelper : LlmModelHelper {
         instance.chatHistory.add(AICoreChatMessage(isUser = true, text = input))
         instance.chatHistory.add(AICoreChatMessage(isUser = false, text = fullResponse))
       }
-      hasDeliveredDone = true
-      resultListener(if (doneEmitted) finalChunk else "", true, null)
+      if (tryClaimTerminalDelivery()) {
+        resultListener(if (doneEmitted) finalChunk else "", true, null)
+      }
     } catch (e: CancellationException) {
       Log.i(TAG, "The inference is cancelled.")
-      if (!hasDeliveredDone) {
-        cleanUpListener()
-      }
       throw e
     } catch (e: Exception) {
       Log.e(TAG, "onError", e)
-      onError("Error: ${e.message}")
+      if (tryClaimTerminalDelivery()) {
+        onError("Error: ${e.message}")
+      }
     }
   }
 
@@ -762,6 +950,8 @@ object AICoreModelHelper : LlmModelHelper {
     val tokenLimit =
       try {
         generativeModel.getTokenLimit()
+      } catch (e: CancellationException) {
+        throw e
       } catch (e: Exception) {
         -1
       }
