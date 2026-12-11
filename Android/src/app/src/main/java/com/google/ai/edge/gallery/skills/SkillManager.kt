@@ -42,11 +42,15 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.IdentityHashMap
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -77,9 +81,6 @@ enum class SkillAction(val value: String) {
   DISABLE_ALL("disable_all"),
 }
 
-@VisibleForTesting
-internal data class LocalSkillDestination(val directory: File, val relativeImportDirName: String)
-
 private data class ReconciledSkillsResult(
   val finalSkills: List<Skill>,
   val droppedSkills: List<Skill>,
@@ -92,16 +93,28 @@ private data class ReconciledSkillsResult(
  */
 @Singleton
 class SkillManager
-@Inject
-constructor(
+@VisibleForTesting
+internal constructor(
   val dataStoreRepository: DataStoreRepository,
-  @ApplicationContext private val context: Context,
+  private val context: Context,
+  private val documentTreeResolver: (Uri) -> DocumentFile?,
 ) : SkillsProvider {
+  @Inject
+  constructor(
+    dataStoreRepository: DataStoreRepository,
+    @ApplicationContext context: Context,
+  ) : this(
+    dataStoreRepository = dataStoreRepository,
+    context = context,
+    documentTreeResolver = { uri -> DocumentFile.fromTreeUri(context, uri) },
+  )
+
   private val _skills = MutableStateFlow<List<Skill>>(emptyList())
   val skills: StateFlow<List<Skill>> = _skills.asStateFlow()
   var skillLoaded = false
   private val coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val skillMutationMutex = Mutex()
+  private val pendingDeleteJobs = CopyOnWriteArrayList<Job>()
 
   /**
    * Loads all skills from [DataStoreRepository] and merges them with built-in asset skills.
@@ -277,7 +290,9 @@ constructor(
       val skill =
         skillProto ?: throw IllegalArgumentException("Error converting SKILL.md to proto.")
 
-      // 5. Check if the normalized name is valid and does not collide with an existing skill.
+      // 5. Wait for any in-flight deletions, validate normalized-name uniqueness, clear any stale
+      // legacy secret, and persist with a fresh per-install ID.
+      awaitPendingDeletes()
       skillMutationMutex.withLock {
         require(skill.canonicalId().isNotEmpty()) { "Invalid skill name '${skill.name}'." }
         findConflictingSkill(skill.name)?.let { conflictingSkill ->
@@ -286,8 +301,9 @@ constructor(
           )
         }
 
-        // 6. Assign a fresh per-install ID and add to state and data store.
+        // 6. Assign a fresh per-install ID, clear any orphaned legacy secret, and persist.
         val skillWithId = skill.copy { installId = UUID.randomUUID().toString() }
+        dataStoreRepository.deleteSecret(SkillIdentity.legacySecretKey(skillWithId.name))
         addSkillInternal(
           skill = skillWithId,
           addToDataStore = true,
@@ -301,31 +317,42 @@ constructor(
   }
 
   /**
-   * Checks if a local skill with the given [directoryUri] already exists in the app's internal
-   * storage.
+   * Checks if a replaceable non-built-in skill with the exact same name as the skill defined in
+   * [directoryUri]'s `SKILL.md` file already exists (returns `false` for built-in skills or
+   * look-alike normalized-name collisions, which are rejected rather than replaced).
    */
-  fun checkLocalSkillExisted(directoryUri: Uri): Boolean {
-    val originalImportDirName = getDisplayName(context, directoryUri)
-    if (originalImportDirName.isEmpty()) {
-      return false
+  suspend fun checkLocalSkillExisted(directoryUri: Uri): Boolean =
+    withContext(Dispatchers.IO) {
+      val parsedSkill = parseSkillFromDirectory(directoryUri) ?: return@withContext false
+      val matchingSkills = _skills.value.filter { matchesSkillName(it.name, parsedSkill.name) }
+      matchingSkills.isNotEmpty() &&
+        matchingSkills.all { !it.builtIn && it.name == parsedSkill.name }
     }
-    val destDir = getSkillDestinationDir(originalImportDirName)
-    return destDir.exists()
-  }
 
   /**
    * Checks if a built-in skill with the same name as the skill defined in the provided
    * [directoryUri]'s SKILL.md file already exists.
    */
-  fun checkBuiltInSkillExistedForImportedSkill(directoryUri: Uri): Boolean {
-    Log.d(TAG, "Checking built-in skill existed for imported skill: $directoryUri")
+  suspend fun checkBuiltInSkillExistedForImportedSkill(directoryUri: Uri): Boolean =
+    withContext(Dispatchers.IO) {
+      Log.d(TAG, "Checking whether a built-in skill exists for the selected directory.")
+      val parsedSkill = parseSkillFromDirectory(directoryUri) ?: return@withContext false
+      _skills.value.any { it.builtIn && matchesSkillName(it.name, parsedSkill.name) }
+    }
 
-    val rootFile = DocumentFile.fromTreeUri(context, directoryUri)
-    val skillMdFile = rootFile?.findFile("SKILL.md")
+  private fun parseSkillFromDirectory(directoryUri: Uri): Skill? {
+    val skillMdFile =
+      try {
+        val rootFile = documentTreeResolver(directoryUri)
+        rootFile?.findFile("SKILL.md")
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to access selected skill directory.", e)
+        return null
+      }
 
     if (skillMdFile == null || !skillMdFile.exists()) {
-      Log.w(TAG, "SKILL.md not found in the selected directory for built-in check.")
-      return false
+      Log.w(TAG, "SKILL.md not found in the selected directory.")
+      return null
     }
 
     val mdContent =
@@ -334,28 +361,28 @@ constructor(
           inputStream.bufferedReader().use { it.readText() }
         }
       } catch (e: Exception) {
-        Log.e(TAG, "Error reading SKILL.md for built-in check", e)
-        return false
+        Log.e(TAG, "Error reading SKILL.md", e)
+        return null
       } ?: ""
 
     if (mdContent.isEmpty()) {
-      Log.w(TAG, "SKILL.md is empty for built-in check.")
-      return false
+      Log.w(TAG, "SKILL.md is empty.")
+      return null
     }
 
     val (skillProto, errors) = convertSkillMdToProto(mdContent, builtIn = false, selected = false)
 
     if (errors.isNotEmpty() || skillProto == null) {
-      Log.w(TAG, "Error parsing SKILL.md for built-in check: ${errors.joinToString(", ")}")
-      return false
+      Log.w(TAG, "Error parsing SKILL.md: ${errors.joinToString(", ")}")
+      return null
     }
 
-    val importedSkillName = skillProto.name
-    return _skills.value.any { it.builtIn && matchesSkillName(it.name, importedSkillName) }
+    return skillProto
   }
 
   /**
-   * Imports, parses, and copies a local skill directory from [directoryUri] into internal storage.
+   * Imports, parses, and copies a local skill directory from [directoryUri] into an isolated
+   * internal storage directory.
    *
    * @param directoryUri The tree URI of the selected skill directory.
    * @param featuredSkills Optional list of featured skills for analytics tagging.
@@ -366,13 +393,18 @@ constructor(
     featuredSkills: List<AllowedSkill> = emptyList(),
   ): Skill {
     return withContext(Dispatchers.IO) {
-      Log.d(TAG, "Validating skill from directory URI: $directoryUri")
+      Log.d(TAG, "Validating skill from selected local directory.")
 
       // Get the DocumentFile representing the selected directory
-      val rootFile = DocumentFile.fromTreeUri(context, directoryUri)
+      val rootFile =
+        try {
+          documentTreeResolver(directoryUri)
+        } catch (e: IllegalArgumentException) {
+          throw FileNotFoundException("Failed to access the selected directory.").initCause(e)
+        } ?: throw FileNotFoundException("Failed to access the selected directory.")
 
       // Find the SKILL.md file within that directory
-      val skillMdFile = rootFile?.findFile("SKILL.md")
+      val skillMdFile = rootFile.findFile("SKILL.md")
 
       if (skillMdFile == null || !skillMdFile.exists()) {
         throw FileNotFoundException("SKILL.md not found in the selected directory.")
@@ -398,59 +430,121 @@ constructor(
       val parsedSkill =
         skillProto ?: throw IllegalArgumentException("Unknown error during SKILL.md conversion.")
 
-      // Validate tree access, normalized-name collisions, and destination before modifying disk.
-      skillMutationMutex.withLock {
-        val sourceDocumentFile = DocumentFile.fromTreeUri(context, directoryUri)
-        if (sourceDocumentFile == null) {
-          Log.e(TAG, "Failed to get DocumentFile from URI: $directoryUri")
-          throw Exception("Failed to access the selected directory.")
+      require(parsedSkill.canonicalId().isNotEmpty()) {
+        "Invalid skill name '${parsedSkill.name}'."
+      }
+      val initialMatches = _skills.value.filter { matchesSkillName(it.name, parsedSkill.name) }
+      if (initialMatches.any { it.builtIn }) {
+        throw IllegalArgumentException(
+          "A built-in skill with the name '${parsedSkill.name}' already exists."
+        )
+      }
+      initialMatches
+        .firstOrNull { it.name != parsedSkill.name }
+        ?.let { lookAlike ->
+          throw IllegalArgumentException(
+            "A skill with a conflicting name ('${lookAlike.name}') already exists."
+          )
         }
 
-        val originalImportDirName = getDisplayName(context, directoryUri)
-        val destination =
-          prepareLocalSkillDestination(parsedSkill, originalImportDirName, featuredSkills)
-        val destDir = destination.directory
-        val newImportDirName = destination.relativeImportDirName
+      val destDir = allocateSkillDestinationDir()
+      val newImportDirName = destDir.relativeTo(context.filesDir).path
+      if (!destDir.mkdirs() && !destDir.isDirectory) {
+        throw IOException("Failed to create skill destination directory.")
+      }
+      val destRootCanonical = destDir.canonicalFile
 
-        // Recursive function to copy a DocumentFile to a File
-        fun copyDocumentFile(source: DocumentFile, dest: File) {
-          if (source.isDirectory) {
-            dest.mkdirs()
-            for (child in source.listFiles()) {
-              val childName = child.name ?: continue
-              val childDest = File(dest, childName)
-              copyDocumentFile(child, childDest)
+      // Recursive function to copy a DocumentFile into an isolated destination directory.
+      fun copyDocumentFile(source: DocumentFile, dest: File) {
+        ensureActive()
+        if (source.isDirectory) {
+          dest.mkdirs()
+          for (child in source.listFiles()) {
+            ensureActive()
+            val childName = child.name
+            if (childName == null || !isValidImportEntryName(childName)) {
+              throw IOException("Invalid entry name in imported skill: '$childName'")
             }
-          } else if (source.isFile) {
-            try {
-              Log.d(TAG, "Copying file ${source.name} to ${dest.path}")
-              openSafeInputStream(context, source.uri)?.use { inputStream ->
-                dest.outputStream().use { outputStream -> inputStream.copyTo(outputStream) }
-              }
-            } catch (e: Exception) {
-              Log.e(TAG, "Error copying file ${source.name} to ${dest.path}", e)
-              // Log error but don't block the whole process for now.
+            val childDest = File(dest, childName)
+            val childCanonical = childDest.canonicalFile
+            if (!childCanonical.toPath().startsWith(destRootCanonical.toPath())) {
+              throw IOException("Imported skill entry escapes destination directory: '$childName'")
+            }
+            copyDocumentFile(child, childDest)
+          }
+        } else if (source.isFile) {
+          Log.d(TAG, "Copying file ${source.name} to ${dest.path}")
+          val inputStream =
+            openSafeInputStream(context, source.uri)
+              ?: throw IOException("Failed to open imported file '${source.name}'.")
+          inputStream.use { input -> dest.outputStream().use { output -> input.copyTo(output) } }
+        }
+      }
+
+      val skillWithDir = parsedSkill.copy {
+        importDirName = newImportDirName
+        installId = UUID.randomUUID().toString()
+      }
+      var persisted = false
+      try {
+        copyDocumentFile(rootFile, destDir)
+        ensureActive()
+
+        // Wait for any pending background deletions, then atomically persist the new/replacement
+        // skill in DataStore, update in-memory state, and clean up replaced directories/secrets
+        // under a single mutex acquisition so no concurrent writer or cancellation can split them.
+        awaitPendingDeletes()
+        skillMutationMutex.withLock {
+          val currentMatches = _skills.value.filter { matchesSkillName(it.name, parsedSkill.name) }
+          if (currentMatches.any { it.builtIn }) {
+            throw IllegalArgumentException(
+              "A built-in skill with the name '${parsedSkill.name}' already exists."
+            )
+          }
+          currentMatches
+            .firstOrNull { it.name != parsedSkill.name }
+            ?.let { lookAlike ->
+              throw IllegalArgumentException(
+                "A skill with a conflicting name ('${lookAlike.name}') already exists."
+              )
+            }
+          if (currentMatches.isEmpty()) {
+            dataStoreRepository.addSkill(skillWithDir)
+          } else {
+            val removedNames = currentMatches.mapTo(mutableSetOf()) { it.name }
+            val updatedPersistedSkills =
+              dataStoreRepository.getAllSkills().filter { it.name !in removedNames } + skillWithDir
+            dataStoreRepository.setSkills(updatedPersistedSkills)
+          }
+          persisted = true
+
+          if (currentMatches.isNotEmpty()) {
+            val removedNames = currentMatches.mapTo(mutableSetOf()) { it.name }
+            for (replaced in currentMatches) {
+              logSkillDeleted(skill = replaced, featuredSkills = featuredSkills)
+            }
+            _skills.update { currentSkills -> currentSkills.filter { it.name !in removedNames } }
+            for (replaced in currentMatches) {
+              deleteSkillDirectoryIfUnused(replaced.importDirName)
+              deleteSkillSecrets(replaced)
             }
           }
+          dataStoreRepository.deleteSecret(SkillIdentity.legacySecretKey(skillWithDir.name))
+          addSkillInternal(
+            skill = skillWithDir,
+            addToDataStore = false,
+            persistImmediately = false,
+            featuredSkills = featuredSkills,
+          )
         }
-
-        // Start copying from the root of the selected directory
-        copyDocumentFile(sourceDocumentFile, destDir)
-
-        // Update the skill proto with the new import directory name and a fresh per-install ID.
-        val skillWithDir = parsedSkill.copy {
-          importDirName = newImportDirName
-          installId = UUID.randomUUID().toString()
+      } catch (e: Exception) {
+        if (!persisted) {
+          destDir.deleteRecursively()
         }
-        addSkillInternal(
-          skill = skillWithDir,
-          addToDataStore = true,
-          persistImmediately = true,
-          featuredSkills = featuredSkills,
-        )
-        Log.d(TAG, "Successfully added skill from local import: ${skillWithDir.name}")
-        skillWithDir
+        throw e
       }
+      Log.d(TAG, "Successfully added skill from local import: ${skillWithDir.name}")
+      skillWithDir
     }
   }
 
@@ -548,38 +642,52 @@ constructor(
     // Update state.
     _skills.update { currentSkills -> currentSkills.filter { it.name != name } }
 
-    coroutineScope.launch {
-      skillMutationMutex.withLock {
-        val liveSkills = _skills.value
-        val dirStillOwned =
-          skill.importDirName.isNotEmpty() &&
-            liveSkills.any { it.importDirName == skill.importDirName }
-        if (!dirStillOwned) {
-          deleteSkillDirectory(skill.importDirName)
-        }
+    val deleteJob =
+      coroutineScope.launch(start = CoroutineStart.LAZY) {
+        skillMutationMutex.withLock {
+          val liveSkills = _skills.value
+          deleteSkillDirectoryIfUnused(skill.importDirName, liveSkills)
 
-        val nameReinstalled = liveSkills.any { it.name == name }
+          val nameReinstalled = liveSkills.any { it.name == name }
 
-        // Delete the per-install secret; only clear the legacy raw-name secret if no replacement
-        // with the same name is currently installed.
-        dataStoreRepository.deleteSecret(skill.secretKey())
-        if (!nameReinstalled) {
-          dataStoreRepository.deleteSecret(SkillIdentity.legacySecretKey(skill.name))
-        }
+          // Delete the per-install secret; only clear the legacy raw-name secret if no replacement
+          // with the same name is currently installed.
+          dataStoreRepository.deleteSecret(skill.secretKey())
+          if (!nameReinstalled) {
+            dataStoreRepository.deleteSecret(SkillIdentity.legacySecretKey(skill.name))
+          }
 
-        // Remove the deleted record from DataStore. If a replacement with the same name was
-        // installed before this lock was acquired, strip only the deleted installId so the stale
-        // record cannot resurrect and displace the replacement on next restart.
-        if (!nameReinstalled) {
-          dataStoreRepository.deleteSkill(name)
-        } else if (skill.installId.isNotEmpty()) {
-          val allPersisted = dataStoreRepository.getAllSkills()
-          val remaining = allPersisted.filterNot { it.installId == skill.installId }
-          if (remaining.size != allPersisted.size) {
-            dataStoreRepository.setSkills(remaining)
+          // Remove the deleted record from DataStore. If a replacement with the same name was
+          // installed before this lock was acquired, strip only the deleted installId so the stale
+          // record cannot resurrect and displace the replacement on next restart.
+          if (!nameReinstalled) {
+            dataStoreRepository.deleteSkill(name)
+          } else if (skill.installId.isNotEmpty()) {
+            val allPersisted = dataStoreRepository.getAllSkills()
+            val remaining = allPersisted.filterNot { it.installId == skill.installId }
+            if (remaining.size != allPersisted.size) {
+              dataStoreRepository.setSkills(remaining)
+            }
           }
         }
       }
+    pendingDeleteJobs.add(deleteJob)
+    deleteJob.invokeOnCompletion { pendingDeleteJobs.remove(deleteJob) }
+    deleteJob.start()
+  }
+
+  private suspend fun awaitPendingDeletes() {
+    for (job in pendingDeleteJobs.toList()) {
+      job.join()
+    }
+  }
+
+  private fun deleteSkillDirectoryIfUnused(
+    importDirName: String,
+    liveSkills: List<Skill> = _skills.value,
+  ) {
+    if (importDirName.isNotEmpty() && liveSkills.none { it.importDirName == importDirName }) {
+      deleteSkillDirectory(importDirName)
     }
   }
 
@@ -591,6 +699,7 @@ constructor(
    */
   suspend fun deleteSkills(names: Set<String>, featuredSkills: List<AllowedSkill> = emptyList()) {
     withContext(Dispatchers.IO) {
+      awaitPendingDeletes()
       skillMutationMutex.withLock {
         val skillsToDelete = _skills.value.filter { names.contains(it.name) }
         if (skillsToDelete.isEmpty()) {
@@ -604,9 +713,10 @@ constructor(
         // Update state.
         _skills.update { currentSkills -> currentSkills.filter { !names.contains(it.name) } }
 
-        // Delete all imported files and saved secrets for the deleted skills.
+        // Delete all unshared imported files and saved secrets for the deleted skills.
+        val liveSkills = _skills.value
         for (skill in skillsToDelete) {
-          deleteSkillDirectory(skill.importDirName)
+          deleteSkillDirectoryIfUnused(skill.importDirName, liveSkills)
           deleteSkillSecrets(skill)
         }
 
@@ -749,27 +859,28 @@ constructor(
   }
 
   /**
-   * Resolves a direct child directory under `filesDir/skills/` for [rawDirName], rejecting blank,
-   * dot-segment, path-separator, or escaping paths.
+   * Resolves [importDirName] to a directory strictly inside `filesDir/skills/`, or returns `null`
+   * if [importDirName] is empty, resolves to `filesDir/skills` itself, or escapes
+   * `filesDir/skills/`.
    */
-  private fun resolveSafeSkillDir(rawDirName: String): File {
-    val normalizedSegment = rawDirName.trim().replace("\\s+".toRegex(), "-")
-    require(
-      normalizedSegment.isNotEmpty() &&
-        normalizedSegment != "." &&
-        normalizedSegment != ".." &&
-        '/' !in normalizedSegment &&
-        '\\' !in normalizedSegment &&
-        '\u0000' !in normalizedSegment
-    ) {
-      "Invalid skill directory name '$rawDirName'."
+  private fun resolveBoundedSkillDir(importDirName: String): File? {
+    if (importDirName.isEmpty()) return null
+    return try {
+      val skillsRootCanonical = File(context.filesDir, "skills").canonicalFile.toPath()
+      val skillDir = context.filesDir.resolve(importDirName)
+      val skillDirCanonical = skillDir.canonicalFile.toPath()
+      if (
+        skillDirCanonical == skillsRootCanonical ||
+          !skillDirCanonical.startsWith(skillsRootCanonical)
+      ) {
+        null
+      } else {
+        skillDir
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to resolve skill directory: $importDirName", e)
+      null
     }
-    val skillsRoot = context.filesDir.resolve("skills")
-    val destDir = File(skillsRoot, normalizedSegment)
-    require(destDir.canonicalFile.parentFile == skillsRoot.canonicalFile) {
-      "Invalid skill directory name '$rawDirName'."
-    }
-    return destDir
   }
 
   /**
@@ -779,13 +890,12 @@ constructor(
    */
   private fun deleteSkillDirectory(importDirName: String) {
     if (importDirName.isEmpty()) return
+    val targetDir = resolveBoundedSkillDir(importDirName)
+    if (targetDir == null) {
+      Log.w(TAG, "Skipping deletion of out-of-bounds skill directory: $importDirName")
+      return
+    }
     try {
-      val skillsRoot = context.filesDir.resolve("skills").canonicalFile
-      val targetDir = context.filesDir.resolve(importDirName).canonicalFile
-      if (targetDir.parentFile != skillsRoot) {
-        Log.w(TAG, "Refusing to delete skill directory outside skills root: $importDirName")
-        return
-      }
       targetDir.deleteRecursively()
     } catch (e: Exception) {
       Log.w(TAG, "Failed to delete skill directory: $importDirName", e)
@@ -880,58 +990,6 @@ constructor(
     return true
   }
 
-  /**
-   * Synchronously deletes [skill] from memory, disk, secrets, and DataStore. Note: Performs
-   * blocking disk and DataStore I/O; must be called within a [kotlinx.coroutines.Dispatchers.IO]
-   * context.
-   */
-  private fun removeSkillSync(skill: Skill, featuredSkills: List<AllowedSkill>) {
-    logSkillDeleted(skill, featuredSkills)
-    _skills.update { currentSkills -> currentSkills.filter { it.name != skill.name } }
-    deleteSkillDirectory(skill.importDirName)
-    deleteSkillSecrets(skill)
-    dataStoreRepository.deleteSkill(skill.name)
-  }
-
-  /**
-   * Validates normalized-name collisions for a local import, removes any replaced local skill at
-   * the same destination directory synchronously, and creates the clean destination directory.
-   *
-   * Note: Performs blocking disk and DataStore I/O; must be called within a
-   * [kotlinx.coroutines.Dispatchers.IO] context.
-   */
-  @VisibleForTesting
-  internal fun prepareLocalSkillDestination(
-    parsedSkill: Skill,
-    originalImportDirName: String,
-    featuredSkills: List<AllowedSkill> = emptyList(),
-  ): LocalSkillDestination {
-    require(parsedSkill.canonicalId().isNotEmpty()) { "Invalid skill name '${parsedSkill.name}'." }
-    val destDir = resolveSafeSkillDir(originalImportDirName)
-    val newImportDirName = destDir.relativeTo(context.filesDir).path
-
-    val existingDirSkill =
-      _skills.value.firstOrNull { !it.builtIn && it.importDirName == newImportDirName }
-    val conflictingSkill = findConflictingSkill(parsedSkill.name, excludeSkill = existingDirSkill)
-    if (conflictingSkill != null) {
-      throw IllegalArgumentException(
-        "A skill with a conflicting name ('${conflictingSkill.name}') already exists."
-      )
-    }
-
-    if (existingDirSkill != null) {
-      Log.d(TAG, "Replacing existing local skill '${existingDirSkill.name}' in ${destDir.path}")
-      removeSkillSync(existingDirSkill, featuredSkills)
-    } else if (destDir.exists()) {
-      Log.d(TAG, "Destination directory already exists, deleting: ${destDir.path}")
-      destDir.deleteRecursively()
-    }
-    if (!destDir.exists()) {
-      destDir.mkdirs()
-    }
-    return LocalSkillDestination(directory = destDir, relativeImportDirName = newImportDirName)
-  }
-
   @VisibleForTesting
   internal fun resolveSkill(skills: List<Skill>, query: String): Skill? {
     val trimmedQuery = query.trim()
@@ -987,6 +1045,7 @@ constructor(
     featuredSkills: List<AllowedSkill> = emptyList(),
   ): Skill {
     return withContext(Dispatchers.IO) {
+      awaitPendingDeletes()
       skillMutationMutex.withLock {
         Log.d(TAG, "saveSkillEdit: $name")
 
@@ -996,59 +1055,63 @@ constructor(
         if (isNewSkill) {
           Log.d(TAG, "Saving new skill: $name")
 
-          require(SkillIdentity.canonicalName(name).isNotEmpty()) { "Invalid skill name '$name'." }
+          val normalizedName = name.replace("\\s+".toRegex(), "-")
+          require(
+            SkillIdentity.canonicalName(normalizedName).isNotEmpty() &&
+              isValidImportEntryName(normalizedName)
+          ) {
+            "Invalid skill name '$name'."
+          }
 
           // Check for normalized-name conflict.
-          findConflictingSkill(name, currentSkills)?.let { conflictingSkill ->
+          findConflictingSkill(normalizedName, currentSkills)?.let { conflictingSkill ->
             throw IllegalArgumentException(
               "A skill with a conflicting name ('${conflictingSkill.name}') already exists."
             )
           }
 
-          val normalizedName = name.replace("\\s+".toRegex(), "-")
-          val skillDestDir = resolveSafeSkillDir(normalizedName)
+          val skillDestDir = allocateSkillDestinationDir()
           val targetImportDirName = skillDestDir.relativeTo(context.filesDir).path
-          ensureDirectoryUnowned(targetImportDirName, currentSkills, excludeSkill = null)
-
           val scriptDestDir = File(skillDestDir, "scripts")
-          // If an unowned directory exists from a previous failed attempt, clear it.
-          if (skillDestDir.exists()) {
-            Log.w(
-              TAG,
-              "Skill destination directory already exists for new skill: ${skillDestDir.path}, deleting.",
+          var persisted = false
+          try {
+            // Create directories
+            skillDestDir.mkdirs()
+            scriptDestDir.mkdirs()
+            val skillMdFile = File(skillDestDir, "SKILL.md")
+
+            // Write SKILL.md
+            writeSkillMd(skillMdFile, normalizedName, description, instructions)
+
+            // Save scripts
+            saveScripts(scriptDestDir, scriptsContent)
+
+            // Create and add new skill proto with a fresh per-install ID.
+            val newSkill = skill {
+              this.name = normalizedName
+              this.description = description
+              this.instructions = instructions
+              builtIn = false
+              selected = true
+              skillUrl = ""
+              importDirName = targetImportDirName
+              installId = UUID.randomUUID().toString()
+            }
+            dataStoreRepository.deleteSecret(SkillIdentity.legacySecretKey(normalizedName))
+            addSkillInternal(
+              skill = newSkill,
+              addToDataStore = true,
+              persistImmediately = true,
+              featuredSkills = featuredSkills,
             )
-            skillDestDir.deleteRecursively()
+            persisted = true
+            newSkill
+          } catch (t: Throwable) {
+            if (!persisted) {
+              runCatching { skillDestDir.deleteRecursively() }
+            }
+            throw t
           }
-
-          // Create directories
-          skillDestDir.mkdirs()
-          scriptDestDir.mkdirs()
-          val skillMdFile = File(skillDestDir, "SKILL.md")
-
-          // Write SKILL.md
-          writeSkillMd(skillMdFile, normalizedName, description, instructions)
-
-          // Save scripts
-          saveScripts(scriptDestDir, scriptsContent)
-
-          // Create and add new skill proto
-          val newSkill = skill {
-            this.name = normalizedName
-            this.description = description
-            this.instructions = instructions
-            builtIn = false
-            selected = true
-            skillUrl = ""
-            importDirName = targetImportDirName
-            installId = UUID.randomUUID().toString()
-          }
-          addSkillInternal(
-            skill = newSkill,
-            addToDataStore = true,
-            persistImmediately = true,
-            featuredSkills = featuredSkills,
-          )
-          newSkill
         } else {
           Log.d(TAG, "Saving skill edit: $name")
 
@@ -1056,24 +1119,15 @@ constructor(
           val existingSkill = currentSkills[index]
           val oldName = existingSkill.name
           val normalizedNewName = name.replace("\\s+".toRegex(), "-")
-          require(SkillIdentity.canonicalName(normalizedNewName).isNotEmpty()) {
+          require(
+            SkillIdentity.canonicalName(normalizedNewName).isNotEmpty() &&
+              isValidImportEntryName(normalizedNewName)
+          ) {
             "Invalid skill name '$name'."
           }
           require(!existingSkill.builtIn) { "Cannot edit built-in skills." }
 
-          val isRenaming = oldName != normalizedNewName
-          val needsNewDirectory = isRenaming || existingSkill.importDirName.isEmpty()
-          val destDir =
-            if (needsNewDirectory) {
-              resolveSafeSkillDir(normalizedNewName)
-            } else {
-              resolveSafeSkillDir(existingSkill.importDirName.removePrefix("skills/"))
-            }
-          val targetImportDirName = destDir.relativeTo(context.filesDir).path
-          val newScriptDestDir = File(destDir, "scripts")
-          val newSkillMdFile = File(destDir, "SKILL.md")
-
-          if (isRenaming) {
+          if (oldName != normalizedNewName) {
             Log.d(TAG, "Renaming skill from $oldName to $normalizedNewName")
 
             // Check for normalized-name conflict against all other installed skills.
@@ -1084,29 +1138,8 @@ constructor(
                 )
               }
           }
-          var renamedFromDir: File? = null
-          var createdNewDir = false
-          if (needsNewDirectory) {
-            ensureDirectoryUnowned(targetImportDirName, currentSkills, excludeSkill = existingSkill)
-            val oldSkillDestDir =
-              existingSkill.importDirName
-                .takeIf { it.isNotEmpty() }
-                ?.let { context.filesDir.resolve(it) }
-            val moved =
-              moveOrPrepareRenamedDirectory(
-                oldSkillDestDir = oldSkillDestDir,
-                newSkillDestDir = destDir,
-              )
-            if (moved) {
-              renamedFromDir = oldSkillDestDir
-            } else if (oldSkillDestDir != destDir) {
-              createdNewDir = true
-            }
-          } else if (!destDir.exists()) {
-            destDir.mkdirs()
-          }
-          val updatedImportDirName = targetImportDirName
 
+          var allocatedDir: File? = null
           var copiedSecretKey: String? = null
           var previousPersistedSkills: List<Skill>? = null
           var committedToSkills = false
@@ -1124,13 +1157,42 @@ constructor(
                 )
               }
 
-            // Update SKILL.md
-            writeSkillMd(newSkillMdFile, normalizedNewName, description, instructions)
+            val updatedImportDirName: String
+            if (
+              liveExistingSkill.importDirName.isNotEmpty() || liveExistingSkill.skillUrl.isEmpty()
+            ) {
+              val boundedExistingDir = resolveBoundedSkillDir(liveExistingSkill.importDirName)
+              val sharesLegacyDir =
+                liveExistingSkill.importDirName.isNotEmpty() &&
+                  preCommitSkills.any {
+                    !isSameSkill(it, liveExistingSkill) &&
+                      it.importDirName == liveExistingSkill.importDirName
+                  }
+              // Allocate a fresh UUID directory whenever the skill has no bounded directory under
+              // filesDir/skills/ or shares a legacy directory with another skill.
+              val skillDestDir =
+                if (boundedExistingDir != null && !sharesLegacyDir) {
+                  boundedExistingDir
+                } else {
+                  allocateSkillDestinationDir().also { allocatedDir = it }
+                }
+              skillDestDir.mkdirs()
+              updatedImportDirName = skillDestDir.relativeTo(context.filesDir).path
+              val newScriptDestDir = File(skillDestDir, "scripts")
+              val newSkillMdFile = File(skillDestDir, "SKILL.md")
 
-            // Update scripts: Clear existing scripts and save new ones.
-            newScriptDestDir.deleteRecursively()
-            newScriptDestDir.mkdirs()
-            saveScripts(newScriptDestDir, scriptsContent)
+              // Update SKILL.md
+              writeSkillMd(newSkillMdFile, normalizedNewName, description, instructions)
+
+              // Update scripts: Clear existing scripts and save new ones.
+              newScriptDestDir.deleteRecursively()
+              newScriptDestDir.mkdirs()
+              saveScripts(newScriptDestDir, scriptsContent)
+            } else {
+              // Preserve empty importDirName for remote URL skills so resolveBaseUrl keeps using
+              // skillUrl.
+              updatedImportDirName = ""
+            }
 
             // Update skill proto preserving the per-install ID and live selection flags.
             val resolvedInstallId =
@@ -1204,66 +1266,13 @@ constructor(
                 runCatching { dataStoreRepository.setSkills(prev) }
               }
               copiedSecretKey?.let { key -> runCatching { dataStoreRepository.deleteSecret(key) } }
-              val targetStillExists = _skills.value.any { isSameSkill(it, existingSkill) }
-              if (renamedFromDir != null) {
-                if (targetStillExists) {
-                  runCatching { destDir.renameTo(renamedFromDir) }
-                } else {
-                  runCatching { destDir.deleteRecursively() }
-                }
-              } else if (createdNewDir) {
-                runCatching { destDir.deleteRecursively() }
-              }
+              allocatedDir?.let { dir -> runCatching { dir.deleteRecursively() } }
             }
             throw t
           }
         }
       }
     }
-  }
-
-  private fun ensureDirectoryUnowned(
-    targetImportDirName: String,
-    skills: List<Skill>,
-    excludeSkill: Skill?,
-  ) {
-    val dirOwner = skills.firstOrNull { curSkill ->
-      !isSameSkill(curSkill, excludeSkill) && curSkill.importDirName == targetImportDirName
-    }
-    if (dirOwner != null) {
-      throw IllegalArgumentException(
-        "The skill directory '$targetImportDirName' is already owned by '${dirOwner.name}'."
-      )
-    }
-  }
-
-  private fun moveOrPrepareRenamedDirectory(
-    oldSkillDestDir: File?,
-    newSkillDestDir: File,
-  ): Boolean {
-    if (oldSkillDestDir == newSkillDestDir) {
-      if (!newSkillDestDir.exists()) {
-        newSkillDestDir.mkdirs()
-      }
-      return false
-    }
-    if (newSkillDestDir.exists()) {
-      newSkillDestDir.deleteRecursively()
-    }
-    if (oldSkillDestDir == null || !oldSkillDestDir.exists()) {
-      if (oldSkillDestDir != null) {
-        Log.w(TAG, "Old skill directory not found: ${oldSkillDestDir.path}")
-      }
-      newSkillDestDir.mkdirs()
-      return false
-    }
-    Log.d(TAG, "Renaming directory from ${oldSkillDestDir.path} to ${newSkillDestDir.path}")
-    if (!oldSkillDestDir.renameTo(newSkillDestDir)) {
-      throw IOException(
-        "Failed to rename skill directory from ${oldSkillDestDir.name} to ${newSkillDestDir.name}."
-      )
-    }
-    return true
   }
 
   /** Loads the content of skill scripts from the local file system. */
@@ -1398,10 +1407,14 @@ constructor(
     }
   }
 
-  private fun getSkillDestinationDir(originalImportDirName: String): File {
-    val normalizedDirName = originalImportDirName.replace("\\s+".toRegex(), "-")
-    val newImportDirName = "skills/${normalizedDirName}"
-    return context.filesDir.resolve(newImportDirName)
+  private fun allocateSkillDestinationDir(): File {
+    val skillsRoot = File(context.filesDir, "skills")
+    while (true) {
+      val candidate = File(skillsRoot, UUID.randomUUID().toString())
+      if (!candidate.exists()) {
+        return candidate
+      }
+    }
   }
 
   /**
@@ -1462,6 +1475,16 @@ constructor(
   }
 
   companion object {
+    @VisibleForTesting
+    internal fun isValidImportEntryName(entryName: String?): Boolean {
+      return !entryName.isNullOrEmpty() &&
+        entryName != "." &&
+        entryName != ".." &&
+        '/' !in entryName &&
+        '\\' !in entryName &&
+        '\u0000' !in entryName
+    }
+
     /**
      * Converts the content of a skill.md file to a [Skill] proto.
      *

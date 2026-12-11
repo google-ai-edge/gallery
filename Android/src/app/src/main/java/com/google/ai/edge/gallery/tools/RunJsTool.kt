@@ -163,7 +163,13 @@ class RunJsTool(
         )
 
       // Actually run it and wait for the result.
-      val action = CallJsToolAction(url = url, data = data.trim().ifEmpty { "{}" }, secret = secret)
+      val action =
+        CallJsToolAction(
+          url = url,
+          data = data.trim().ifEmpty { "{}" },
+          secret = secret,
+          skillName = skill.name,
+        )
       executionContext?.actionChannel?.send(action)
       val result = action.result.await()
 

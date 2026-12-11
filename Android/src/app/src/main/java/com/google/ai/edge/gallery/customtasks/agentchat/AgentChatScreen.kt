@@ -376,12 +376,14 @@ fun AgentChatScreen(
             }
             is CallJsToolAction -> {
               val skillName =
-                if ("/skills/" in action.url) {
-                  action.url.substringAfter("/skills/").substringBefore("/")
-                } else if (action.url.startsWith(LOCAL_URL_BASE + "/")) {
-                  action.url.substringAfter(LOCAL_URL_BASE + "/").substringBefore("/")
-                } else {
-                  action.url
+                action.skillName.ifEmpty {
+                  if ("/skills/" in action.url) {
+                    action.url.substringAfter("/skills/").substringBefore("/")
+                  } else if (action.url.startsWith(LOCAL_URL_BASE + "/")) {
+                    action.url.substringAfter(LOCAL_URL_BASE + "/").substringBefore("/")
+                  } else {
+                    action.url
+                  }
                 }
               val skill = skillManagerViewModel.getSkill(name = skillName)
               val skillId = skill?.let { skillManagerViewModel.getSkillShortId(it) } ?: "xxxx"

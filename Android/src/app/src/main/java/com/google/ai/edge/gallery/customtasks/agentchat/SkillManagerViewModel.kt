@@ -44,6 +44,7 @@ import com.google.ai.edge.gallery.skills.getJsSkillWebviewUrl
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlin.io.encoding.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -193,10 +194,10 @@ class SkillManagerViewModel @Inject constructor(val skillManager: SkillManager) 
   }
 
   /**
-   * Checks if a local skill with the given [directoryUri] already exists in the app's internal
-   * storage.
+   * Checks if a non-built-in skill with the same name as the skill defined in [directoryUri]'s
+   * `SKILL.md` file already exists.
    */
-  fun checkLocalSkillExisted(directoryUri: Uri): Boolean {
+  suspend fun checkLocalSkillExisted(directoryUri: Uri): Boolean {
     return skillManager.checkLocalSkillExisted(directoryUri)
   }
 
@@ -204,11 +205,12 @@ class SkillManagerViewModel @Inject constructor(val skillManager: SkillManager) 
    * Checks if a built-in skill with the same name as the skill defined in the provided
    * [directoryUri]'s SKILL.md file already exists.
    */
-  fun checkBuiltInSkillExistedForImportedSkill(directoryUri: Uri): Boolean {
+  suspend fun checkBuiltInSkillExistedForImportedSkill(directoryUri: Uri): Boolean {
     return skillManager.checkBuiltInSkillExistedForImportedSkill(directoryUri)
   }
 
   fun validateAndAddSkillFromLocalImport(
+    directoryUri: Uri? = _uiState.value.importDirectoryUri,
     onSuccess: (Skill) -> Unit,
     onValidationError: (error: String) -> Unit,
   ) {
@@ -216,7 +218,6 @@ class SkillManagerViewModel @Inject constructor(val skillManager: SkillManager) 
     setValidating(true)
     setValidationError(null)
 
-    val directoryUri = _uiState.value.importDirectoryUri
     if (directoryUri == null) {
       setValidating(false)
       val error = "No directory URI set."
@@ -231,6 +232,8 @@ class SkillManagerViewModel @Inject constructor(val skillManager: SkillManager) 
           skillManager.addSkillFromLocalImport(directoryUri, _uiState.value.featuredSkills)
         syncSkillsFromManager()
         onSuccess(importedSkill)
+      } catch (e: CancellationException) {
+        throw e
       } catch (e: Exception) {
         val error = e.message ?: "Failed to import local skill"
         setValidationError(error)

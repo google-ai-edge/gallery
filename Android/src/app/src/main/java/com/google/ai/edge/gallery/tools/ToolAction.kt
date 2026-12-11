@@ -44,12 +44,15 @@ open class ToolAction(val name: ToolActionName)
  * @property url The URL or local asset path of the target JavaScript skill script.
  * @property data A JSON-formatted input string passed into the script execution.
  * @property secret An optional secret (e.g., API token) injected into the script if required.
+ * @property skillName The canonical name of the skill being executed, or empty when callers fall
+ *   back to deriving the skill name from [url].
  * @property result Completed with the raw JSON result string produced by the JS execution.
  */
 class CallJsToolAction(
   val url: String,
   val data: String,
   val secret: String = "",
+  val skillName: String = "",
   val result: CompletableDeferred<String> = CompletableDeferred(),
 ) : ToolAction(name = ToolActionName.CALL_JS_SKILL) {}
 

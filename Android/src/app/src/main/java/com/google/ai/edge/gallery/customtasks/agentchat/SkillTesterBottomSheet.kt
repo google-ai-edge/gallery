@@ -191,7 +191,7 @@ fun SkillTesterBottomSheet(agentTools: AgentTools, skill: Skill, onDismiss: () -
               if (url == null) {
                 error = "JS skill url not specified"
               } else {
-                val action = CallJsToolAction(url = url, data = inputData)
+                val action = CallJsToolAction(url = url, data = inputData, skillName = skill.name)
                 agentTools.sendToolAction(action)
                 val curResult = action.result.await()
 
