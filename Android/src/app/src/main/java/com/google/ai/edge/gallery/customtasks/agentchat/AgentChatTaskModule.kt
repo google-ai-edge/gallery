@@ -38,8 +38,8 @@ import com.google.ai.edge.gallery.proto.McpServers
 import com.google.ai.edge.gallery.proto.Skill
 import com.google.ai.edge.gallery.skills.ConversationSkillsProvider
 import com.google.ai.edge.gallery.skills.SkillManager
+import com.google.ai.edge.gallery.skills.SkillPromptFormatter
 import com.google.ai.edge.gallery.skills.SkillsProvider
-import com.google.ai.edge.gallery.skills.formatAvailableSkills
 import com.google.ai.edge.gallery.tools.RuntimeToolDispatcher
 import com.google.ai.edge.litertlm.Contents
 import dagger.Module
@@ -336,7 +336,7 @@ internal fun formatAgentSystemInstructions(
       template = effectiveTemplate,
       substitutions =
         mapOf(
-          "___SKILLS___" to availableSkills.formatAvailableSkills(),
+          "___SKILLS___" to SkillPromptFormatter.formatAvailableSkills(availableSkills),
           "___TOOLS___" to toolsPrompt,
         ),
     )

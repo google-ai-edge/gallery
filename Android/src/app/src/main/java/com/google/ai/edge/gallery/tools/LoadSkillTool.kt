@@ -44,7 +44,7 @@ class LoadSkillTool(private val skillsProvider: SkillsProvider) : ToolDefinition
           ?.actionChannel
           ?.send(
             SkillProgressToolAction(
-              label = "Loading skill \"$skillName\"",
+              label = "Loading skill \"${skill.name}\"",
               inProgress = true,
               addItemTitle = "Load \"${skill.name}\"",
               addItemDescription = "Description: ${skill.description}",
@@ -62,7 +62,7 @@ class LoadSkillTool(private val skillsProvider: SkillsProvider) : ToolDefinition
           )
       }
 
-      mapOf("skill_name" to skillName, "skill_instructions" to skillContent)
+      mapOf("skill_name" to (skill?.name ?: skillName), "skill_instructions" to skillContent)
     }
   }
 }

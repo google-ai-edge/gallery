@@ -167,31 +167,31 @@ class ConversationSkillsProvider(private val baseProvider: SkillsProvider) : Ski
   override suspend fun getAllSkills(): List<Skill> = baseProvider.getAllSkills()
 
   override suspend fun loadSkill(skillName: String): Skill? {
+    val sanitizedName = SlashSkillMatcher.sanitizeLookupName(skillName)
+    if (sanitizedName.isEmpty()) {
+      return null
+    }
     val pinnedKeys = _sessionSkillNames.value
     if (pinnedKeys != null) {
       if (pinnedKeys.isEmpty()) {
         return null
       }
-      val allSkills = baseProvider.getAllSkills()
-      val targetKey = sessionKey(skillName)
-      val exactMatch = allSkills.firstOrNull { sessionKey(it.name) == targetKey }
-      if (exactMatch != null) {
-        return if (targetKey in pinnedKeys) exactMatch else null
-      }
-      val normalizedTarget = SlashSkillMatcher.normalizedName(skillName)
-      if (normalizedTarget.isEmpty()) {
-        return null
-      }
-      return allSkills.firstOrNull { skill ->
-        sessionKey(skill.name) in pinnedKeys &&
-          SlashSkillMatcher.normalizedName(skill.name) == normalizedTarget
+      return SlashSkillMatcher.findByLookupName(
+        skills = baseProvider.getAllSkills(),
+        rawName = sanitizedName,
+      ) { skill ->
+        sessionKey(skill.name) in pinnedKeys
       }
     }
-    return baseProvider.loadSkill(skillName)
+    return baseProvider.loadSkill(sanitizedName)
   }
 
   override suspend fun loadSkillIncludingDisabled(skillName: String): Skill? {
-    return baseProvider.loadSkillIncludingDisabled(skillName = skillName)
+    val sanitizedName = SlashSkillMatcher.sanitizeLookupName(skillName)
+    if (sanitizedName.isEmpty()) {
+      return null
+    }
+    return baseProvider.loadSkillIncludingDisabled(skillName = sanitizedName)
   }
 
   companion object {

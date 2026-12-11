@@ -57,7 +57,11 @@ class RunMcpTool(
       if (serverState == null) {
         Log.w(TAG, "MCP server or tool not found for: $toolName")
         logMcpExecution(success = false, errorType = "tool_not_found")
-        return@runBlocking guardMissingEntityWithSkillFallback(name = toolName, type = "Tool")
+        return@runBlocking MissingEntityFallback.resolveError(
+          skillsProvider = skillsProvider,
+          name = toolName,
+          entityType = "Tool",
+        )
       }
 
       val client = serverState.client
@@ -159,21 +163,6 @@ class RunMcpTool(
         return@runBlocking mapOf("error" to (e.message ?: "Unknown error"), "status" to "failed")
       }
     }
-  }
-
-  /**
-   * Guards against missing entities (tools or intents) by checking if they exist as skills. Returns
-   * a failure response with a specific hint to the model to try running it as a skill if it is
-   * found in the allowed skills list. This helps guide the model when it gets confused and tries to
-   * call a skill as a tool or intent.
-   */
-  private suspend fun guardMissingEntityWithSkillFallback(
-    name: String,
-    type: String,
-  ): Map<String, String> {
-    val isSkill = skillsProvider.loadSkill(name) != null
-    val error = if (isSkill) "$type not found. Try to run it as a skill" else "Tool not found"
-    return mapOf("error" to error, "status" to "failed")
   }
 
   private fun logMcpExecution(success: Boolean, errorType: String) {

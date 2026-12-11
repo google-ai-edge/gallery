@@ -34,13 +34,23 @@ fun Skill.getSkillContent(): String {
 
 /** Formats descriptions of selected skills for inclusion in prompt placeholders. */
 fun formatSelectedSkills(skills: List<Skill>): String {
-  return skills.filter { it.selected }.formatAvailableSkills()
+  return SkillPromptFormatter.formatAvailableSkills(skills.filter { it.selected })
 }
 
-/** Formats skill metadata for prompt injection without re-filtering [Skill.selected]. */
-fun List<Skill>.formatAvailableSkills(): String {
-  return joinToString("\n\n") { skill ->
-    "- Skill name: \"${skill.name}\"\n- Description: ${skill.description}"
+/** Formats skill metadata for system prompt placeholders. */
+object SkillPromptFormatter {
+  /**
+   * Formats skill metadata for prompt injection in deterministic case-insensitive name order
+   * without re-filtering [Skill.selected].
+   */
+  fun formatAvailableSkills(skills: List<Skill>): String {
+    return skills
+      .sortedWith(
+        compareBy(String.CASE_INSENSITIVE_ORDER) { skill: Skill -> skill.name }.thenBy { it.name }
+      )
+      .joinToString("\n\n") { skill ->
+        "- Skill name: \"${skill.name}\"\n- Description: ${skill.description}"
+      }
   }
 }
 

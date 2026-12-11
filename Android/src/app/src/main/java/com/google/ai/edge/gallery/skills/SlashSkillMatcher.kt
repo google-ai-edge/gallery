@@ -58,6 +58,41 @@ object SlashSkillMatcher {
       .replace(SEPARATOR_REGEX, "-")
       .trim('-')
 
+  /** Strips any leading `/` or whitespace characters and trailing whitespace from a skill name. */
+  fun sanitizeLookupName(name: String): String =
+    name.trimStart { it == '/' || it.isWhitespace() }.trimEnd()
+
+  /**
+   * Resolves a skill from [skills] by [rawName], accepting leading slashes, surrounding whitespace,
+   * case differences, and separator aliases (`-`, `_`, whitespace).
+   *
+   * Exact trimmed case-insensitive matches are checked across all [skills] before falling back to
+   * [normalizedName] so distinct skills such as `interactive-map` and `interactive_map` never alias
+   * onto each other and an exact match on a disallowed skill never falls through to an allowed
+   * alias.
+   */
+  fun findByLookupName(
+    skills: List<Skill>,
+    rawName: String,
+    isAllowed: (Skill) -> Boolean = { true },
+  ): Skill? {
+    val sanitized = sanitizeLookupName(rawName)
+    if (sanitized.isEmpty()) {
+      return null
+    }
+    val exactMatch = skills.firstOrNull { it.name.trim().equals(sanitized, ignoreCase = true) }
+    if (exactMatch != null) {
+      return exactMatch.takeIf(isAllowed)
+    }
+    val normalizedTarget = normalizedName(sanitized)
+    if (normalizedTarget.isEmpty()) {
+      return null
+    }
+    return skills.firstOrNull { skill ->
+      isAllowed(skill) && normalizedName(skill.name) == normalizedTarget
+    }
+  }
+
   /**
    * Returns the active trailing `/query` token if [input] ends in a whitespace-delimited token
    * starting with one or more `/` characters and containing no additional `/` characters after the

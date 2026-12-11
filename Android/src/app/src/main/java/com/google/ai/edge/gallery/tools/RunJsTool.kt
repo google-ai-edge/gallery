@@ -91,7 +91,10 @@ class RunJsTool(
       val url =
         skill.getJsSkillUrl(scriptName = scriptName)
           ?: run {
-            Log.w(TAG, "Rejected invalid scriptName or unset JS skill URL for skill \"$skillName\"")
+            Log.w(
+              TAG,
+              "Rejected invalid scriptName or unset JS skill URL for skill \"${skill.name}\"",
+            )
             return@runBlocking mapOf(
               "error" to "Invalid script path or JS Skill URL not set properly",
               "status" to "failed",
@@ -205,7 +208,7 @@ class RunJsTool(
               Log.d(TAG, "Webview url: $webviewUrl")
               resultWebviewToShow = webview.copy(url = webviewUrl)
             } else {
-              Log.w(TAG, "Skipped invalid or empty webview URL from skill \"$skillName\"")
+              Log.w(TAG, "Skipped invalid or empty webview URL from skill \"${skill.name}\"")
             }
           }
           Log.d(TAG, "Result: ${resultJson.result}")

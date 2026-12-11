@@ -992,20 +992,23 @@ internal constructor(
 
   @VisibleForTesting
   internal fun resolveSkill(skills: List<Skill>, query: String): Skill? {
-    val trimmedQuery = query.trim()
-    val canonicalQuery = SkillIdentity.canonicalName(trimmedQuery)
+    val sanitizedQuery = SlashSkillMatcher.sanitizeLookupName(query)
+    val canonicalQuery = SkillIdentity.canonicalName(sanitizedQuery)
     if (canonicalQuery.isEmpty()) return null
 
     val candidates = skills.filter { it.canonicalId() == canonicalQuery }
     if (candidates.isEmpty()) return null
-    return candidates.firstOrNull { it.builtIn && it.name == trimmedQuery }
+    return candidates.firstOrNull { it.builtIn && it.name == sanitizedQuery }
       ?: candidates.firstOrNull { it.builtIn }
-      ?: candidates.firstOrNull { it.name == trimmedQuery }
-      ?: candidates.firstOrNull { it.name.equals(trimmedQuery, ignoreCase = true) }
+      ?: candidates.firstOrNull { it.name == sanitizedQuery }
+      ?: candidates.firstOrNull { it.name.equals(sanitizedQuery, ignoreCase = true) }
       ?: candidates.first()
   }
 
-  /** Looks up a skill by canonical ID, matching across case and separators deterministically. */
+  /**
+   * Looks up a skill by canonical ID, matching across leading slashes, case, and separators
+   * deterministically.
+   */
   fun getSkill(name: String): Skill? {
     return resolveSkill(_skills.value, name)
   }
