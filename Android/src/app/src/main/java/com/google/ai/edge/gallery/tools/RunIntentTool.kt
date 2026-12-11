@@ -19,6 +19,7 @@ package com.google.ai.edge.gallery.tools
 import android.content.Context
 import android.util.Log
 import com.google.ai.edge.gallery.intents.IntentAction
+import com.google.ai.edge.gallery.intents.IntentActionResult
 import com.google.ai.edge.gallery.intents.IntentHandler
 import com.google.ai.edge.gallery.skills.SkillsProvider
 import com.google.ai.edge.litertlm.Tool
@@ -108,21 +109,25 @@ class RunIntentTool(private val context: Context, private val skillsProvider: Sk
           )
           return@runBlocking mapOf("status" to "failed", "error" to errorMessage)
         }
-      if (res == "failed" || res.startsWith("failed:")) {
-        turnExecutionContext?.reportProgress(
-          ToolProgressEvent.failed(
-            progressTitle = intentProgressTitle,
-            progressStepTitle = ToolProgressStepTitle.IntentResult,
-            addItemDescription = res,
-            toolCall = toolCall,
+      return@runBlocking when (res) {
+        is IntentActionResult.Success -> {
+          turnExecutionContext?.reportProgress(
+            ToolProgressEvent.completed(progressTitle = intentProgressTitle, toolCall = toolCall)
           )
-        )
-      } else {
-        turnExecutionContext?.reportProgress(
-          ToolProgressEvent.completed(progressTitle = intentProgressTitle, toolCall = toolCall)
-        )
+          mapOf("action" to intent, "parameters" to parameters, "result" to res.result)
+        }
+        is IntentActionResult.Failure -> {
+          turnExecutionContext?.reportProgress(
+            ToolProgressEvent.failed(
+              progressTitle = intentProgressTitle,
+              progressStepTitle = ToolProgressStepTitle.IntentResult,
+              addItemDescription = res.error,
+              toolCall = toolCall,
+            )
+          )
+          mapOf("status" to "failed", "error" to res.error)
+        }
       }
-      return@runBlocking mapOf("action" to intent, "parameters" to parameters, "result" to res)
     }
   }
 }
