@@ -695,11 +695,12 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
       uiState.sections
         .firstOrNull { it.section.target == ModelSelectionTarget.MAIN_MODEL }
         ?.selectedModel
+    val modelsToDownload = selectedModels.filter { needsDownload(it, statuses[it.name]) }
     val request =
       ModelSelectionGateRequest(
         id = nextGateRequestId++,
         memoryCheckModel = mainModel,
-        modelsToDownload = selectedModels.filter { needsDownload(it, statuses[it.name]) },
+        modelsToDownload = modelsToDownload,
       )
     update(
       state.value.copy(
@@ -900,7 +901,11 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
    * or the selected models don't fit in the free storage.
    */
   fun dismissDownloadError() {
-    update(state.value.copy(downloadErrorMessage = null))
+    update(
+      state.value.copy(
+        downloadErrorMessage = null,
+      )
+    )
   }
 
   /** Dismisses the error popup of a model that wasn't ready and runs Try it again. */

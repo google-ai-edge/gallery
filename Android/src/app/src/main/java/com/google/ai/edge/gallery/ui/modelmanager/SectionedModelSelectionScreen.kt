@@ -371,7 +371,9 @@ fun SectionedModelSelectionContent(
                   supportedLanguages = candidate.supportedLanguages,
                   modifier = itemModifier,
                   isMemoryLow = candidate.isMemoryLow,
-                  onMemoryLowClick = { showMemoryNotAvailableDialog = true },
+                  onMemoryLowClick = {
+                    showMemoryNotAvailableDialog = true
+                  },
                   modelManagerViewModel = modelManagerViewModel,
                 )
               }
