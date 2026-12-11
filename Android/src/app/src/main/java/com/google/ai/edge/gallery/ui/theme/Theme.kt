@@ -337,8 +337,7 @@ fun StatusBarColorController(useDarkTheme: Boolean) {
   if (currentWindow != null) {
     SideEffect {
       WindowCompat.setDecorFitsSystemWindows(currentWindow, false)
-      val controller = WindowCompat.getInsetsController(currentWindow, view)
-      controller.isAppearanceLightStatusBars = !useDarkTheme // Set to true for light icons
+      SystemBars.applySystemBarsAppearance(window = currentWindow, useDarkTheme = useDarkTheme)
     }
   }
 }
