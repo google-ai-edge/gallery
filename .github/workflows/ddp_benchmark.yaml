@@ -1,0 +1,389 @@
+name: DDP benchmark
+
+# Runs Gallery's LLM benchmark (LlmBenchmarkTest) on real phones in Developer Device Platform
+# (DDP) Device Run and writes one table per run. Manual only.
+#
+# Needs an environment "ddp" with required reviewers and, in it, the secrets DDP_PROJECT,
+# DDP_BUCKET, DDP_WIF_PROVIDER and DDP_SERVICE_ACCOUNT (Workload Identity Federation, no keys).
+#
+#   quick      Pixel 8 and Galaxy S24, the model's first accelerator. For a PR.
+#   new-model  three phones with exactly the model's minDeviceMemoryInGb. For a new model.
+#   release    14 phones, every accelerator the model lists. Before a release.
+#
+# Code under test never runs where cloud credentials are:
+#   build  checks out the requested ref (for example a PR) and builds the APKs. No cloud access.
+#   run    uses only this workflow's code, gets the APKs as an artifact, waits for approval in the
+#          "ddp" environment, and runs them on phones. Only this job can sign in to Google Cloud.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or refs/pull/<number>/head to build"
+        default: main
+      tier:
+        description: "quick: 2 phones; new-model: 3 phones with the model's minimum RAM; release: 14 phones"
+        type: choice
+        options: [quick, new-model, release]
+        default: quick
+      model:
+        description: "Model name from the model allowlist"
+        default: Gemma3-1B-IT
+
+permissions: {}
+
+# One run at a time, so a new run never cancels one that is already paying. GitHub keeps only one
+# waiting run: dispatching another while one waits cancels the waiting one.
+concurrency:
+  group: ddp-benchmark
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ./Android/src
+    steps:
+      - name: Check out the code to test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Android SDK Platform 37.1
+        run: echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1"
+      - name: Build the app and the test
+        run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build
+          retention-days: 7  # the run job may wait days for approval
+          path: |
+            Android/src/app/build/outputs/apk/debug/app-debug.apk
+            Android/src/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            Android/src/app/build.gradle.kts
+            model_allowlists/
+
+  run:
+    name: Run on phones
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ddp
+    timeout-minutes: ${{ inputs.tier == 'release' && 90 || 60 }}
+    permissions:
+      contents: read
+      id-token: write # Workload Identity Federation: no keys
+    defaults:
+      run:
+        shell: bash # adds -o pipefail
+    env:
+      DDP_PROJECT: ${{ secrets.DDP_PROJECT }}
+      DDP_BUCKET: ${{ secrets.DDP_BUCKET }}
+      RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
+      BUILD: build/Android/src/app/build/outputs/apk
+    steps:
+      - name: Get the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build
+          path: build
+      - name: Pick model and phones
+        id: pick
+        env:
+          TIER: ${{ inputs.tier }}
+          MODEL: ${{ inputs.model }}
+          ALLOWLISTS: build/model_allowlists
+          GRADLE: build/Android/src/app/build.gradle.kts
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          # The name goes into gcloud test options and GITHUB_OUTPUT.
+          [[ $MODEL =~ ^[A-Za-z0-9._-]+$ ]] || fail "Model name '$MODEL' may only contain letters, digits, . _ -"
+
+          # The allowlist the built app reads, else the newest numbered one.
+          version=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([0-9.]+)".*/\1/p' "$GRADLE" | sed -n 1p || true)
+          [[ -n $version ]] || fail "No versionName in $GRADLE"
+          allowlist=$ALLOWLISTS/${version//./_}.json
+          if [[ ! -f $allowlist ]]; then
+            newest=$(for f in "$ALLOWLISTS"/1_0_*.json; do basename "$f"; done |
+              grep -E '^1_0_[0-9]+\.json$' | sort -t_ -k3 -n | sed -n '$p' || true)
+            [[ -n $newest ]] || fail "No model allowlist in $ALLOWLISTS"
+            echo "::warning::$(basename "$allowlist") not found, using the newest allowlist $newest"
+            allowlist=$ALLOWLISTS/$newest
+          fi
+          # Some allowlists have trailing commas, which jq rejects.
+          models=$(jq -c '.models // []' "$allowlist" 2>/dev/null) ||
+            models=$(tr '\n' '\r' < "$allowlist" | sed -E 's/,([[:space:]]*[]}])/\1/g' | tr '\r' '\n' | jq -c '.models // []')
+
+          # Language models only: the test runs LiteRT-LM.
+          llms=$(jq -c '[.[] | select([.taskTypes[]? | select(IN("llm_chat", "llm_prompt_lab",
+            "llm_ask_image", "llm_ask_audio", "llm_mobile_actions", "llm_tiny_garden"))] | length > 0)]' <<< "$models")
+          model=$(jq -c --arg name "$MODEL" 'map(select(.name == $name)) | first // empty' <<< "$llms")
+          [[ -n $model ]] || fail "No language model named '$MODEL' in $(basename "$allowlist"): $(jq -r 'map(.name // "?") | join(", ")' <<< "$llms")"
+          model_file=$(jq -r '.modelFile // ""' <<< "$model")
+          [[ $model_file =~ ^[A-Za-z0-9._-]+\.litertlm$ ]] || fail "Unexpected modelFile '$model_file'"
+          min_ram=$(jq -r '.minDeviceMemoryInGb | if type == "number" and . == floor then floor else "" end' <<< "$model")
+          [[ -n $min_ram ]] || fail "$MODEL has no minDeviceMemoryInGb"
+          read -ra accelerators <<< "$(jq -r '(.defaultConfig.accelerators // "") | split(",")
+            | map(gsub("^\\s+|\\s+$"; "") | select(. == "cpu" or . == "gpu")) | join(" ")' <<< "$model")"
+          (( ${#accelerators[@]} )) || fail "$MODEL lists no cpu or gpu accelerator"
+
+          case $TIER in
+            quick)
+              (( min_ram <= 8 )) || fail "$MODEL needs $min_ram GB; the quick phones have 8 GB"
+              devices=(shiba-35 e1q-34)
+              min_ram_arg=$min_ram
+              accelerators=("${accelerators[0]}") ;;
+            new-model)
+              # Phones with exactly the model's minimum RAM, on three chips. The app's RAM check is
+              # off: running on the weakest phone the model allows is the question. Pixel 7 is not
+              # in 8 GB: below Android 14 the app counts its RAM as 7.25 GB and refuses 8 GB models.
+              case $min_ram in
+                6) devices=(xq-dc54-34 a35x-34 a25x-34) ;;  # Xperia 10 V, Galaxy A35, Galaxy A25
+                8) devices=(shiba-35 e1q-34 dubai-34) ;;    # Pixel 8, Galaxy S24, Moto Edge 30
+                12) devices=(tokay-35 pa1q-36 xq-dq72-34) ;;  # Pixel 9, Galaxy S25, Xperia 1 V
+                *) fail "No phones with exactly $min_ram GB; tiers: 6, 8, 12" ;;
+              esac
+              min_ram_arg=0
+              accelerators=("${accelerators[0]}") ;;
+            release)
+              # Phone:RAM as the app counts it, measured on Device Run on 2026-11-20 (the device
+              # catalogue has none). Below Android 14 the app counts an 8 GB phone as 7.25 GB, so
+              # those are 7. Phones with less RAM than the model needs are left out.
+              release=(
+                oriole-32:7      # Pixel 6, Tensor, 8 GB
+                panther-33:7     # Pixel 7, Tensor G2, 8 GB
+                akita-34:8       # Pixel 8a, Tensor G3
+                shiba-35:8       # Pixel 8, Tensor G3
+                tokay-35:12      # Pixel 9, Tensor G4
+                komodo-35:16     # Pixel 9 Pro XL, Tensor G4
+                frankel-36:12    # Pixel 10, Tensor G5
+                b0q-33:7         # Galaxy S22 Ultra, Snapdragon 8 Gen 1, 8 GB
+                e1q-34:8         # Galaxy S24, Snapdragon 8 Gen 3
+                pa1q-36:12       # Galaxy S25, Snapdragon 8 Elite
+                xq-dq72-34:12    # Xperia 1 V, Snapdragon 8 Gen 2
+                xq-dc54-34:6     # Xperia 10 V, Snapdragon 695
+                dubai-34:8       # Moto Edge 30, Snapdragon 778G+
+                a35x-34:6        # Galaxy A35, Exynos 1380
+              )
+              devices=()
+              for entry in "${release[@]}"; do
+                if (( ${entry#*:} >= min_ram )); then devices+=("${entry%:*}"); fi
+              done
+              min_ram_arg=$min_ram ;;
+            *) fail "Unknown tier '$TIER'" ;;
+          esac
+          (( ${#devices[@]} )) || fail "No phone in the $TIER tier has the $min_ram GB $MODEL needs"
+
+          expect=()
+          for phone in "${devices[@]}"; do
+            for accelerator in "${accelerators[@]}"; do expect+=("$phone:$accelerator"); done
+          done
+          {
+            echo "model_name=$MODEL"
+            echo "model_file=$model_file"
+            echo "min_ram=$min_ram_arg"
+            # '+' because ',' separates the options of gcloud's --additional-test-options.
+            echo "accelerators=$(IFS=+; echo "${accelerators[*]}")"
+            echo "devices=$(IFS=,; echo "${devices[*]}")"
+            echo "expect=$(IFS=,; echo "${expect[*]}")"
+          } >> "$GITHUB_OUTPUT"
+          printf -v phones '%s, ' "${devices[@]}"
+          echo "Allowlist $(basename "$allowlist"), model $MODEL ($min_ram GB)," \
+            "$(IFS=,; echo "${accelerators[*]}") on ${#devices[@]} phones: ${phones%, }" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Sign in to Google Cloud
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ secrets.DDP_WIF_PROVIDER }}
+          service_account: ${{ secrets.DDP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          install_components: beta
+      - name: Check phones and model
+        env:
+          DEVICES: ${{ steps.pick.outputs.devices }}
+          MODEL_FILE: ${{ steps.pick.outputs.model_file }}
+        run: |
+          for device in ${DEVICES//,/ }; do
+            gcloud beta device-run devices describe "$device" --project="$DDP_PROJECT" --format="value(name)" >/dev/null
+          done
+          gcloud storage ls "gs://$DDP_BUCKET/models/$MODEL_FILE"
+      - name: Upload APKs
+        run: |
+          gcloud storage cp "$BUILD/debug/app-debug.apk" "$BUILD/androidTest/debug/app-debug-androidTest.apk" \
+            "gs://$DDP_BUCKET/ci/$RUN_ID/"
+      - name: Run on phones
+        timeout-minutes: ${{ inputs.tier == 'release' && 75 || 45 }}
+        env:
+          DEVICES: ${{ steps.pick.outputs.devices }}
+          ACCELERATORS: ${{ steps.pick.outputs.accelerators }}
+          MODEL_NAME: ${{ steps.pick.outputs.model_name }}
+          MODEL_FILE: ${{ steps.pick.outputs.model_file }}
+          MIN_RAM: ${{ steps.pick.outputs.min_ram }}
+        run: |
+          # Device Run takes at most 10 phones per session.
+          IFS=, read -ra phones <<< "$DEVICES"
+          for ((i = 0; i < ${#phones[@]}; i += 10)); do
+            chunk=$(IFS=,; echo "${phones[*]:i:10}")
+            gcloud beta device-run sessions submit instrumentation --async \
+              --project="$DDP_PROJECT" --bucket-name="$DDP_BUCKET" --device="$chunk" \
+              --target-app="gs://$DDP_BUCKET/ci/$RUN_ID/app-debug.apk" \
+              --test="gs://$DDP_BUCKET/ci/$RUN_ID/app-debug-androidTest.apk" \
+              --test-targets=class=com.google.ai.edge.gallery.ddp.LlmBenchmarkTest \
+              --other-files-to-push="gs://$DDP_BUCKET/models/$MODEL_FILE=/data/local/tmp/model.litertlm" \
+              --additional-test-options="modelPath=/data/local/tmp/model.litertlm,modelName=$MODEL_NAME,accelerators=$ACCELERATORS,prefillTokens=256,decodeTokens=256,runs=3,minRamGb=$MIN_RAM" \
+              --paths-to-pull=/sdcard/Android/data/com.google.aiedge.gallery/files/ddp-bench \
+              --instrumentation-timeout=20m --video=on-failure 2>&1 | tee submit.log
+            session=$(grep -o 'session-[0-9a-f-]\{36\}' submit.log | head -1 || true)
+            [[ -n $session ]] || { echo "::error::No session id in the submit output"; exit 1; }
+            echo "$session" >> sessions.txt  # right away, so "Cancel sessions" can find it
+          done
+          # Device Run's own result is only logged: the summary below decides pass or fail.
+          all_finished=true
+          while read -r session; do
+            gcloud beta device-run sessions wait "$session" --project="$DDP_PROJECT" </dev/null 2>&1 | tail -n 20 || {
+              echo "::warning::Waiting for $session failed; its phones will show as missing"
+              all_finished=false
+            }
+          done < sessions.txt
+          # Only the reports and JUnit results; logcat and videos stay in the bucket.
+          while read -r session; do
+            gcloud storage rsync -r --exclude='^(?!.*(junit\.xml|_benchmark\.json)$)' \
+              "gs://$DDP_BUCKET/automation/sessions/$session" "results/$session" </dev/null ||
+              echo "::warning::No results for $session; its phones will show as missing"
+          done < sessions.txt
+          # Nothing left to cancel only if every wait saw its session end; otherwise the red
+          # summary makes "Cancel sessions" cancel them.
+          if [[ $all_finished == true ]]; then touch sessions-finished; fi
+      - name: Summary
+        env:
+          EXPECT: ${{ steps.pick.outputs.expect }}
+        run: |
+          # The newest report of each Device Run job, with its JUnit verdict. Reports come from the
+          # phones: they are size-capped, parsed only by jq, and every value is escaped below.
+          max_bytes=262144
+          size() { wc -c < "$1" | tr -d ' '; }
+          mkdir -p results
+          find results -mindepth 2 -maxdepth 2 -type d -name 'job-*' | sort | while IFS= read -r job; do
+            report=
+            # Newest execution first; a rerun without a report keeps the older one.
+            while IFS= read -r execution; do
+              [[ -d $execution/artifacts ]] || continue
+              report=$(find "$execution/artifacts" -path '*/ddp-bench/*_benchmark.json' | sort | sed -n 1p)
+              if [[ -n $report ]]; then break; fi
+            done < <(find "$job" -mindepth 1 -maxdepth 1 -type d -name 'execution-*' | sort -r)
+            if [[ -z $report ]]; then continue; fi
+            junit_failed=true
+            if [[ -f $job/junit.xml && $(size "$job/junit.xml") -le $max_bytes ]] &&
+              ! grep -qE '(failures|errors)="[1-9]' "$job/junit.xml"; then
+              junit_failed=false
+            fi
+            if [[ ! -L $report && $(size "$report") -le $max_bytes ]] &&
+              object=$(jq -cs 'if length == 1 and (.[0] | type) == "object" then .[0] else error("not one object") end' "$report" 2> /dev/null); then
+              jq -c --arg job "${job##*/}" --argjson junitFailed "$junit_failed" '{$job, $junitFailed, report: .}' <<< "$object"
+            else
+              jq -nc --arg job "${job##*/}" '{$job, report: null}'
+            fi
+          done > reports.jsonl
+
+          # One row per expected phone and accelerator. Red if any row failed or has no report, if a
+          # phone nobody asked for reported, or if nothing passed. Skipped rows are neutral.
+          summary=$(jq -s --arg expect "$EXPECT" '
+            def present: select(. != null and . != false and . != "");
+            def cell:  # text from a phone, safe in one Markdown table cell
+              tostring | gsub("[[:cntrl:]]+"; " ") | sub("^\\s+"; "") | sub("\\s+$"; "")
+              | if length > 60 then .[:59] + "…" else . end
+              | gsub("://"; ":​//") | gsub("@"; "@​") | gsub("(?<w>www)\\."; "\(.w)\u200b."; "i")
+              | gsub("(?<c>[\\\\|`*_\\[\\]()<>!#~])"; "\\\(.c)");
+            def num($digits):
+              if type == "number" and (isnan | not) then
+                (. * pow(10; $digits) | round) as $n
+                | if $digits == 0 then $n | tostring
+                  else ($n | fabs | tostring) as $s
+                    | (if ($s | length) <= $digits then "0" * ($digits + 1 - ($s | length)) + $s else $s end) as $p
+                    | (($p | length) - $digits) as $point
+                    | (if $n < 0 then "-" else "" end) + $p[:$point] + "." + $p[$point:]
+                  end
+              else "–" end;
+            def scaled($scale): if type == "number" then . / $scale else null end;
+            def series($key; $digits; $spread; $scale):
+              .[$key] as $v
+              | if ($v | type) != "object" then "–"
+                else ($v.median | scaled($scale) | num($digits)) as $text
+                  | if $spread and $text != "–"
+                    then "\($text) (\($v.min | scaled($scale) | num($digits))–\($v.max | scaled($scale) | num($digits)))"
+                    else $text end
+                end;
+
+            ($expect | split(",") | map(select(. != "") | split(":") | {id: .[0], acc: .[1]})) as $expect
+            | [.[] | select(.report == null) | "\(.job | cell): unreadable report"] as $unreadable
+            | (reduce (.[] | select(.report != null)) as $j ({};
+                .[($j.report.device.ddpId? // "unknown (\($j.job))") | tostring] = ($j.report + {_junitFailed: $j.junitFailed}))) as $by
+            | [$expect[] as $e
+                | $by[$e.id] as $r
+                | ($r.device | if type == "object" then . else {} end) as $device
+                | (if $r == null then {status: "no report", result: {}}
+                   elif $r.status == "skipped" then {status: "skipped: \($r.reason // "" | cell)", result: {}}
+                   else
+                     (first(($r.results | if type == "array" then .[] else empty end)
+                       | objects | select(.accelerator == $e.acc)) // {}) as $result
+                     # One JUnit test covers all accelerators, so JUnit can only overrule a report
+                     # that says everything passed; a GPU failure must not mark the CPU row.
+                     | ($r.status == "passed" and $r._junitFailed) as $junitOverrules
+                     | if $result.status == "passed" and ($junitOverrules | not) then {status: "passed", $result}
+                       elif $result.status == "passed" then {status: "failed: test failed after the benchmark", $result}
+                       else {status: "failed: \(first($result.reason, $r.reason | present) // "no result" | cell)", $result}
+                       end
+                   end) as $row
+                | $row.result as $result
+                | ($result.backend | if type == "object" then . else {} end) as $backend
+                | {status: $row.status, line: ("| \($e.id | cell) \($device.manufacturer // "" | cell) \($device.model // "" | cell)"
+                    + " | \($device.socModel // "" | cell) | \($e.acc | cell) | \(first($backend.kind | present) // "–" | cell)"
+                    + " | \($row.status) | \($result.coldInitMs | scaled(1000) | num(1))"
+                    + " | \($result | series("warmInitMs"; 1; false; 1000)) | \($result | series("timeToFirstTokenSec"; 2; false; 1))"
+                    + " | \($result | series("prefillTokensPerSec"; 0; false; 1)) | \($result | series("decodeTokensPerSec"; 1; true; 1))"
+                    + " | \($r.peakRssMb | num(0)) | \($result.thermalStart // "–" | cell)→\($result.thermalEnd // "–" | cell) |")}
+              ] as $rows
+            | ($rows | map(select(.status == "passed")) | length) as $passed
+            | ($rows | map(select(.status != "passed" and (.status | startswith("skipped") | not))) | length) as $failed
+            | [$by | keys[] | select(IN($expect[].id) | not) | "unexpected report from \(cell)"] as $unexpected
+            | ($unreadable + $unexpected) as $problems
+            | {
+                ok: ($failed == 0 and ($problems | length) == 0 and $passed > 0),
+                table: ([
+                  "| Phone | SoC | Acc | Backend | Status | Cold init s | Warm init s | TTFT s | Prefill tok/s | Decode tok/s | Peak RSS MB | Thermal |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|"
+                ] + ($rows | map(.line)) + [
+                  "",
+                  "\($passed)/\($expect | length) passed. Median of the runs; decode shows (min–max).",
+                  "Warm init: kernel cache already built. Peak RSS: CPU side, GPU memory not counted."
+                ] + ($problems | map("- " + .)) + (if $passed == 0 then ["- nothing passed"] else [] end)
+                | join("\n"))
+              }' reports.jsonl)
+          jq -r .table <<< "$summary" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e .ok <<< "$summary" > /dev/null  # the run is red unless the table is green
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ddp-reports
+          path: results/
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Cancel sessions
+        if: cancelled() || failure()
+        run: |
+          [[ -f sessions.txt && ! -f sessions-finished ]] || exit 0
+          failed=0
+          while read -r session; do
+            gcloud beta device-run sessions cancel "$session" --project="$DDP_PROJECT" </dev/null \
+              || { echo "::error::Could not cancel $session"; failed=1; }
+          done < sessions.txt
+          exit $failed
