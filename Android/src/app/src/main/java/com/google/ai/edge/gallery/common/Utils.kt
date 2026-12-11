@@ -56,6 +56,7 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
@@ -67,7 +68,71 @@ import kotlinx.serialization.json.jsonObject
 
 private const val TAG = "AGUtils"
 
-const val LOCAL_URL_BASE = "https://appassets.androidplatform.net"
+const val LOCAL_URL_HOST = "appassets.androidplatform.net"
+const val LOCAL_URL_BASE = "https://$LOCAL_URL_HOST"
+const val IMPORTED_SKILLS_HOST_SUFFIX = ".skills.$LOCAL_URL_HOST"
+private const val DEFAULT_HTTPS_PORT = 443
+
+/**
+ * Extracts a normalized `https://host` (or `https://host:port` for non-default ports) origin from
+ * [url], or returns `null` if [url] is null, malformed, does not use the `https` scheme, or
+ * contains a backslash, control character, or user-info component.
+ *
+ * Backslashes and user info are rejected because `android.net.Uri` and Chromium parse them
+ * differently (Chromium treats `\` as `/` in `https:` URLs), so the host parsed here could
+ * otherwise differ from the host the WebView actually connects to.
+ */
+fun extractHttpsOrigin(url: String?): String? {
+  if (url.isNullOrEmpty() || url.any { ch -> ch == '\\' || ch.code < 0x20 || ch.code == 0x7F }) {
+    return null
+  }
+  val uri = url.toUri()
+  val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+  if (scheme != "https" || uri.userInfo != null) return null
+  val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+  return if (uri.port != -1 && uri.port != DEFAULT_HTTPS_PORT) {
+    "$scheme://$host:${uri.port}"
+  } else {
+    "$scheme://$host"
+  }
+}
+
+/** Returns `true` if [host] is [LOCAL_URL_HOST] or any subdomain of it. */
+fun isLocalAppAssetHost(host: String?): Boolean {
+  val normalizedHost = host?.lowercase(Locale.ROOT) ?: return false
+  return normalizedHost == LOCAL_URL_HOST || normalizedHost.endsWith(".$LOCAL_URL_HOST")
+}
+
+/**
+ * Returns the deterministic isolated hostname for a locally imported skill directory
+ * [skillDirName].
+ */
+fun getImportedSkillHost(skillDirName: String): String {
+  val digest = MessageDigest.getInstance("SHA-256")
+  val hashBytes = digest.digest(skillDirName.toByteArray(Charsets.UTF_8))
+  val hexPrefix = hashBytes.take(16).joinToString("") { "%02x".format(Locale.ROOT, it) }
+  return "skill-$hexPrefix$IMPORTED_SKILLS_HOST_SUFFIX"
+}
+
+/**
+ * Returns the origin (`https://...`) used to serve local skill files for [importDirName], or `null`
+ * if [importDirName] is invalid.
+ *
+ * Built-in APK asset skills (`assets/...`) are served on [LOCAL_URL_BASE]. Locally imported or
+ * user-created skills (`skills/<dirName>`) are each assigned a deterministic per-skill subdomain
+ * origin under [IMPORTED_SKILLS_HOST_SUFFIX] so they cannot share Web Storage (`localStorage`,
+ * `IndexedDB`, etc.) with built-in skills or with each other.
+ */
+fun getLocalSkillUrlBase(importDirName: String): String? {
+  if (importDirName.startsWith("assets/")) {
+    return LOCAL_URL_BASE
+  }
+  val skillDirName = importDirName.removePrefix("skills/").substringBefore("/")
+  if (skillDirName.isEmpty() || skillDirName == "." || skillDirName == "..") {
+    return null
+  }
+  return "https://${getImportedSkillHost(skillDirName)}"
+}
 
 /**
  * Parser for [convertStringToJsonObject].

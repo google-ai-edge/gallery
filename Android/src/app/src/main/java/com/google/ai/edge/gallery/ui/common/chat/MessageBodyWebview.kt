@@ -61,7 +61,7 @@ fun MessageBodyWebview(message: ChatMessageWebView, modifier: Modifier = Modifie
   var showBottomSheet by remember { mutableStateOf(false) }
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   val scope = rememberCoroutineScope()
-  val allowPermission = !message.iframe && WebViewUrlPolicy.isTrustedBuiltInAssetUrl(message.url)
+  val allowPermission = !message.iframe && WebViewUrlPolicy.isMediaPermissionAllowedUrl(message.url)
 
   Column(modifier = modifier) {
     GalleryWebView(

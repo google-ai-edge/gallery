@@ -18,7 +18,9 @@ package com.google.ai.edge.gallery.skills
 
 import android.net.Uri
 import android.util.Log
-import com.google.ai.edge.gallery.common.LOCAL_URL_BASE
+import com.google.ai.edge.gallery.common.extractHttpsOrigin
+import com.google.ai.edge.gallery.common.getLocalSkillUrlBase
+import com.google.ai.edge.gallery.common.isLocalAppAssetHost
 import com.google.ai.edge.gallery.proto.Skill
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
@@ -61,9 +63,9 @@ object SkillPromptFormatter {
  * Rejects empty/blank paths, absolute paths, dot segments (`.` / `..`), backslashes, URL query,
  * fragment, or scheme delimiters (`?`, `#`, `:`), control characters, and percent-encoded
  * equivalents (including multi-encoded payloads) without issuing blocking filesystem I/O. Returns a
- * `/`-separated URL-encoded relative path, or `null` if invalid.
+ * `/`-separated decoded relative path, or `null` if invalid.
  */
-private fun sanitizeRelativeSkillPath(rawPath: String): String? {
+private fun normalizeRelativeSkillPath(rawPath: String): String? {
   val trimmed = rawPath.trim()
   if (trimmed.isEmpty()) return null
 
@@ -81,7 +83,15 @@ private fun sanitizeRelativeSkillPath(rawPath: String): String? {
     current = decodePercentStrict(current) ?: return null
   }
 
-  return current.split('/').joinToString("/") { segment -> Uri.encode(segment) }
+  return current
+}
+
+private fun encodeRelativeSkillPath(normalizedPath: String): String {
+  return normalizedPath.split('/').joinToString("/") { segment -> Uri.encode(segment) }
+}
+
+private fun sanitizeRelativeSkillPath(rawPath: String): String? {
+  return normalizeRelativeSkillPath(rawPath)?.let(::encodeRelativeSkillPath)
 }
 
 private fun hasSafeRelativePathStructure(path: String): Boolean {
@@ -122,8 +132,10 @@ private fun decodePercentStrict(input: String): String? {
 
 private fun Skill.resolveBaseUrl(): String? {
   if (importDirName.isNotEmpty()) {
-    val safeImportDir = sanitizeRelativeSkillPath(importDirName) ?: return null
-    return "$LOCAL_URL_BASE/$safeImportDir"
+    val normalizedImportDir = normalizeRelativeSkillPath(importDirName) ?: return null
+    val localUrlBase = getLocalSkillUrlBase(normalizedImportDir) ?: return null
+    val encodedImportDir = encodeRelativeSkillPath(normalizedImportDir)
+    return "$localUrlBase/$encodedImportDir"
   }
   if (skillUrl.isNotEmpty()) {
     return skillUrl.trimEnd('/')
@@ -151,18 +163,25 @@ fun Skill.getJsSkillWebviewUrl(url: String): String {
       Log.w(TAG, "Rejected webview URL with backslash or control character for skill \"$name\"")
       return ""
     }
-    val localHost = Uri.parse(LOCAL_URL_BASE).host
     val parsedUri = Uri.parse(trimmedUrl)
     if (parsedUri.userInfo != null || parsedUri.host.isNullOrEmpty()) {
       Log.w(TAG, "Rejected malformed or user-info webview URL for skill \"$name\"")
       return ""
     }
-    if (parsedUri.host?.equals(localHost, ignoreCase = true) == true) {
-      val safeImportDir =
-        if (importDirName.isNotEmpty()) sanitizeRelativeSkillPath(importDirName) else null
+    if (isLocalAppAssetHost(parsedUri.host)) {
+      val normalizedImportDir =
+        if (importDirName.isNotEmpty()) normalizeRelativeSkillPath(importDirName) else null
+      val expectedOrigin = normalizedImportDir?.let { getLocalSkillUrlBase(it) }
+      val actualOrigin = extractHttpsOrigin(trimmedUrl)
       val decodedPath = parsedUri.path?.removePrefix("/") ?: ""
-      val safePath = sanitizeRelativeSkillPath(decodedPath)
-      if (safeImportDir == null || safePath == null || !safePath.startsWith("$safeImportDir/")) {
+      val normalizedPath = normalizeRelativeSkillPath(decodedPath)
+      if (
+        normalizedImportDir == null ||
+          expectedOrigin == null ||
+          actualOrigin != expectedOrigin ||
+          normalizedPath == null ||
+          !normalizedPath.startsWith("$normalizedImportDir/")
+      ) {
         Log.w(TAG, "Rejected cross-skill local webview URL for skill \"$name\"")
         return ""
       }

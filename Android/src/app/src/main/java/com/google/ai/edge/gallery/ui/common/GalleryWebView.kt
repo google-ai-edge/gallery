@@ -41,16 +41,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
 import androidx.webkit.WebViewAssetLoader
+import com.google.ai.edge.gallery.common.IMPORTED_SKILLS_HOST_SUFFIX
 import com.google.ai.edge.gallery.common.LOCAL_URL_BASE
+import com.google.ai.edge.gallery.common.LOCAL_URL_HOST
+import com.google.ai.edge.gallery.common.extractHttpsOrigin as extractCommonHttpsOrigin
+import com.google.ai.edge.gallery.common.getImportedSkillHost
+import com.google.ai.edge.gallery.common.isLocalAppAssetHost
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "AGGalleryWebView"
 private const val ASSETS_PATH_PREFIX = "/assets/"
 private const val SKILLS_PATH_PREFIX = "/skills/"
 private const val SKILLS_DIR_NAME = "skills"
-private const val DEFAULT_HTTPS_PORT = 443
 
 private fun isAllowedWebScheme(uri: Uri?): Boolean {
   val scheme = uri?.scheme?.lowercase()
@@ -59,30 +64,29 @@ private fun isAllowedWebScheme(uri: Uri?): Boolean {
 
 /** URL validation rules shared by the Gallery skill WebViews. */
 object WebViewUrlPolicy {
+  private val ALLOWED_MEDIA_RESOURCES_BY_BUILT_IN_ASSET_PATH =
+    mapOf(
+      "/assets/skills/text-spinner/assets/webview.html" to
+        setOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+    )
+
   /**
    * Extracts a normalized `https://host` (or `https://host:port` for non-default ports) origin from
    * [url], or returns `null` if [url] is null, malformed, does not use the `https` scheme, or
-   * contains a backslash or user-info component.
-   *
-   * Backslashes and user info are rejected because `android.net.Uri` and Chromium parse them
-   * differently (Chromium treats `\` as `/` in `https:` URLs), so the host parsed here could
-   * otherwise differ from the host the WebView actually connects to.
+   * contains a backslash, control character, or user-info component.
    */
-  fun extractHttpsOrigin(url: String?): String? {
-    if (url.isNullOrEmpty() || '\\' in url) return null
-    val uri = url.toUri()
-    val scheme = uri.scheme?.lowercase() ?: return null
-    if (scheme != "https" || uri.userInfo != null) return null
-    val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
-    return if (uri.port != -1 && uri.port != DEFAULT_HTTPS_PORT) {
-      "$scheme://$host:${uri.port}"
-    } else {
-      "$scheme://$host"
-    }
-  }
+  fun extractHttpsOrigin(url: String?): String? = extractCommonHttpsOrigin(url)
 
   internal fun isTrustedLocalAssetOrigin(uri: Uri?): Boolean {
     return extractHttpsOrigin(uri?.toString()) == LOCAL_URL_BASE
+  }
+
+  /** Returns `true` if [uri] targets the local app-assets domain or any subdomain of it. */
+  fun isLocalAppAssetDomain(uri: Uri?): Boolean = isLocalAppAssetHost(uri?.host)
+
+  /** Returns the deterministic isolated origin for a locally imported skill directory. */
+  fun getImportedSkillOrigin(skillDirName: String): String {
+    return "https://${getImportedSkillHost(skillDirName)}"
   }
 
   /**
@@ -101,6 +105,21 @@ object WebViewUrlPolicy {
     }
     if ('\\' in decodedPath) return false
     return decodedPath.split('/').none { it == "." || it == ".." }
+  }
+
+  /**
+   * Returns the set of [PermissionRequest] media resources allowed for [url], restricting media
+   * permissions strictly to allowlisted built-in skill asset pages that require them.
+   */
+  fun allowedMediaResourcesForUrl(url: String?): Set<String> {
+    if (url == null || !isTrustedBuiltInAssetUrl(url)) return emptySet()
+    val path = url.toUri().path ?: return emptySet()
+    return ALLOWED_MEDIA_RESOURCES_BY_BUILT_IN_ASSET_PATH[path].orEmpty()
+  }
+
+  /** Returns `true` if [url] is allowlisted to request WebView camera or microphone permissions. */
+  fun isMediaPermissionAllowedUrl(url: String?): Boolean {
+    return allowedMediaResourcesForUrl(url).isNotEmpty()
   }
 }
 
@@ -155,39 +174,75 @@ private fun createNotFoundResponse(): WebResourceResponse {
 open class BaseGalleryWebViewClient(private val context: Context) : WebViewClient() {
   private val skillsRootDir = File(context.filesDir, SKILLS_DIR_NAME)
 
-  private val localFileAssetsLoader =
+  private val builtInAssetsLoader =
     WebViewAssetLoader.Builder()
       .addPathHandler(ASSETS_PATH_PREFIX, WebViewAssetLoader.AssetsPathHandler(context))
-      .addPathHandler(
-        SKILLS_PATH_PREFIX,
-        WebViewAssetLoader.InternalStoragePathHandler(context, skillsRootDir),
-      )
       .build()
+
+  private val importedSkillPathHandler =
+    WebViewAssetLoader.InternalStoragePathHandler(context, skillsRootDir)
+
+  private val importedSkillAssetLoaders = ConcurrentHashMap<String, WebViewAssetLoader>()
+
+  private fun getImportedSkillAssetLoader(host: String): WebViewAssetLoader {
+    return importedSkillAssetLoaders.getOrPut(host) {
+      WebViewAssetLoader.Builder()
+        .setDomain(host)
+        .addPathHandler(SKILLS_PATH_PREFIX, importedSkillPathHandler)
+        .build()
+    }
+  }
 
   override fun shouldInterceptRequest(
     view: WebView?,
     request: WebResourceRequest?,
   ): WebResourceResponse? {
     val url = request?.url ?: return super.shouldInterceptRequest(view, request)
-    if (WebViewUrlPolicy.isTrustedLocalAssetOrigin(url)) {
+    val origin = WebViewUrlPolicy.extractHttpsOrigin(url.toString())
+    if (origin == LOCAL_URL_BASE) {
       val rawPath = url.path ?: return createNotFoundResponse()
-      return when {
-        rawPath.startsWith(ASSETS_PATH_PREFIX) ->
-          localFileAssetsLoader.shouldInterceptRequest(url) ?: createNotFoundResponse()
-        rawPath.startsWith(SKILLS_PATH_PREFIX) -> {
-          val relativePath = rawPath.removePrefix(SKILLS_PATH_PREFIX)
-          if (relativePath.isEmpty() || !isValidSkillFile(relativePath)) {
-            createNotFoundResponse()
-          } else {
-            localFileAssetsLoader.shouldInterceptRequest(url) ?: createNotFoundResponse()
-          }
-        }
-        else -> {
-          Log.w(TAG, "Blocked WebView access to non-allowlisted local path: $rawPath")
-          createNotFoundResponse()
-        }
+      return if (rawPath.startsWith(ASSETS_PATH_PREFIX)) {
+        val normalizedUrl =
+          if (url.authority == LOCAL_URL_HOST) url
+          else url.buildUpon().authority(LOCAL_URL_HOST).build()
+        builtInAssetsLoader.shouldInterceptRequest(normalizedUrl) ?: createNotFoundResponse()
+      } else {
+        Log.w(TAG, "Blocked WebView access to non-allowlisted built-in path: $rawPath")
+        createNotFoundResponse()
       }
     }
+
+    val host = origin?.removePrefix("https://")
+    if (host != null && host.endsWith(IMPORTED_SKILLS_HOST_SUFFIX)) {
+      val rawPath = url.path ?: return createNotFoundResponse()
+      if (!rawPath.startsWith(SKILLS_PATH_PREFIX)) {
+        Log.w(TAG, "Blocked WebView access to invalid imported skill path: $rawPath")
+        return createNotFoundResponse()
+      }
+      val relativePath = rawPath.removePrefix(SKILLS_PATH_PREFIX)
+      val skillDirName = relativePath.substringBefore("/")
+      if (
+        relativePath.isEmpty() ||
+          skillDirName.isEmpty() ||
+          getImportedSkillHost(skillDirName) != host ||
+          !isValidSkillFile(relativePath)
+      ) {
+        return createNotFoundResponse()
+      }
+      val normalizedUrl =
+        if (url.authority == host) url else url.buildUpon().authority(host).build()
+      return getImportedSkillAssetLoader(host).shouldInterceptRequest(normalizedUrl)
+        ?: createNotFoundResponse()
+    }
+
+    if (WebViewUrlPolicy.isLocalAppAssetDomain(url)) {
+      Log.w(
+        TAG,
+        "Blocked WebView access to untrusted local asset URL (scheme=${url.scheme}, host=${url.host}, path=${url.path})",
+      )
+      return createNotFoundResponse()
+    }
+
     return super.shouldInterceptRequest(view, request)
   }
 
@@ -259,6 +314,7 @@ fun GalleryWebView(
     customWebViewClient ?: BaseGalleryWebViewClient(context = context)
   }
   var pendingPermissionRequest by remember { mutableStateOf<PermissionRequest?>(null) }
+  var pendingAllowedResources by remember { mutableStateOf<Set<String>>(emptySet()) }
 
   val mediaPermissionLauncher =
     rememberLauncherForActivityResult(
@@ -268,13 +324,15 @@ fun GalleryWebView(
         val grantedWebResources = mutableListOf<String>()
         if (
           grantResults[Manifest.permission.CAMERA] == true &&
-            PermissionRequest.RESOURCE_VIDEO_CAPTURE in request.resources
+            PermissionRequest.RESOURCE_VIDEO_CAPTURE in request.resources &&
+            PermissionRequest.RESOURCE_VIDEO_CAPTURE in pendingAllowedResources
         ) {
           grantedWebResources.add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
         }
         if (
           grantResults[Manifest.permission.RECORD_AUDIO] == true &&
-            PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources
+            PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources &&
+            PermissionRequest.RESOURCE_AUDIO_CAPTURE in pendingAllowedResources
         ) {
           grantedWebResources.add(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
         }
@@ -284,6 +342,7 @@ fun GalleryWebView(
           request.deny()
         }
         pendingPermissionRequest = null
+        pendingAllowedResources = emptySet()
       }
     }
 
@@ -325,10 +384,13 @@ fun GalleryWebView(
 
             override fun onPermissionRequest(request: PermissionRequest?) {
               if (request == null) return
+              val allowedResources = WebViewUrlPolicy.allowedMediaResourcesForUrl(this@apply.url)
+              val requestedResources = request.resources
               if (
                 !currentAllowRequestPermission ||
                   !WebViewUrlPolicy.isTrustedLocalAssetOrigin(request.origin) ||
-                  !WebViewUrlPolicy.isTrustedBuiltInAssetUrl(this@apply.url)
+                  requestedResources.isEmpty() ||
+                  requestedResources.any { it !in allowedResources }
               ) {
                 Log.w(TAG, "Denied WebView permission request from origin: ${request.origin}")
                 request.deny()
@@ -338,10 +400,10 @@ fun GalleryWebView(
               currentOnPermissionRequest?.invoke(request)
                 ?: run {
                   val permissionsToRequest = buildList {
-                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in request.resources) {
+                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in requestedResources) {
                       add(Manifest.permission.CAMERA)
                     }
-                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources) {
+                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in requestedResources) {
                       add(Manifest.permission.RECORD_AUDIO)
                     }
                   }
@@ -353,6 +415,7 @@ fun GalleryWebView(
 
                   pendingPermissionRequest?.deny()
                   pendingPermissionRequest = request
+                  pendingAllowedResources = allowedResources
                   mediaPermissionLauncher.launch(permissionsToRequest.toTypedArray())
                 }
             }
