@@ -32,6 +32,7 @@ import com.google.ai.edge.gallery.skills.SkillSessionSelection
 import com.google.ai.edge.gallery.skills.SlashSkillMatcher
 import com.google.ai.edge.gallery.tools.ToolAction
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageInfo
+import com.google.ai.edge.gallery.ui.common.chat.ProgressPanelIcon
 import com.google.ai.edge.gallery.ui.llmchat.LlmChatViewModel
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -233,6 +234,8 @@ constructor(
     if (model.isAiCore) null else agentActionChannel
 
   override fun defaultEnableConversationConstrainedDecoding(model: Model): Boolean = !model.isAiCore
+
+  override fun defaultProgressPanelIcon(): ProgressPanelIcon = ProgressPanelIcon.SKILL
 
   override suspend fun normalizeInputForRequest(model: Model, input: String): String {
     if (model.isAiCore || input.isEmpty()) {

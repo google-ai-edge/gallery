@@ -19,7 +19,6 @@ package com.google.ai.edge.gallery.ui.common.chat
 import android.os.Bundle
 import android.util.Log
 import androidx.annotation.VisibleForTesting
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.ai.edge.gallery.GalleryEvent
@@ -36,6 +35,8 @@ import com.google.ai.edge.gallery.data.DataStoreRepository
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.firebaseAnalytics
 import com.google.ai.edge.gallery.proto.ChatSessionProto
+import com.google.ai.edge.gallery.tools.ProgressPanelStatus
+import com.google.ai.edge.gallery.tools.ToolProgressEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -241,53 +242,119 @@ abstract class ChatViewModel(
       initialValue = emptyList(),
     )
 
-  fun addMessage(model: Model, message: ChatMessage) {
+  /**
+   * Atomically transforms [model]'s message list in [_uiState]. Returning `null` from [transform]
+   * leaves [_uiState] unchanged.
+   */
+  private inline fun updateMessages(
+    model: Model,
+    createIfMissing: Boolean = false,
+    transform: (List<ChatMessage>) -> MutableList<ChatMessage>?,
+  ) {
+    val unused = tryUpdateMessages(model, createIfMissing, transform)
+  }
+
+  private inline fun tryUpdateMessages(
+    model: Model,
+    createIfMissing: Boolean = false,
+    transform: (List<ChatMessage>) -> MutableList<ChatMessage>?,
+  ): Boolean {
+    var updated = false
     _uiState.update { state ->
-      val newMessagesByModel = state.messagesByModel.toMutableMap()
-      val newMessages = newMessagesByModel[model.name]?.toMutableList() ?: mutableListOf()
-      newMessagesByModel[model.name] = newMessages
+      val currentMessages =
+        state.messagesByModel[model.name]
+          ?: if (createIfMissing) {
+            emptyList()
+          } else {
+            updated = false
+            return@update state
+          }
+      val newMessages = transform(currentMessages)
+      if (newMessages == null) {
+        updated = false
+        return@update state
+      }
+      updated = true
+      state.copy(messagesByModel = state.messagesByModel + (model.name to newMessages))
+    }
+    return updated
+  }
+
+  fun addMessage(model: Model, message: ChatMessage) {
+    updateMessages(model, createIfMissing = true) { currentMessages ->
+      val newMessages = currentMessages.toMutableList()
       // Remove prompt template message if it is the current last message.
       if (newMessages.isNotEmpty() && newMessages.last().type == ChatMessageType.PROMPT_TEMPLATES) {
         newMessages.removeAt(newMessages.size - 1)
       }
       newMessages.add(message)
-      state.copy(messagesByModel = newMessagesByModel)
+      newMessages
     }
   }
 
   fun insertMessageAfter(model: Model, anchorMessage: ChatMessage, messageToAdd: ChatMessage) {
-    val newMessagesByModel = _uiState.value.messagesByModel.toMutableMap()
-    val newMessages = newMessagesByModel[model.name]?.toMutableList() ?: mutableListOf()
-    newMessagesByModel[model.name] = newMessages
-    // Find the index of the anchor message
-    val anchorIndex = newMessages.indexOf(anchorMessage)
-    if (anchorIndex != -1) {
-      // Insert the new message after the anchor message
-      newMessages.add(anchorIndex + 1, messageToAdd)
+    updateMessages(model) { currentMessages ->
+      val anchorIndex = currentMessages.indexOf(anchorMessage)
+      if (anchorIndex == -1) {
+        return@updateMessages null
+      }
+      currentMessages.toMutableList().apply { add(anchorIndex + 1, messageToAdd) }
     }
-    _uiState.update { it.copy(messagesByModel = newMessagesByModel) }
   }
 
   fun removeMessageAt(model: Model, index: Int) {
-    val newMessagesByModel = _uiState.value.messagesByModel.toMutableMap()
-    val newMessages = newMessagesByModel[model.name]?.toMutableList()
-    if (newMessages != null) {
-      newMessagesByModel[model.name] = newMessages
-      if (index >= 0 && index < newMessages.size) {
-        newMessages.removeAt(index)
+    updateMessages(model) { currentMessages ->
+      if (index !in currentMessages.indices) {
+        return@updateMessages null
       }
+      currentMessages.toMutableList().apply { removeAt(index) }
     }
-    _uiState.update { it.copy(messagesByModel = newMessagesByModel) }
   }
 
   fun removeLastMessage(model: Model) {
-    val newMessagesByModel = _uiState.value.messagesByModel.toMutableMap()
-    val newMessages = newMessagesByModel[model.name]?.toMutableList() ?: mutableListOf()
-    if (newMessages.size > 0) {
-      newMessages.removeAt(newMessages.size - 1)
+    updateMessages(model) { currentMessages ->
+      if (currentMessages.isEmpty()) {
+        return@updateMessages null
+      }
+      currentMessages.toMutableList().apply { removeAt(lastIndex) }
     }
-    newMessagesByModel[model.name] = newMessages
-    _uiState.update { it.copy(messagesByModel = newMessagesByModel) }
+  }
+
+  /**
+   * Atomically removes the trailing message for [model] if it is a [ChatMessageLoading]
+   * placeholder.
+   *
+   * @return `true` if a trailing loading message was removed, `false` otherwise.
+   */
+  fun removeTrailingLoadingMessage(model: Model): Boolean =
+    tryUpdateMessages(model) { currentMessages ->
+      if (currentMessages.lastOrNull() !is ChatMessageLoading) {
+        return@tryUpdateMessages null
+      }
+      currentMessages.toMutableList().apply { removeAt(lastIndex) }
+    }
+
+  /**
+   * Atomically marks the trailing message for [model] as no longer in progress if it is an active
+   * [ChatMessageThinking].
+   */
+  fun finalizeActiveThinkingMessage(model: Model) {
+    updateMessages(model) { currentMessages ->
+      val lastMessage = currentMessages.lastOrNull() as? ChatMessageThinking
+      if (lastMessage == null || !lastMessage.inProgress) {
+        return@updateMessages null
+      }
+      currentMessages.toMutableList().apply {
+        this[lastIndex] =
+          ChatMessageThinking(
+            content = lastMessage.content,
+            inProgress = false,
+            side = lastMessage.side,
+            accelerator = lastMessage.accelerator,
+            hideSenderLabel = lastMessage.hideSenderLabel,
+          )
+      }
+    }
   }
 
   fun clearAllMessages(model: Model) {
@@ -728,26 +795,20 @@ abstract class ChatViewModel(
   }
 
   fun updateLastThinkingMessageContentIncrementally(model: Model, partialContent: String) {
-    val newMessagesByModel = _uiState.value.messagesByModel.toMutableMap()
-    val newMessages = newMessagesByModel[model.name]?.toMutableList() ?: mutableListOf()
-    if (newMessages.isNotEmpty()) {
-      val lastMessage = newMessages.last()
-      if (lastMessage is ChatMessageThinking) {
-        val newContent = processLlmResponse(response = "${lastMessage.content}${partialContent}")
-        val newLastMessage =
-          ChatMessageThinking(
-            content = newContent,
-            inProgress = lastMessage.inProgress,
-            side = lastMessage.side,
-            hideSenderLabel = lastMessage.hideSenderLabel,
-            accelerator = lastMessage.accelerator,
-          )
-        newMessages.removeAt(newMessages.size - 1)
-        newMessages.add(newLastMessage)
-      }
+    updateMessages(model) { currentMessages ->
+      val lastMessage =
+        currentMessages.lastOrNull() as? ChatMessageThinking ?: return@updateMessages null
+      val newContent = processLlmResponse(response = "${lastMessage.content}${partialContent}")
+      val newLastMessage =
+        ChatMessageThinking(
+          content = newContent,
+          inProgress = lastMessage.inProgress,
+          side = lastMessage.side,
+          hideSenderLabel = lastMessage.hideSenderLabel,
+          accelerator = lastMessage.accelerator,
+        )
+      currentMessages.toMutableList().apply { this[lastIndex] = newLastMessage }
     }
-    newMessagesByModel[model.name] = newMessages
-    _uiState.update { it.copy(messagesByModel = newMessagesByModel) }
   }
 
   fun updateLastTextMessageContentIncrementally(
@@ -755,187 +816,167 @@ abstract class ChatViewModel(
     partialContent: String,
     latencyMs: Float,
   ) {
-    val newMessagesByModel = _uiState.value.messagesByModel.toMutableMap()
-    val newMessages = newMessagesByModel[model.name]?.toMutableList() ?: mutableListOf()
-    if (newMessages.isNotEmpty()) {
-      val lastMessage = newMessages.last()
-      if (lastMessage is ChatMessageText) {
-        val newContent = processLlmResponse(response = "${lastMessage.content}${partialContent}")
-        val newLastMessage =
-          ChatMessageText(
-            content = newContent,
-            side = lastMessage.side,
-            latencyMs = latencyMs,
-            accelerator = lastMessage.accelerator,
-            hideSenderLabel = lastMessage.hideSenderLabel,
-            id = lastMessage.id,
-          )
-        newMessages.removeAt(newMessages.size - 1)
-        newMessages.add(newLastMessage)
-      }
+    updateMessages(model) { currentMessages ->
+      val lastMessage =
+        currentMessages.lastOrNull() as? ChatMessageText ?: return@updateMessages null
+      val newContent = processLlmResponse(response = "${lastMessage.content}${partialContent}")
+      val newLastMessage =
+        ChatMessageText(
+          content = newContent,
+          side = lastMessage.side,
+          latencyMs = latencyMs,
+          accelerator = lastMessage.accelerator,
+          hideSenderLabel = lastMessage.hideSenderLabel,
+          id = lastMessage.id,
+        )
+      currentMessages.toMutableList().apply { this[lastIndex] = newLastMessage }
     }
-    newMessagesByModel[model.name] = newMessages
-    _uiState.update { it.copy(messagesByModel = newMessagesByModel) }
   }
 
   fun updateLastTextMessageLlmBenchmarkResult(
     model: Model,
     llmBenchmarkResult: ChatMessageBenchmarkLlmResult,
   ) {
-    val newMessagesByModel = _uiState.value.messagesByModel.toMutableMap()
-    val newMessages = newMessagesByModel[model.name]?.toMutableList() ?: mutableListOf()
-    if (newMessages.size > 0) {
-      val lastMessage = newMessages.last()
-      if (lastMessage is ChatMessageText) {
-        lastMessage.llmBenchmarkResult = llmBenchmarkResult
-        newMessages.removeAt(newMessages.size - 1)
-        newMessages.add(lastMessage)
-      }
+    updateMessages(model) { currentMessages ->
+      val lastMessage =
+        currentMessages.lastOrNull() as? ChatMessageText ?: return@updateMessages null
+      val updatedMessage =
+        lastMessage.clone().apply { this.llmBenchmarkResult = llmBenchmarkResult }
+      currentMessages.toMutableList().apply { this[lastIndex] = updatedMessage }
     }
-    newMessagesByModel[model.name] = newMessages
-    _uiState.update { it.copy(messagesByModel = newMessagesByModel) }
   }
 
   fun replaceLastMessage(model: Model, message: ChatMessage, type: ChatMessageType) {
-    val newMessagesByModel = _uiState.value.messagesByModel.toMutableMap()
-    val newMessages = newMessagesByModel[model.name]?.toMutableList() ?: mutableListOf()
-    if (newMessages.size > 0) {
-      val index = newMessages.indexOfLast { it.type == type }
-      if (index >= 0) {
-        newMessages[index] = message
+    updateMessages(model) { currentMessages ->
+      val index = currentMessages.indexOfLast { it.type == type }
+      if (index < 0) {
+        return@updateMessages null
       }
+      currentMessages.toMutableList().apply { this[index] = message }
     }
-    newMessagesByModel[model.name] = newMessages
-    _uiState.update { it.copy(messagesByModel = newMessagesByModel) }
   }
 
   fun replaceMessage(model: Model, index: Int, message: ChatMessage) {
-    val newMessagesByModel = _uiState.value.messagesByModel.toMutableMap()
-    val newMessages = newMessagesByModel[model.name]?.toMutableList() ?: mutableListOf()
-    if (index >= 0 && index < newMessages.size) {
-      newMessages[index] = message
+    updateMessages(model) { currentMessages ->
+      if (index !in currentMessages.indices) {
+        return@updateMessages null
+      }
+      currentMessages.toMutableList().apply { this[index] = message }
     }
-    newMessagesByModel[model.name] = newMessages
-    _uiState.update { it.copy(messagesByModel = newMessagesByModel) }
   }
 
   fun updateStreamingMessage(model: Model, message: ChatMessage) {
-    val newStreamingMessagesByModel = _uiState.value.streamingMessagesByModel.toMutableMap()
-    newStreamingMessagesByModel[model.name] = message
-    _uiState.update { it.copy(streamingMessagesByModel = newStreamingMessagesByModel) }
-  }
-
-  fun updateCollapsableProgressPanelMessage(
-    model: Model,
-    title: String,
-    inProgress: Boolean,
-    doneIcon: ImageVector,
-    addItemTitle: String,
-    addItemDescription: String,
-    customData: Any? = null,
-  ) {
-    val accelerator = model.currentAccelerator?.name ?: ""
-    val newMessagesByModel = _uiState.value.messagesByModel.toMutableMap()
-    val newMessages = newMessagesByModel[model.name]?.toMutableList() ?: mutableListOf()
-
-    val createNewCollapsableMessage = {
-      ChatMessageCollapsableProgressPanel(
-        title = title,
-        inProgress = inProgress,
-        doneIcon = doneIcon,
-        items =
-          if (addItemTitle.isNotEmpty()) {
-            listOf(ProgressPanelItem(title = addItemTitle, description = addItemDescription))
-          } else {
-            listOf()
-          },
-        accelerator = accelerator,
-        customData = customData,
+    _uiState.update { state ->
+      state.copy(
+        streamingMessagesByModel = state.streamingMessagesByModel + (model.name to message)
       )
     }
+  }
 
-    if (newMessages.isNotEmpty() && newMessages.last() is ChatMessageLoading) {
-      newMessages.removeAt(newMessages.size - 1)
-      newMessages.add(createNewCollapsableMessage())
-    } else {
-      val lastProgressPanelMessage =
-        getLastMessageWithType(model = model, type = ChatMessageType.COLLAPSABLE_PROGRESS_PANEL)
-      val lastProgressPanelMessageIndex = newMessages.indexOf(lastProgressPanelMessage)
-      val lastUserTextMessage =
-        getLastMessageWithTypeAndSide(
-          model = model,
-          type = ChatMessageType.TEXT,
-          side = ChatSide.USER,
-        )
-      val lastUserTextMessageIndex = newMessages.indexOf(lastUserTextMessage)
-
-      // If the last user text message is after the last progress panel message, insert the new
-      // collapsable message after the last user text message.
-      if (
-        lastProgressPanelMessage != null &&
-          lastUserTextMessage != null &&
-          lastUserTextMessageIndex > lastProgressPanelMessageIndex
-      ) {
-        newMessages.add(lastUserTextMessageIndex + 1, createNewCollapsableMessage())
+  /**
+   * Applies a structured [ToolProgressEvent] to [model]'s message list atomically.
+   *
+   * Replaces a trailing [ChatMessageLoading] placeholder, merges into the trailing
+   * [ChatMessageCollapsableProgressPanel] only when it is still [ProgressPanelStatus.IN_PROGRESS],
+   * and appends a new panel otherwise so intervening thinking/text bubbles or finalized panels keep
+   * exact multi-step chronology.
+   */
+  fun applyToolProgress(
+    model: Model,
+    event: ToolProgressEvent,
+    completedIcon: ProgressPanelIcon = ProgressPanelIcon.CHECK,
+    shouldApply: () -> Boolean = { true },
+  ): String? {
+    val accelerator = model.currentAccelerator?.name ?: ""
+    var appliedPanelId: String? = null
+    updateMessages(model, createIfMissing = true) { currentMessages ->
+      if (!shouldApply()) {
+        appliedPanelId = null
+        return@updateMessages null
       }
-      // If the last progress panel message is a collapsable progress panel, update it.
-      else if (
-        lastProgressPanelMessage != null &&
-          lastProgressPanelMessage is ChatMessageCollapsableProgressPanel
-      ) {
-        val updatedMessage =
-          ChatMessageCollapsableProgressPanel(
-            title = title,
-            accelerator = accelerator,
-            inProgress = inProgress,
-            doneIcon = doneIcon,
-            items =
-              lastProgressPanelMessage.items +
-                if (addItemTitle.isNotEmpty()) {
-                  listOf(ProgressPanelItem(title = addItemTitle, description = addItemDescription))
-                } else {
-                  listOf()
-                },
-            customData = lastProgressPanelMessage.customData,
-            logMessages = lastProgressPanelMessage.logMessages,
-          )
-        newMessages[lastProgressPanelMessageIndex] = updatedMessage
+      val newMessages = currentMessages.toMutableList()
+
+      if (newMessages.lastOrNull() is ChatMessageLoading) {
+        newMessages.removeAt(newMessages.size - 1)
+      }
+
+      val trailingPanel = newMessages.lastOrNull() as? ChatMessageCollapsableProgressPanel
+      if (trailingPanel != null && trailingPanel.status == ProgressPanelStatus.IN_PROGRESS) {
+        val updatedPanel = trailingPanel.withProgress(event = event, accelerator = accelerator)
+        appliedPanelId = updatedPanel.id
+        newMessages[newMessages.size - 1] = updatedPanel
       } else {
-        // If none of the above conditions match (for example, the chat history for the
-        // current model is empty after a model switch during skill execution),
-        // simply append a new collapsable progress panel to show the running skill status.
-        newMessages.add(createNewCollapsableMessage())
+        val hideSenderLabel = newMessages.lastOrNull()?.side == ChatSide.AGENT
+        val newPanel =
+          ChatMessageCollapsableProgressPanel.fromToolProgress(
+            event = event,
+            accelerator = accelerator,
+            completedIcon = completedIcon,
+            hideSenderLabel = hideSenderLabel,
+          )
+        appliedPanelId = newPanel.id
+        newMessages.add(newPanel)
       }
+
+      newMessages
     }
-    newMessagesByModel[model.name] = newMessages
-    _uiState.update { it.copy(messagesByModel = newMessagesByModel) }
+    return appliedPanelId
+  }
+
+  /**
+   * Transitions any active ([ProgressPanelStatus.IN_PROGRESS])
+   * [ChatMessageCollapsableProgressPanel] for [model] (or only the panel matching [panelId] when
+   * specified) to [terminalStatus], applying its pre-declared terminal title.
+   *
+   * Already-finalized panels are left untouched.
+   */
+  fun finalizeActiveProgressPanels(
+    model: Model,
+    terminalStatus: ProgressPanelStatus,
+    panelId: String? = null,
+  ) {
+    require(terminalStatus != ProgressPanelStatus.IN_PROGRESS) {
+      "terminalStatus must be a terminal ProgressPanelStatus"
+    }
+    updateMessages(model) { currentMessages ->
+      if (
+        currentMessages.none {
+          it is ChatMessageCollapsableProgressPanel &&
+            it.inProgress &&
+            (panelId == null || it.id == panelId)
+        }
+      ) {
+        return@updateMessages null
+      }
+      currentMessages
+        .map { message ->
+          if (
+            message is ChatMessageCollapsableProgressPanel &&
+              message.inProgress &&
+              (panelId == null || message.id == panelId)
+          ) {
+            message.finalized(terminalStatus)
+          } else {
+            message
+          }
+        }
+        .toMutableList()
+    }
   }
 
   fun addLogMessageToLastCollapsableProgressPanel(model: Model, logMessage: LogMessage) {
-    val newMessagesByModel = _uiState.value.messagesByModel.toMutableMap()
-    val newMessages = newMessagesByModel[model.name]?.toMutableList() ?: mutableListOf()
-    if (newMessages.isNotEmpty()) {
-      val lastCollapsableIndex = newMessages.indexOfLast {
+    updateMessages(model) { currentMessages ->
+      val lastCollapsableIndex = currentMessages.indexOfLast {
         it is ChatMessageCollapsableProgressPanel
       }
-      if (lastCollapsableIndex != -1) {
-        val lastMessage = newMessages[lastCollapsableIndex] as ChatMessageCollapsableProgressPanel
-        val newLogMessages = lastMessage.logMessages + logMessage
-        val updatedMessage =
-          ChatMessageCollapsableProgressPanel(
-            title = lastMessage.title,
-            inProgress = lastMessage.inProgress,
-            accelerator = lastMessage.accelerator,
-            doneIcon = lastMessage.doneIcon,
-            items = lastMessage.items,
-            logMessages = newLogMessages,
-            customData = lastMessage.customData,
-          )
-        newMessages[lastCollapsableIndex] = updatedMessage
+      if (lastCollapsableIndex == -1) {
+        return@updateMessages null
+      }
+      val lastMessage = currentMessages[lastCollapsableIndex] as ChatMessageCollapsableProgressPanel
+      currentMessages.toMutableList().apply {
+        this[lastCollapsableIndex] = lastMessage.withLogMessage(logMessage)
       }
     }
-    newMessagesByModel[model.name] = newMessages
-    _uiState.update { it.copy(messagesByModel = newMessagesByModel) }
   }
 
   fun setInProgress(inProgress: Boolean) {

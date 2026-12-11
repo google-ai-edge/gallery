@@ -64,12 +64,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.fromHtml
@@ -94,15 +92,12 @@ import com.google.ai.edge.gallery.tools.CallJsToolAction
 import com.google.ai.edge.gallery.tools.PermissionResult
 import com.google.ai.edge.gallery.tools.RequestPermissionToolAction
 import com.google.ai.edge.gallery.tools.SensitiveDataDecision
-import com.google.ai.edge.gallery.tools.SkillProgressToolAction
 import com.google.ai.edge.gallery.ui.common.BaseGalleryWebViewClient
 import com.google.ai.edge.gallery.ui.common.GalleryWebView
 import com.google.ai.edge.gallery.ui.common.WebViewUrlPolicy
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessage
-import com.google.ai.edge.gallery.ui.common.chat.ChatMessageCollapsableProgressPanel
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageImage
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageText
-import com.google.ai.edge.gallery.ui.common.chat.ChatMessageType
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageWebView
 import com.google.ai.edge.gallery.ui.common.chat.ChatSide
 import com.google.ai.edge.gallery.ui.common.chat.LogMessage
@@ -110,7 +105,6 @@ import com.google.ai.edge.gallery.ui.common.chat.LogMessageLevel
 import com.google.ai.edge.gallery.ui.common.chat.SendMessageTrigger
 import com.google.ai.edge.gallery.ui.common.chat.convertToLitertMessage
 import com.google.ai.edge.gallery.ui.llmchat.LlmChatScreen
-import com.google.ai.edge.gallery.ui.llmchat.LlmChatViewModel
 import com.google.ai.edge.gallery.ui.modelmanager.ModelManagerViewModel
 import java.lang.Exception
 import java.util.UUID
@@ -258,12 +252,6 @@ fun AgentChatScreen(
     skillCount = if (selectedModel.isAiCore) 0 else skillCount,
     mcpCount = if (selectedModel.isAiCore) 0 else mcpCount,
     mcpToolsCount = if (selectedModel.isAiCore) 0 else mcpToolsCount,
-    onFirstToken = { model ->
-      if (model.isAiCore) return@LlmChatScreen
-      scope.launch(Dispatchers.Main) {
-        updateProgressPanel(viewModel = viewModel, model = model, agentTools = agentTools)
-      }
-    },
     onGenerateResponseDone = { model ->
       // Skip LiteRT tool result lookups so AICore turns never lazily construct runJsTool or render
       // stale artifacts from an earlier LiteRT turn.
@@ -309,7 +297,6 @@ fun AgentChatScreen(
           // Clean up.
           agentTools.resultWebviewToShow = null
         }
-        updateProgressPanel(viewModel = viewModel, model = model, agentTools = agentTools)
       }
     },
     onResetSessionClickedOverride = { task, model, initialMessages, clearHistory ->
@@ -355,25 +342,13 @@ fun AgentChatScreen(
     },
     composableBelowMessageList = { model ->
       val actionChannel = agentTools.receiveActionChannel
-      val doneIcon = ImageVector.vectorResource(R.drawable.skill)
-      // Use rememberUpdatedState to ensure that LaunchedEffect captures the
-      // latest active model when the model is switched during an ongoing skill execution.
-      val currentModel by androidx.compose.runtime.rememberUpdatedState(model)
       LaunchedEffect(actionChannel) {
         for (action in actionChannel) {
           Log.d(TAG, "Handling action: $action")
+          // Clear preparing on any interactive tool action so the Stop button is not hidden while
+          // waiting on permission, consent, or secret dialogs before ToolProgress is emitted.
+          viewModel.setPreparing(false)
           when (action) {
-            is SkillProgressToolAction -> {
-              viewModel.updateCollapsableProgressPanelMessage(
-                model = currentModel,
-                title = action.label,
-                inProgress = action.inProgress,
-                doneIcon = doneIcon,
-                addItemTitle = action.addItemTitle,
-                addItemDescription = action.addItemDescription,
-                customData = action.customData,
-              )
-            }
             is CallJsToolAction -> {
               val skillName =
                 action.skillName.ifEmpty {
@@ -874,46 +849,6 @@ fun AgentChatScreen(
       },
       onDismiss = { pendingExternalPrompt = null },
     )
-  }
-}
-
-private fun updateProgressPanel(viewModel: LlmChatViewModel, model: Model, agentTools: AgentTools) {
-  // Update status.
-  val lastProgressPanelMessage =
-    viewModel.getLastMessageWithType(
-      model = model,
-      type = ChatMessageType.COLLAPSABLE_PROGRESS_PANEL,
-    )
-  if (
-    lastProgressPanelMessage != null &&
-      lastProgressPanelMessage is ChatMessageCollapsableProgressPanel
-  ) {
-    if (lastProgressPanelMessage.title.startsWith("Loading")) {
-      agentTools.sendToolAction(
-        SkillProgressToolAction(
-          label = lastProgressPanelMessage.title.replace("Loading", "Loaded"),
-          inProgress = false,
-        )
-      )
-    } else if (lastProgressPanelMessage.title.startsWith("Calling")) {
-      agentTools.sendToolAction(
-        SkillProgressToolAction(
-          label = lastProgressPanelMessage.title.replace("Calling", "Called"),
-          inProgress = false,
-        )
-      )
-    } else if (lastProgressPanelMessage.title.startsWith("Executing")) {
-      agentTools.sendToolAction(
-        SkillProgressToolAction(
-          label = lastProgressPanelMessage.title.replace("Executing", "Executed"),
-          inProgress = false,
-        )
-      )
-    } else {
-      agentTools.sendToolAction(
-        SkillProgressToolAction(label = lastProgressPanelMessage.title, inProgress = false)
-      )
-    }
   }
 }
 

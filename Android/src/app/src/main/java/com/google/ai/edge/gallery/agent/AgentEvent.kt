@@ -16,6 +16,8 @@
 
 package com.google.ai.edge.gallery.agent
 
+import com.google.ai.edge.gallery.tools.ToolProgressEvent
+
 /**
  * Sealed hierarchy representing turn lifecycle and streaming events emitted by
  * [AgentRuntimeExecutor].
@@ -31,6 +33,17 @@ sealed interface AgentEvent {
    * @property request The request payload containing the user query, attachments, and metadata.
    */
   data class LoopInitiated(val request: AgentRequest) : AgentEvent
+
+  /**
+   * Emitted when a tool reports structured progress during the active agent turn.
+   *
+   * Because tools report progress synchronously before returning to the model runtime, this event
+   * has strict happens-before ordering ahead of subsequent [StreamToken], [LoopTerminated],
+   * [LoopCancelled], or [Error] events for the same turn.
+   *
+   * @property progress Structured progress update carrying explicit lifecycle titles and status.
+   */
+  data class ToolProgress(val progress: ToolProgressEvent) : AgentEvent
 
   /**
    * Emitted incrementally as the model generates text or reasoning tokens.

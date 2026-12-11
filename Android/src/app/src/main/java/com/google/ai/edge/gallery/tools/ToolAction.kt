@@ -19,10 +19,9 @@ package com.google.ai.edge.gallery.tools
 import com.squareup.moshi.JsonClass
 import kotlinx.coroutines.CompletableDeferred
 
-/** Enumerates the types of action events produced by running tool definitions. */
+/** Enumerates the types of interactive action requests produced by running tool definitions. */
 enum class ToolActionName() {
   CALL_JS_SKILL,
-  SKILL_PROGRESS,
   ASK_INFO,
   REQUEST_PERMISSION,
   ASK_MCP_TOOL_CALL_PERMISSION,
@@ -69,25 +68,6 @@ class AskInfoToolAction(
   val fieldLabel: String,
   val result: CompletableDeferred<String> = CompletableDeferred(),
 ) : ToolAction(name = ToolActionName.ASK_INFO)
-
-/**
- * Emitted to publish real-time progress events or execution status items to the agent chat UI.
- *
- * @property label The concise status summary shown in the progress panel (e.g., "Calling JS
- *   script...").
- * @property inProgress Whether this step is actively running or completed.
- * @property addItemTitle Optional title for an expanded detailed item added to the progress log.
- * @property addItemDescription Optional multi-line details or parameters shown under
- *   [addItemTitle].
- * @property customData Optional tool or skill metadata associated with this progress item.
- */
-class SkillProgressToolAction(
-  val label: String,
-  val inProgress: Boolean,
-  val addItemTitle: String = "",
-  val addItemDescription: String = "",
-  val customData: Any? = null,
-) : ToolAction(name = ToolActionName.SKILL_PROGRESS)
 
 /**
  * Emitted to request an Android system permission (e.g., calendar or camera access) required by a

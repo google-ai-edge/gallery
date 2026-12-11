@@ -44,6 +44,7 @@ import com.google.ai.edge.gallery.data.Task
 import com.google.ai.edge.gallery.data.awaitInitialization
 import com.google.ai.edge.gallery.di.IoDispatcher
 import com.google.ai.edge.gallery.proto.ChatSessionProto
+import com.google.ai.edge.gallery.tools.ProgressPanelStatus
 import com.google.ai.edge.gallery.tools.ToolAction
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageAudioClip
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageError
@@ -59,12 +60,15 @@ import com.google.ai.edge.gallery.ui.common.chat.ChatSide
 import com.google.ai.edge.gallery.ui.common.chat.ChatViewModel
 import com.google.ai.edge.gallery.ui.common.chat.ContextCompactionStatus
 import com.google.ai.edge.gallery.ui.common.chat.ContextCompactionTriggerType
+import com.google.ai.edge.gallery.ui.common.chat.ProgressPanelIcon
 import com.google.ai.edge.gallery.ui.common.chat.convertToLitertMessage
 import com.google.ai.edge.gallery.ui.modelmanager.ModelManagerViewModel
 import com.google.ai.edge.litertlm.ExperimentalApi
 import com.google.ai.edge.litertlm.Message
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -90,6 +94,7 @@ open class LlmChatViewModelBase(
   llmSessionManager: LlmSessionManager,
   dataStoreRepository: DataStoreRepository? = null,
   ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ChatViewModel(runtimeExecutor, llmSessionManager, dataStoreRepository, ioDispatcher) {
   private val _uiSystemPrompt = MutableStateFlow("")
   val uiSystemPrompt: StateFlow<String> = _uiSystemPrompt.asStateFlow()
@@ -98,7 +103,10 @@ open class LlmChatViewModelBase(
   private var liveMetricsJob: Job? = null
   private var observedLiveMetricsModel: Model? = null
   // Map to track if the session was stopped by the model for a given model name.
-  private val sessionStoppedByModel = mutableMapOf<String, Boolean>()
+  private val sessionStoppedByModel = ConcurrentHashMap<String, Boolean>()
+  // Per-turn stop flag keyed by model name so stopResponse/resetSession only marks that turn
+  // stopped without being cleared by a subsequent reset or newer turn.
+  private val activeTurnStoppedByModel = ConcurrentHashMap<String, AtomicBoolean>()
   private val sessionResetOptionsByModel = mutableMapOf<String, SessionResetOptions>()
   // Active session transition job to ensure transitions (restore, new session, reset) do not race.
   private var sessionTransitionJob: Job? = null
@@ -224,273 +232,348 @@ open class LlmChatViewModelBase(
   ) {
     observeLiveMetrics(model)
     val accelerator = model.currentAccelerator?.name ?: ""
-    viewModelScope.launch(Dispatchers.Default) {
-      setInProgress(true)
-      setPreparing(true)
+    val turnStopped = AtomicBoolean(false)
+    activeTurnStoppedByModel.put(model.name, turnStopped)?.set(true)
+    viewModelScope.launch(defaultDispatcher) {
+      fun isCurrentTurn(): Boolean = activeTurnStoppedByModel[model.name] === turnStopped
 
-      val normalizedInput = normalizeInputForRequest(model = model, input = input)
-      val needsRuntimeReset = prepareRuntimeForRequest(model = model, input = normalizedInput)
-      val wasStopped = sessionStoppedByModel[model.name] == true
-      if (wasStopped || needsRuntimeReset) {
-        sessionStoppedByModel[model.name] = false
-        // The messages of the current turn (its attached files followed by its text, if any) have
-        // already been added to the chat, but they are sent with this request rather than seeded.
-        val currentTurnMessageCount = files.size + (if (normalizedInput.isNotEmpty()) 1 else 0)
-        val initialMessages =
-          (uiState.value.messagesByModel[model.name] ?: emptyList())
-            .filter { it is ChatMessageText || it is ChatMessageFile }
-            .dropLast(currentTurnMessageCount)
-            .mapNotNull { convertToLitertMessage(it) }
-        val resetOptions = sessionResetOptionsByModel[model.name]
-        try {
-          val systemInstruction =
-            resolveSystemInstructionForReset(
-              model = model,
-              baseSystemInstruction = _uiSystemPrompt.value.ifEmpty { null },
-            )
-          val config =
-            AgentRuntimeConfig(
-              sessionId = currentSessionId,
-              model = model,
-              taskId = resetOptions?.taskId ?: currentTaskId,
-              actionChannel = resetOptions?.actionChannel ?: defaultActionChannel(model),
-              supportImage = resetOptions?.supportImage ?: model.supportImage,
-              supportAudio = resetOptions?.supportAudio ?: model.supportAudio,
-              enableConversationConstrainedDecoding =
-                resetOptions?.enableConversationConstrainedDecoding
-                  ?: defaultEnableConversationConstrainedDecoding(model),
-              systemInstruction = systemInstruction,
-              initialMessages = initialMessages,
-            )
-          runtimeExecutor.resetSession(config = config)
-        } catch (e: CancellationException) {
-          onRuntimeResetFailed(model)
-          throw e
-        } catch (e: Exception) {
-          onRuntimeResetFailed(model)
-          Log.e(TAG, "Failed to reset session after stop: ${e.message}", e)
-          setInProgress(false)
-          setPreparing(false)
-          onError(e.message ?: "Failed to reset the conversation.")
+      fun finalizeActiveProgress(defaultTerminalStatus: ProgressPanelStatus) {
+        val terminalStatus =
+          if (turnStopped.get()) {
+            ProgressPanelStatus.CANCELLED
+          } else {
+            defaultTerminalStatus
+          }
+        finalizeActiveProgressPanels(model = model, terminalStatus = terminalStatus)
+      }
+
+      try {
+        if (turnStopped.get() || !isCurrentTurn()) {
           return@launch
         }
-        onRuntimeResetSucceeded(model)
-        if (initialMessages.isNotEmpty()) {
-          if (wasStopped) {
-            // The stopped turn was never persisted, so persist the in-memory history first. Runs
-            // before the loading message is added so that a compaction divider does not follow it.
-            persistCurrentSession(model = model, taskId = currentTaskId)
-          }
-          compactSeededHistoryIfNeeded(model = model, taskId = currentTaskId)
-        }
-      }
+        setInProgress(true)
+        setPreparing(true)
 
-      // Loading.
-      addMessage(model = model, message = ChatMessageLoading(accelerator = accelerator))
-
-      val attachments = mutableListOf<Attachment>()
-      for (image in images) {
-        attachments.add(Attachment.ImageBitmap(image))
-      }
-      for (audioMessage in audioMessages) {
-        attachments.add(Attachment.AudioBytes(audioMessage.genByteArrayForWav()))
-      }
-
-      val fileAttachmentsContext =
-        files.joinToString("\n\n") { file -> formatAttachedFilePrompt(file.name, file.content) }
-      val finalQuery =
-        when {
-          fileAttachmentsContext.isNotEmpty() && normalizedInput.isNotBlank() ->
-            "$normalizedInput\n\n$fileAttachmentsContext"
-          fileAttachmentsContext.isNotEmpty() -> fileAttachmentsContext
-          else -> normalizedInput
-        }
-
-      val enableThinking =
-        allowThinking &&
-          model.getBooleanConfigValue(key = ConfigKeys.ENABLE_THINKING, defaultValue = false)
-      val extraContext = if (enableThinking) mapOf("enable_thinking" to "true") else emptyMap()
-      val metadata =
-        buildMap<String, Any> {
-          put(AgentRequest.SESSION_ID, currentSessionId)
-          if (extraContext.isNotEmpty()) {
-            put(AgentRequest.LITERTLM_EXTRA_CONTEXT, extraContext)
-          }
-        }
-
-      val request = AgentRequest(query = finalQuery, attachments = attachments, metadata = metadata)
-
-      val executionContext = AgentExecutionContext()
-
-      var firstRun = true
-      val start = System.currentTimeMillis()
-
-      // Run inference.
-      runtimeExecutor.executeStream(context = executionContext, request = request).collect { event
-        ->
-        when (event) {
-          is AgentEvent.LoopInitiated -> {}
-          is AgentEvent.StreamToken -> {
-            val lastMessage = getLastMessage(model = model)
-            val wasLoading = lastMessage?.type == ChatMessageType.LOADING
-            // Remove the last message if it is a "loading" message.
-            // This will only be done once.
-            if (wasLoading) {
-              removeLastMessage(model = model)
-            }
-
-            val thinkingText = event.thinking
-            val isThinking = !thinkingText.isNullOrEmpty()
-            var currentLastMessage = getLastMessage(model = model)
-
-            // If thinking is enabled, add a thinking message.
-            if (isThinking) {
-              if (currentLastMessage?.type != ChatMessageType.THINKING) {
-                addMessage(
-                  model = model,
-                  message =
-                    ChatMessageThinking(
-                      content = "",
-                      inProgress = true,
-                      side = ChatSide.AGENT,
-                      accelerator = accelerator,
-                      hideSenderLabel =
-                        currentLastMessage?.type == ChatMessageType.COLLAPSABLE_PROGRESS_PANEL,
-                    ),
-                )
-              }
-              updateLastThinkingMessageContentIncrementally(
+        val normalizedInput = normalizeInputForRequest(model = model, input = input)
+        val needsRuntimeReset = prepareRuntimeForRequest(model = model, input = normalizedInput)
+        val wasStopped = sessionStoppedByModel[model.name] == true
+        if (wasStopped || needsRuntimeReset) {
+          sessionStoppedByModel[model.name] = false
+          // The messages of the current turn (its attached files followed by its text, if any) have
+          // already been added to the chat, but they are sent with this request rather than seeded.
+          val currentTurnMessageCount = files.size + (if (normalizedInput.isNotEmpty()) 1 else 0)
+          val initialMessages =
+            (uiState.value.messagesByModel[model.name] ?: emptyList())
+              .filter { it is ChatMessageText || it is ChatMessageFile }
+              .dropLast(currentTurnMessageCount)
+              .mapNotNull { convertToLitertMessage(it) }
+          val resetOptions = sessionResetOptionsByModel[model.name]
+          try {
+            val systemInstruction =
+              resolveSystemInstructionForReset(
                 model = model,
-                partialContent = thinkingText,
+                baseSystemInstruction = _uiSystemPrompt.value.ifEmpty { null },
               )
-            } else {
-              if (currentLastMessage?.type == ChatMessageType.THINKING) {
-                val thinkingMsg = currentLastMessage as ChatMessageThinking
-                if (thinkingMsg.inProgress) {
-                  replaceLastMessage(
+            val config =
+              AgentRuntimeConfig(
+                sessionId = currentSessionId,
+                model = model,
+                taskId = resetOptions?.taskId ?: currentTaskId,
+                actionChannel = resetOptions?.actionChannel ?: defaultActionChannel(model),
+                supportImage = resetOptions?.supportImage ?: model.supportImage,
+                supportAudio = resetOptions?.supportAudio ?: model.supportAudio,
+                enableConversationConstrainedDecoding =
+                  resetOptions?.enableConversationConstrainedDecoding
+                    ?: defaultEnableConversationConstrainedDecoding(model),
+                systemInstruction = systemInstruction,
+                initialMessages = initialMessages,
+              )
+            runtimeExecutor.resetSession(config = config)
+          } catch (e: CancellationException) {
+            onRuntimeResetFailed(model)
+            throw e
+          } catch (e: Exception) {
+            onRuntimeResetFailed(model)
+            Log.e(TAG, "Failed to reset session after stop: ${e.message}", e)
+            if (isCurrentTurn()) {
+              setInProgress(false)
+              setPreparing(false)
+            }
+            if (!turnStopped.get()) {
+              onError(e.message ?: "Failed to reset the conversation.")
+            }
+            return@launch
+          }
+          onRuntimeResetSucceeded(model)
+          if (initialMessages.isNotEmpty()) {
+            if (wasStopped) {
+              // The stopped turn was never persisted, so persist the in-memory history first. Runs
+              // before the loading message is added so that a compaction divider does not follow
+              // it.
+              persistCurrentSession(model = model, taskId = currentTaskId)
+            }
+            compactSeededHistoryIfNeeded(model = model, taskId = currentTaskId)
+          }
+        }
+
+        if (turnStopped.get() || !isCurrentTurn()) {
+          return@launch
+        }
+
+        // Loading.
+        addMessage(model = model, message = ChatMessageLoading(accelerator = accelerator))
+
+        val attachments = mutableListOf<Attachment>()
+        for (image in images) {
+          attachments.add(Attachment.ImageBitmap(image))
+        }
+        for (audioMessage in audioMessages) {
+          attachments.add(Attachment.AudioBytes(audioMessage.genByteArrayForWav()))
+        }
+
+        val fileAttachmentsContext =
+          files.joinToString("\n\n") { file -> formatAttachedFilePrompt(file.name, file.content) }
+        val finalQuery =
+          when {
+            fileAttachmentsContext.isNotEmpty() && normalizedInput.isNotBlank() ->
+              "$normalizedInput\n\n$fileAttachmentsContext"
+            fileAttachmentsContext.isNotEmpty() -> fileAttachmentsContext
+            else -> normalizedInput
+          }
+
+        val enableThinking =
+          allowThinking &&
+            model.getBooleanConfigValue(key = ConfigKeys.ENABLE_THINKING, defaultValue = false)
+        val extraContext = if (enableThinking) mapOf("enable_thinking" to "true") else emptyMap()
+        val metadata =
+          buildMap<String, Any> {
+            put(AgentRequest.SESSION_ID, currentSessionId)
+            if (extraContext.isNotEmpty()) {
+              put(AgentRequest.LITERTLM_EXTRA_CONTEXT, extraContext)
+            }
+          }
+
+        val request =
+          AgentRequest(query = finalQuery, attachments = attachments, metadata = metadata)
+
+        val executionContext = AgentExecutionContext()
+
+        var firstRun = true
+        val start = System.currentTimeMillis()
+
+        // Run inference.
+        try {
+          runtimeExecutor.executeStream(context = executionContext, request = request).collect {
+            event ->
+            when (event) {
+              is AgentEvent.LoopInitiated -> {}
+              is AgentEvent.ToolProgress -> {
+                if (turnStopped.get() || !isCurrentTurn()) {
+                  return@collect
+                }
+                setPreparing(false)
+                finalizeActiveThinkingMessage(model = model)
+                val appliedPanelId =
+                  applyToolProgress(
                     model = model,
-                    message =
-                      ChatMessageThinking(
-                        content = thinkingMsg.content,
-                        inProgress = false,
-                        side = thinkingMsg.side,
-                        accelerator = thinkingMsg.accelerator,
-                        hideSenderLabel = thinkingMsg.hideSenderLabel,
-                      ),
-                    type = ChatMessageType.THINKING,
+                    event = event.progress,
+                    completedIcon = defaultProgressPanelIcon(),
+                    shouldApply = { !turnStopped.get() && isCurrentTurn() },
+                  )
+                if (appliedPanelId != null && turnStopped.get()) {
+                  finalizeActiveProgressPanels(
+                    model = model,
+                    terminalStatus = ProgressPanelStatus.CANCELLED,
+                    panelId = appliedPanelId,
                   )
                 }
               }
-              currentLastMessage = getLastMessage(model = model)
-              if (
-                currentLastMessage?.type != ChatMessageType.TEXT ||
-                  currentLastMessage.side != ChatSide.AGENT
-              ) {
-                // Add an empty message that will receive streaming results.
-                addMessage(
-                  model = model,
-                  message =
-                    ChatMessageText(
-                      content = "",
-                      side = ChatSide.AGENT,
-                      accelerator = accelerator,
-                      hideSenderLabel =
-                        currentLastMessage?.type == ChatMessageType.COLLAPSABLE_PROGRESS_PANEL ||
-                          currentLastMessage?.type == ChatMessageType.THINKING,
-                    ),
-                )
-              }
+              is AgentEvent.StreamToken -> {
+                if (!isCurrentTurn()) {
+                  return@collect
+                }
+                finalizeActiveProgress(ProgressPanelStatus.COMPLETED)
+                if (turnStopped.get()) {
+                  val unused = removeTrailingLoadingMessage(model = model)
+                  return@collect
+                }
+                // Remove the trailing "loading" message if present.
+                // This will only be done once.
+                val wasLoading = removeTrailingLoadingMessage(model = model)
 
-              // Incrementally update the streamed partial results.
-              val latencyMs: Long = if (event.done) System.currentTimeMillis() - start else -1
-              if (event.token.isNotEmpty() || wasLoading || event.done) {
-                updateLastTextMessageContentIncrementally(
-                  model = model,
-                  partialContent = event.token,
-                  latencyMs = latencyMs.toFloat(),
-                )
-              }
-            }
+                val thinkingText = event.thinking
+                val isThinking = !thinkingText.isNullOrEmpty()
+                var currentLastMessage = getLastMessage(model = model)
 
-            if (firstRun) {
-              firstRun = false
-              setPreparing(false)
-              onFirstToken(model)
-            }
-          }
-          is AgentEvent.LoopTerminated -> {
-            val finalLastMessage = getLastMessage(model = model)
-            if (finalLastMessage?.type == ChatMessageType.THINKING) {
-              val thinkingMsg = finalLastMessage as ChatMessageThinking
-              if (thinkingMsg.inProgress) {
-                replaceLastMessage(
-                  model = model,
-                  message =
-                    ChatMessageThinking(
-                      content = thinkingMsg.content,
-                      inProgress = false,
-                      side = thinkingMsg.side,
-                      accelerator = thinkingMsg.accelerator,
-                      hideSenderLabel = thinkingMsg.hideSenderLabel,
-                    ),
-                  type = ChatMessageType.THINKING,
-                )
+                // If thinking is enabled, add a thinking message.
+                if (isThinking) {
+                  if (currentLastMessage?.type != ChatMessageType.THINKING) {
+                    addMessage(
+                      model = model,
+                      message =
+                        ChatMessageThinking(
+                          content = "",
+                          inProgress = true,
+                          side = ChatSide.AGENT,
+                          accelerator = accelerator,
+                          hideSenderLabel =
+                            currentLastMessage?.type == ChatMessageType.COLLAPSABLE_PROGRESS_PANEL,
+                        ),
+                    )
+                  }
+                  updateLastThinkingMessageContentIncrementally(
+                    model = model,
+                    partialContent = thinkingText,
+                  )
+                } else {
+                  finalizeActiveThinkingMessage(model = model)
+                  currentLastMessage = getLastMessage(model = model)
+                  if (
+                    currentLastMessage?.type != ChatMessageType.TEXT ||
+                      currentLastMessage.side != ChatSide.AGENT
+                  ) {
+                    // Add an empty message that will receive streaming results.
+                    addMessage(
+                      model = model,
+                      message =
+                        ChatMessageText(
+                          content = "",
+                          side = ChatSide.AGENT,
+                          accelerator = accelerator,
+                          hideSenderLabel =
+                            currentLastMessage?.type ==
+                              ChatMessageType.COLLAPSABLE_PROGRESS_PANEL ||
+                              currentLastMessage?.type == ChatMessageType.THINKING,
+                        ),
+                    )
+                  }
+
+                  // Incrementally update the streamed partial results.
+                  val latencyMs: Long = if (event.done) System.currentTimeMillis() - start else -1
+                  if (event.token.isNotEmpty() || wasLoading || event.done) {
+                    updateLastTextMessageContentIncrementally(
+                      model = model,
+                      partialContent = event.token,
+                      latencyMs = latencyMs.toFloat(),
+                    )
+                  }
+                }
+
+                if (firstRun) {
+                  firstRun = false
+                  setPreparing(false)
+                  onFirstToken(model)
+                }
+              }
+              is AgentEvent.LoopTerminated -> {
+                if (isCurrentTurn()) {
+                  finalizeActiveProgress(ProgressPanelStatus.COMPLETED)
+                  finalizeActiveThinkingMessage(model = model)
+                  setPreparing(false)
+                }
+                if (turnStopped.get()) {
+                  if (isCurrentTurn()) {
+                    setInProgress(false)
+                  }
+                  onDone()
+                  return@collect
+                }
+                try {
+                  persistCurrentSession(model = model, taskId = currentTaskId)
+                  val isLimitReached =
+                    llmSessionManager.isTokenLimitReached(currentSessionId, model)
+                  when {
+                    isLimitReached &&
+                      isAutoCompactEnabled(currentTaskId) &&
+                      Config.isContextCompactEnabled() -> {
+                      executeCompactContext(
+                        model = model,
+                        taskId = currentTaskId,
+                        triggerType = ContextCompactionTriggerType.AUTO,
+                      )
+                    }
+                    isLimitReached -> {
+                      setContextCompactionStatus(model, ContextCompactionStatus.TOKEN_LIMIT_REACHED)
+                    }
+                  }
+                } finally {
+                  if (isCurrentTurn()) {
+                    setInProgress(false)
+                  }
+                }
+                onDone()
+              }
+              is AgentEvent.Error -> {
+                Log.e(TAG, "Error occurred while running inference: ${event.errorMessage}")
+                if (isCurrentTurn()) {
+                  finishTurn(
+                    model = model,
+                    terminalStatus = ProgressPanelStatus.FAILED,
+                    turnStopped = turnStopped.get(),
+                  )
+                }
+                if (!turnStopped.get()) {
+                  onError(event.errorMessage)
+                }
+              }
+              is AgentEvent.LoopCancelled -> {
+                if (isCurrentTurn()) {
+                  finishTurn(
+                    model = model,
+                    terminalStatus = ProgressPanelStatus.CANCELLED,
+                    turnStopped = turnStopped.get(),
+                  )
+                }
               }
             }
-            setPreparing(false)
-            try {
-              persistCurrentSession(model = model, taskId = currentTaskId)
-              val isLimitReached = llmSessionManager.isTokenLimitReached(currentSessionId, model)
-              if (
-                isLimitReached &&
-                  isAutoCompactEnabled(currentTaskId) &&
-                  Config.isContextCompactEnabled()
-              ) {
-                executeCompactContext(
-                  model = model,
-                  taskId = currentTaskId,
-                  triggerType = ContextCompactionTriggerType.AUTO,
-                )
-              } else if (isLimitReached) {
-                setContextCompactionStatus(model, ContextCompactionStatus.TOKEN_LIMIT_REACHED)
-              }
-            } finally {
-              setInProgress(false)
-            }
-            onDone()
           }
-          is AgentEvent.Error -> {
-            Log.e(TAG, "Error occurred while running inference: ${event.errorMessage}")
-            if (getContextCompactionStatus(model) == ContextCompactionStatus.COMPACTING) {
-              setContextCompactionStatus(model, ContextCompactionStatus.IDLE)
-            }
-            setInProgress(false)
-            setPreparing(false)
-            onError(event.errorMessage)
+        } catch (e: CancellationException) {
+          if (isCurrentTurn()) {
+            finishTurn(
+              model = model,
+              terminalStatus = ProgressPanelStatus.CANCELLED,
+              turnStopped = turnStopped.get(),
+            )
           }
-          is AgentEvent.LoopCancelled -> {
-            if (getContextCompactionStatus(model) == ContextCompactionStatus.COMPACTING) {
-              setContextCompactionStatus(model, ContextCompactionStatus.IDLE)
-            }
-            setInProgress(false)
-            setPreparing(false)
-          }
+          throw e
+        }
+      } finally {
+        if (activeTurnStoppedByModel.remove(model.name, turnStopped)) {
+          finishTurn(
+            model = model,
+            terminalStatus = ProgressPanelStatus.FAILED,
+            turnStopped = turnStopped.get(),
+          )
         }
       }
     }
   }
 
+  private fun finishTurn(model: Model, terminalStatus: ProgressPanelStatus, turnStopped: Boolean) {
+    val resolvedStatus = if (turnStopped) ProgressPanelStatus.CANCELLED else terminalStatus
+    finalizeActiveProgressPanels(model = model, terminalStatus = resolvedStatus)
+    finalizeActiveThinkingMessage(model = model)
+    val unused = removeTrailingLoadingMessage(model = model)
+    if (!turnStopped && getContextCompactionStatus(model) == ContextCompactionStatus.COMPACTING) {
+      setContextCompactionStatus(model, ContextCompactionStatus.IDLE)
+    }
+    setInProgress(false)
+    setPreparing(false)
+  }
+
   fun stopResponse(model: Model) {
     Log.d(TAG, "Stopping response for model ${model.name}...")
+    activeTurnStoppedByModel[model.name]?.set(true)
     cancelCompaction()
     if (getContextCompactionStatus(model) == ContextCompactionStatus.COMPACTING) {
       setContextCompactionStatus(model, ContextCompactionStatus.IDLE)
     }
-    if (getLastMessage(model = model) is ChatMessageLoading) {
-      removeLastMessage(model = model)
-    }
+    val unused = removeTrailingLoadingMessage(model = model)
+    finalizeActiveProgressPanels(model = model, terminalStatus = ProgressPanelStatus.CANCELLED)
+    finalizeActiveThinkingMessage(model = model)
     sessionStoppedByModel[model.name] = true
     setInProgress(false)
+    setPreparing(false)
     runtimeExecutor.interrupt()
     Log.d(TAG, "Done stopping response")
   }
@@ -557,6 +640,7 @@ open class LlmChatViewModelBase(
   protected open fun clearConversationState(model: Model? = null) {}
 
   override fun onModelSwitchReset(prevModel: Model) {
+    activeTurnStoppedByModel.remove(prevModel.name)?.set(true)
     sessionStoppedByModel.remove(prevModel.name)
     clearConversationState(prevModel)
   }
@@ -574,6 +658,9 @@ open class LlmChatViewModelBase(
 
   /** Hook providing whether constrained decoding should be enabled by default before reset. */
   protected open fun defaultEnableConversationConstrainedDecoding(model: Model): Boolean = false
+
+  /** Hook providing the completed icon for tool progress panels created by this ViewModel. */
+  protected open fun defaultProgressPanelIcon(): ProgressPanelIcon = ProgressPanelIcon.CHECK
 
   private suspend fun executeResetSession(
     task: Task,
@@ -788,9 +875,7 @@ open class LlmChatViewModelBase(
     errorMessage: String,
   ) {
     // Remove the "loading" message.
-    if (getLastMessage(model = model) is ChatMessageLoading) {
-      removeLastMessage(model = model)
-    }
+    val unused = removeTrailingLoadingMessage(model = model)
 
     // Show error message.
     addMessage(model = model, message = ChatMessageError(content = errorMessage))
