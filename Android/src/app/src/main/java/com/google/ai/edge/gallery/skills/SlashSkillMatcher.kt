@@ -17,6 +17,8 @@
 package com.google.ai.edge.gallery.skills
 
 import com.google.ai.edge.gallery.proto.Skill
+import java.text.Normalizer
+import java.util.Locale
 
 /**
  * Active trailing `/` query parsed from user input.
@@ -38,7 +40,8 @@ data class SlashSkillMatchResult(val query: SlashSkillQuery, val matchedSkills: 
 /** Matches `/` slash-triggered skill invocations and selections against available skills. */
 object SlashSkillMatcher {
 
-  private val SEPARATOR_REGEX = Regex("[\\s_]+")
+  private val INVISIBLE_FORMAT_REGEX = Regex("\\p{Cf}+")
+  private val SEPARATOR_REGEX = Regex("[\\s\\p{Z}\\p{Pd}_]+")
 
   private data class SlashToken(
     val normalizedName: String,
@@ -47,7 +50,13 @@ object SlashSkillMatcher {
   )
 
   /** Normalizes a skill name for case-, whitespace-, and separator-insensitive lookups. */
-  fun normalizedName(name: String): String = name.trim().lowercase().replace(SEPARATOR_REGEX, "-")
+  fun normalizedName(name: String): String =
+    Normalizer.normalize(name, Normalizer.Form.NFKC)
+      .replace(INVISIBLE_FORMAT_REGEX, "")
+      .trim()
+      .lowercase(Locale.ROOT)
+      .replace(SEPARATOR_REGEX, "-")
+      .trim('-')
 
   /**
    * Returns the active trailing `/query` token if [input] ends in a whitespace-delimited token
@@ -122,13 +131,18 @@ object SlashSkillMatcher {
     }
     val skillsByNormalizedName = mutableMapOf<String, Skill>()
     for (skill in skills) {
-      skillsByNormalizedName.putIfAbsent(normalizedName(skill.name), skill)
+      val key = normalizedName(skill.name)
+      if (key.isNotEmpty()) {
+        skillsByNormalizedName.putIfAbsent(key, skill)
+      }
     }
 
     val seenNames = mutableSetOf<String>()
     val matchedSkills = mutableListOf<Skill>()
     for (token in scanSlashTokens(input)) {
-      val skill = skillsByNormalizedName[token.normalizedName]
+      val skill =
+        if (token.normalizedName.isNotEmpty()) skillsByNormalizedName[token.normalizedName]
+        else null
       if (skill != null && seenNames.add(token.normalizedName)) {
         matchedSkills.add(skill)
       }
@@ -147,9 +161,16 @@ object SlashSkillMatcher {
     if (input.isEmpty() || skillNames.isEmpty()) {
       return emptyList()
     }
-    val normalizedSkillNames = skillNames.mapTo(mutableSetOf()) { normalizedName(it) }
+    val normalizedSkillNames =
+      skillNames.mapNotNullTo(mutableSetOf()) {
+        normalizedName(it).takeIf { key -> key.isNotEmpty() }
+      }
     return scanSlashTokens(input).mapNotNull { token ->
-      if (token.normalizedName in normalizedSkillNames) token.range else null
+      if (token.normalizedName.isNotEmpty() && token.normalizedName in normalizedSkillNames) {
+        token.range
+      } else {
+        null
+      }
     }
   }
 
@@ -162,10 +183,17 @@ object SlashSkillMatcher {
     if (input.isEmpty() || skills.isEmpty()) {
       return input
     }
-    val knownSkillNames = skills.mapTo(mutableSetOf()) { normalizedName(it.name) }
+    val knownSkillNames =
+      skills.mapNotNullTo(mutableSetOf()) {
+        normalizedName(it.name).takeIf { key -> key.isNotEmpty() }
+      }
     val extraSlashRanges =
       scanSlashTokens(input).mapNotNull { token ->
-        if (token.leadingSlashCount > 1 && token.normalizedName in knownSkillNames) {
+        if (
+          token.leadingSlashCount > 1 &&
+            token.normalizedName.isNotEmpty() &&
+            token.normalizedName in knownSkillNames
+        ) {
           // Drop the extra leading slashes, keeping the final `/` before the skill name.
           token.range.first until (token.range.first + token.leadingSlashCount - 1)
         } else {

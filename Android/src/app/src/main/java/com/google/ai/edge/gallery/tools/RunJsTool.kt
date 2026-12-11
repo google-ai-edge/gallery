@@ -22,6 +22,7 @@ import com.google.ai.edge.gallery.data.DataStoreRepository
 import com.google.ai.edge.gallery.skills.SkillsProvider
 import com.google.ai.edge.gallery.skills.getJsSkillUrl
 import com.google.ai.edge.gallery.skills.getJsSkillWebviewUrl
+import com.google.ai.edge.gallery.skills.secretKey
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.squareup.moshi.JsonAdapter
@@ -33,10 +34,6 @@ private const val TAG = "AGRunJsTool"
 
 /** A single file name in a skill's scripts folder, e.g. "index.html"; no paths or URL parts. */
 private val SAFE_SCRIPT_NAME = Regex("[A-Za-z0-9_][A-Za-z0-9_.-]*")
-
-fun getSkillSecretKey(skillName: String): String {
-  return "skill___${skillName}"
-}
 
 class RunJsTool(
   private val skillsProvider: SkillsProvider,
@@ -122,11 +119,12 @@ class RunJsTool(
           )
         return@runBlocking mapOf("error" to "Permission denied by user", "status" to "failed")
       }
-      // Check secret. If a skill requires a secret and the secret is not provided, show error.
+      // Check secret. Key secrets by the resolved skill's per-install ID and origin rather than the
+      // raw model-provided skillName so look-alike names cannot access another skill's secret.
       var secret = ""
       if (skill.requireSecret) {
-        val savedSecret =
-          dataStoreRepository.readSecret(key = getSkillSecretKey(skillName = skillName))
+        val secretKey = skill.secretKey()
+        val savedSecret = dataStoreRepository.readSecret(key = secretKey)
         if (savedSecret == null || savedSecret.isEmpty()) {
           val action =
             AskInfoToolAction(
@@ -139,11 +137,8 @@ class RunJsTool(
           executionContext?.actionChannel?.send(action)
           secret = action.result.await()
           if (secret.isNotEmpty()) {
-            dataStoreRepository.saveSecret(
-              key = getSkillSecretKey(skillName = skillName),
-              value = secret,
-            )
-            Log.d(TAG, "Got Secret from ask info dialog: ${secret.substring(0, 3)}")
+            dataStoreRepository.saveSecret(key = secretKey, value = secret)
+            Log.d(TAG, "Got Secret from ask info dialog for skill '${skill.name}'")
           } else {
             Log.d(TAG, "The ask info dialog got cancelled. No secret.")
           }
@@ -159,9 +154,9 @@ class RunJsTool(
         ?.actionChannel
         ?.send(
           SkillProgressToolAction(
-            label = "Calling JS script \"${skillName}/${scriptName}\"",
+            label = "Calling JS script \"${skill.name}/${scriptName}\"",
             inProgress = true,
-            addItemTitle = "Call JS script: \"${skillName}/${scriptName}\"",
+            addItemTitle = "Call JS script: \"${skill.name}/${scriptName}\"",
             addItemDescription = "- URL: ${url.replace(LOCAL_URL_BASE, "")}\n- Data: $data",
             customData = skill,
           )

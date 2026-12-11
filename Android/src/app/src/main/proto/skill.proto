@@ -55,4 +55,8 @@ message Skill {
 
   // Whether the user explicitly modified the selection of this skill.
   bool user_modified_selection = 11;
+
+  // Unique per-installation identifier assigned when a skill is installed or
+  // migrated. Never shared across different installs or replacements.
+  string install_id = 12;
 }
