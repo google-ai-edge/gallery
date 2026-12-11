@@ -27,6 +27,7 @@ import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 
@@ -40,7 +41,7 @@ class RunJsTool(
   private val dataStoreRepository: DataStoreRepository,
 ) : ToolDefinition {
   override val alwaysAllow: Boolean = true
-  override var executionContext: ToolExecutionContext? = null
+  @Volatile override var executionContext: ToolExecutionContext? = null
 
   var resultImageToShow: CallJsSkillResultImage? = null
   var resultWebviewToShow: CallJsSkillResultWebview? = null
@@ -56,6 +57,7 @@ class RunJsTool(
     )
     data: String,
   ): Map<String, Any> {
+    val turnExecutionContext = executionContext
     return runBlocking(Dispatchers.Default) {
       Log.d(
         TAG,
@@ -63,19 +65,25 @@ class RunJsTool(
           "\n- skillName: ${skillName}\n- scriptName: ${scriptName}\n- data: ${data}\n",
       )
 
+      val toolCall =
+        ToolCallInfo(
+          toolName = "run_js",
+          args = mapOf("skillName" to skillName, "scriptName" to scriptName),
+        )
       val skill = skillsProvider.loadSkill(skillName)
 
       if (skill == null) {
-        executionContext
-          ?.actionChannel
-          ?.send(
-            SkillProgressToolAction(
-              label = "Failed to call skill \"$skillName\"",
-              inProgress = false,
-            )
+        turnExecutionContext?.reportProgress(
+          ToolProgressEvent.failed(
+            progressTitle = ToolProgressTitle.CallSkillFailed(skillName),
+            toolCall = toolCall,
           )
+        )
         return@runBlocking mapOf("error" to "Skill \"$skillName\" not found", "status" to "failed")
       }
+
+      val scriptPath = "${skill.name}/$scriptName"
+      val scriptProgressTitle = ToolProgressTitle.CallJsScript(scriptPath)
 
       // The script name is model-controlled. Only accept a plain file name, so that it can neither
       // reach another skill's scripts (e.g. "../") nor smuggle data in a query or fragment.
@@ -95,6 +103,15 @@ class RunJsTool(
               TAG,
               "Rejected invalid scriptName or unset JS skill URL for skill \"${skill.name}\"",
             )
+            turnExecutionContext?.reportProgress(
+              ToolProgressEvent.failed(
+                progressTitle = scriptProgressTitle,
+                progressStepTitle = ToolProgressStepTitle.CallJsScript(scriptPath),
+                addItemDescription = "Invalid script path or JS Skill URL not set properly",
+                skill = skill,
+                toolCall = toolCall,
+              )
+            )
             return@runBlocking mapOf(
               "error" to "Invalid script path or JS Skill URL not set properly",
               "status" to "failed",
@@ -104,7 +121,7 @@ class RunJsTool(
       // Once sensitive user data may be in the conversation, a third-party skill only runs with the
       // user's consent, since its script could send that data off the device.
       val runAllowed =
-        executionContext?.requestSkillRun(
+        turnExecutionContext?.requestSkillRun(
           skillName = skill.name,
           isBuiltIn = skill.builtIn,
           scriptName = scriptName,
@@ -112,14 +129,13 @@ class RunJsTool(
         ) ?: false
       if (!runAllowed) {
         Log.w(TAG, "User did not allow skill '${skill.name}' to run with sensitive data in context")
-        executionContext
-          ?.actionChannel
-          ?.send(
-            SkillProgressToolAction(
-              label = "Permission denied for skill \"${skill.name}\"",
-              inProgress = false,
-            )
+        turnExecutionContext?.reportProgress(
+          ToolProgressEvent.failed(
+            progressTitle = ToolProgressTitle.SkillPermissionDenied(skill.name),
+            skill = skill,
+            toolCall = toolCall,
           )
+        )
         return@runBlocking mapOf("error" to "Permission denied by user", "status" to "failed")
       }
       // Check secret. Key secrets by the resolved skill's per-install ID and origin rather than the
@@ -137,7 +153,7 @@ class RunJsTool(
                   "The JS script needs a secret (API key / token) to proceed:"
                 },
             )
-          executionContext?.actionChannel?.send(action)
+          turnExecutionContext?.actionChannel?.send(action)
           secret = action.result.await()
           if (secret.isNotEmpty()) {
             dataStoreRepository.saveSecret(key = secretKey, value = secret)
@@ -153,17 +169,15 @@ class RunJsTool(
       Log.d(TAG, "Calling JS script.\n- url: $url\n- data: $data")
 
       // Update progress.
-      executionContext
-        ?.actionChannel
-        ?.send(
-          SkillProgressToolAction(
-            label = "Calling JS script \"${skill.name}/${scriptName}\"",
-            inProgress = true,
-            addItemTitle = "Call JS script: \"${skill.name}/${scriptName}\"",
-            addItemDescription = "- URL: ${url.replace(LOCAL_URL_BASE, "")}\n- Data: $data",
-            customData = skill,
-          )
+      turnExecutionContext?.reportProgress(
+        ToolProgressEvent.inProgress(
+          progressTitle = scriptProgressTitle,
+          progressStepTitle = ToolProgressStepTitle.CallJsScript(scriptPath),
+          addItemDescription = "- URL: ${url.replace(LOCAL_URL_BASE, "")}\n- Data: $data",
+          skill = skill,
+          toolCall = toolCall,
         )
+      )
 
       // Actually run it and wait for the result.
       val action =
@@ -173,8 +187,33 @@ class RunJsTool(
           secret = secret,
           skillName = skill.name,
         )
-      executionContext?.actionChannel?.send(action)
-      val result = action.result.await()
+      val result =
+        try {
+          turnExecutionContext?.actionChannel?.send(action)
+          action.result.await()
+        } catch (e: CancellationException) {
+          turnExecutionContext?.reportProgress(
+            ToolProgressEvent.cancelled(
+              progressTitle = scriptProgressTitle,
+              skill = skill,
+              toolCall = toolCall,
+            )
+          )
+          throw e
+        } catch (e: Exception) {
+          val errorMessage = e.message ?: "Unknown error"
+          Log.e(TAG, "Error running JS script \"$scriptPath\"", e)
+          turnExecutionContext?.reportProgress(
+            ToolProgressEvent.failed(
+              progressTitle = scriptProgressTitle,
+              progressStepTitle = ToolProgressStepTitle.CallJsScriptFailed(scriptPath),
+              addItemDescription = errorMessage,
+              skill = skill,
+              toolCall = toolCall,
+            )
+          )
+          return@runBlocking mapOf("error" to errorMessage, "status" to "failed")
+        }
 
       // Try to parse result to CallJsSkillResult.
       val moshi: Moshi = Moshi.Builder().build()
@@ -186,10 +225,28 @@ class RunJsTool(
       // Error responses take precedence over empty payload fields so {"error": "..."} fails
       // cleanly.
       when {
-        error != null -> mapOf("error" to error, "status" to "failed")
+        error != null -> {
+          turnExecutionContext?.reportProgress(
+            ToolProgressEvent.failed(
+              progressTitle = scriptProgressTitle,
+              progressStepTitle = ToolProgressStepTitle.CallJsScriptFailed(scriptPath),
+              addItemDescription = error,
+              skill = skill,
+              toolCall = toolCall,
+            )
+          )
+          mapOf("error" to error, "status" to "failed")
+        }
         // Failed to parse or unstructured payload: treat the raw output as the result string.
         resultJson == null ||
           (resultJson.result == null && resultJson.webview == null && resultJson.image == null) -> {
+          turnExecutionContext?.reportProgress(
+            ToolProgressEvent.completed(
+              progressTitle = scriptProgressTitle,
+              skill = skill,
+              toolCall = toolCall,
+            )
+          )
           mapOf("result" to result, "status" to "succeeded")
         }
         // Non-error cases.
@@ -212,6 +269,13 @@ class RunJsTool(
             }
           }
           Log.d(TAG, "Result: ${resultJson.result}")
+          turnExecutionContext?.reportProgress(
+            ToolProgressEvent.completed(
+              progressTitle = scriptProgressTitle,
+              skill = skill,
+              toolCall = toolCall,
+            )
+          )
           mapOf("result" to (resultJson.result ?: ""), "status" to "succeeded")
         }
       }

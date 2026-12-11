@@ -30,10 +30,12 @@ import com.google.ai.edge.gallery.tools.ToolsProvider
 import com.google.ai.edge.litertlm.Contents
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.onFailure
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 
 private const val TAG = "AGDefaultAgentRuntimeExecutor"
@@ -46,11 +48,11 @@ private const val TAG = "AGDefaultAgentRuntimeExecutor"
  * Does not implement an outer agent loop; multi-step tool-calling loops only occur when supported
  * natively by the underlying model runtime.
  *
- * This implementation is thread-safe and lock-free. Internal session state such as the active model
- * and tool execution context is encapsulated within an immutable structure managed by an atomic
- * reference. This allows lifecycle operations ([initialize], [executeStream], [interrupt], and
- * [cleanUp]) to be invoked safely across concurrent threads or coroutines without contention, race
- * conditions, or deadlocks.
+ * This implementation is thread-safe. Active session state is encapsulated in an immutable
+ * [ActiveSession] managed via an [AtomicReference], while turn-scoped tool attachment and terminal
+ * stream closure are coordinated under dedicated lightweight synchronization guards
+ * (`toolAttachLock` and `streamLock`) so concurrent lifecycle calls ([initialize], [executeStream],
+ * [interrupt], and [cleanUp]) cannot leak callbacks or drop causal progress events.
  *
  * @property skillsProvider Provider for retrieving active skills.
  * @property toolsProvider Provider for retrieving available tools.
@@ -74,6 +76,9 @@ open class DefaultAgentRuntimeExecutor(
   /** Atomic reference to the active session. */
   private val activeSession = AtomicReference<ActiveSession?>(null)
 
+  /** Serializes tool context attachment/detachment across turns and initialization. */
+  private val toolAttachLock = Any()
+
   override val activeSessionId: String?
     get() = llmSessionManager.activeSessionId
 
@@ -87,7 +92,7 @@ open class DefaultAgentRuntimeExecutor(
    * data.
    *
    * Some callers re-create the conversation without an action channel; the previous one is kept
-   * then, so that tools can still show progress and ask the user for permission.
+   * then, so that tools can still issue interactive permission and JS execution requests.
    */
   private fun toolExecutionContextFor(
     sessionId: String,
@@ -139,10 +144,12 @@ open class DefaultAgentRuntimeExecutor(
     // AICore runs chat-only through AICoreModelHelper; skip LiteRT tool bindings so tool wrappers
     // and their lazy dependencies are not initialized or attached.
     if (!isAiCore) {
-      toolDispatcher.setupExecutionContext(
-        tools = toolsProvider.getAvailableTools(),
-        context = executionContext,
-      )
+      synchronized(toolAttachLock) {
+        toolDispatcher.setupExecutionContext(
+          tools = toolsProvider.getAvailableTools(),
+          context = executionContext,
+        )
+      }
     }
 
     // Load the runtime without a conversation, then create the conversation exactly once through
@@ -186,81 +193,128 @@ open class DefaultAgentRuntimeExecutor(
   override fun executeStream(
     context: AgentExecutionContext,
     request: AgentRequest,
-  ): Flow<AgentEvent> = callbackFlow {
-    emitEvent(AgentEvent.LoopInitiated(request = request))
+  ): Flow<AgentEvent> =
+    callbackFlow {
+        emitEvent(AgentEvent.LoopInitiated(request = request))
 
-    val session =
-      activeSession.get() ?: error("Model not initialized in DefaultAgentRuntimeExecutor")
-    val curModel = session.sessionConfig.model
+        val session =
+          activeSession.get() ?: error("Model not initialized in DefaultAgentRuntimeExecutor")
+        val curModel = session.sessionConfig.model
+        val sessionId =
+          (request.metadata[AgentRequest.SESSION_ID] as? String)
+            ?: llmSessionManager.activeSessionId
+            ?: error("No active session in LlmSessionManager")
 
-    if (!curModel.isAiCore) {
-      toolDispatcher.setupExecutionContext(
-        tools = toolsProvider.getAvailableTools(),
-        context = session.toolExecutionContext,
-      )
-    }
+        val images =
+          request.attachments.filterIsInstance<Attachment.ImageBitmap>().map { it.bitmap }
+        val audioClips =
+          request.attachments.filterIsInstance<Attachment.AudioBytes>().map { it.audioBytes }
+        val extraContext =
+          (request.metadata[AgentRequest.LITERTLM_EXTRA_CONTEXT] as? Map<*, *>)
+            ?.entries
+            ?.mapNotNull { (k, v) -> if (k is String && v is String) k to v else null }
+            ?.toMap() ?: emptyMap()
 
-    val images = request.attachments.filterIsInstance<Attachment.ImageBitmap>().map { it.bitmap }
-    val audioClips =
-      request.attachments.filterIsInstance<Attachment.AudioBytes>().map { it.audioBytes }
-
-    val finalResponse = StringBuilder()
-    val extraContext =
-      (request.metadata[AgentRequest.LITERTLM_EXTRA_CONTEXT] as? Map<*, *>)
-        ?.entries
-        ?.mapNotNull { (k, v) -> if (k is String && v is String) k to v else null }
-        ?.toMap() ?: emptyMap()
-    val sessionId =
-      (request.metadata[AgentRequest.SESSION_ID] as? String)
-        ?: llmSessionManager.activeSessionId
-        ?: error("No active session in LlmSessionManager")
-
-    val resultListener = { partialResult: String, done: Boolean, partialThinking: String? ->
-      if (!partialResult.startsWith("<ctrl")) {
-        if (partialResult.isNotEmpty() || !partialThinking.isNullOrEmpty() || done) {
-          emitEvent(
-            AgentEvent.StreamToken(token = partialResult, thinking = partialThinking, done = done)
+        val streamLock = Any()
+        var streamOpen = true
+        val turnToolContext =
+          session.toolExecutionContext.copy(
+            onProgress = { progress ->
+              synchronized(streamLock) {
+                if (streamOpen) {
+                  emitEvent(AgentEvent.ToolProgress(progress = progress))
+                }
+              }
+            }
           )
+        val tools = if (curModel.isAiCore) emptyList() else toolsProvider.getAvailableTools()
+
+        fun detachTools() {
+          synchronized(streamLock) { streamOpen = false }
+          if (tools.isEmpty()) return
+          synchronized(toolAttachLock) {
+            for (tool in tools) {
+              if (tool.executionContext === turnToolContext) {
+                tool.onAttach(session.toolExecutionContext)
+              }
+            }
+          }
         }
-        if (partialResult.isNotEmpty()) {
-          finalResponse.append(partialResult)
+
+        try {
+          if (!curModel.isAiCore) {
+            synchronized(toolAttachLock) {
+              toolDispatcher.setupExecutionContext(tools = tools, context = turnToolContext)
+            }
+          }
+
+          val finalResponse = StringBuilder()
+
+          val resultListener = { partialResult: String, done: Boolean, partialThinking: String? ->
+            synchronized(streamLock) {
+              if (streamOpen) {
+                if (!partialResult.startsWith("<ctrl")) {
+                  if (partialResult.isNotEmpty() || !partialThinking.isNullOrEmpty() || done) {
+                    emitEvent(
+                      AgentEvent.StreamToken(
+                        token = partialResult,
+                        thinking = partialThinking,
+                        done = done,
+                      )
+                    )
+                  }
+                  if (partialResult.isNotEmpty()) {
+                    finalResponse.append(partialResult)
+                  }
+                }
+                if (done) {
+                  streamOpen = false
+                  emitEvent(AgentEvent.LoopTerminated(finalResponse = finalResponse.toString()))
+                  close()
+                }
+              }
+            }
+          }
+
+          val cleanUpListener = {
+            synchronized(streamLock) {
+              if (streamOpen) {
+                streamOpen = false
+                emitEvent(AgentEvent.LoopCancelled)
+                close()
+              }
+            }
+          }
+
+          val onError = { errorMsg: String ->
+            Log.e(TAG, "Error in AgentLoop inference: $errorMsg")
+            synchronized(streamLock) {
+              if (streamOpen) {
+                streamOpen = false
+                emitEvent(AgentEvent.Error(errorMessage = errorMsg))
+                close()
+              }
+            }
+          }
+
+          llmSessionManager.generateResponse(
+            sessionId = sessionId,
+            model = curModel,
+            input = request.query,
+            resultListener = resultListener,
+            cleanUpListener = cleanUpListener,
+            onError = onError,
+            images = images,
+            audioClips = audioClips,
+            extraContext = extraContext,
+          )
+
+          awaitClose { detachTools() }
+        } finally {
+          detachTools()
         }
       }
-      if (done) {
-        emitEvent(AgentEvent.LoopTerminated(finalResponse = finalResponse.toString()))
-        close()
-      }
-    }
-
-    val cleanUpListener = {
-      emitEvent(AgentEvent.LoopCancelled)
-      close()
-      Unit
-    }
-
-    val onError = { errorMsg: String ->
-      Log.e(TAG, "Error in AgentLoop inference: $errorMsg")
-      emitEvent(AgentEvent.Error(errorMessage = errorMsg))
-      close()
-      Unit
-    }
-
-    llmSessionManager.generateResponse(
-      sessionId = sessionId,
-      model = curModel,
-      input = request.query,
-      resultListener = resultListener,
-      cleanUpListener = cleanUpListener,
-      onError = onError,
-      images = images,
-      audioClips = audioClips,
-      extraContext = extraContext,
-    )
-
-    awaitClose {
-      // Clean up when flow collection is cancelled
-    }
-  }
+      .buffer(Channel.UNLIMITED)
 
   override suspend fun execute(
     context: AgentExecutionContext,
@@ -320,10 +374,12 @@ open class DefaultAgentRuntimeExecutor(
     )
 
     if (!isAiCore) {
-      toolDispatcher.setupExecutionContext(
-        tools = toolsProvider.getAvailableTools(),
-        context = executionContext,
-      )
+      synchronized(toolAttachLock) {
+        toolDispatcher.setupExecutionContext(
+          tools = toolsProvider.getAvailableTools(),
+          context = executionContext,
+        )
+      }
     }
 
     llmSessionManager.resetSession(

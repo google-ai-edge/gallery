@@ -28,38 +28,36 @@ private const val TAG = "AGLoadSkillTool"
 
 class LoadSkillTool(private val skillsProvider: SkillsProvider) : ToolDefinition {
   override val alwaysAllow: Boolean = true
-  override var executionContext: ToolExecutionContext? = null
+  @Volatile override var executionContext: ToolExecutionContext? = null
 
   /** Loads skill. */
   @Tool(description = "Loads a skill.")
   fun loadSkill(
     @ToolParam(description = "The name of the skill to load.") skillName: String
   ): Map<String, String> {
+    val turnExecutionContext = executionContext
     return runBlocking(Dispatchers.Default) {
       val skill = skillsProvider.loadSkill(skillName)
       val skillContent = skill?.getSkillContent() ?: "Skill not found"
+      val toolCall = ToolCallInfo(toolName = "load_skill", args = mapOf("skillName" to skillName))
       Log.d(TAG, "load skill. Skill content:\n$skillContent")
       if (skill != null) {
-        executionContext
-          ?.actionChannel
-          ?.send(
-            SkillProgressToolAction(
-              label = "Loading skill \"${skill.name}\"",
-              inProgress = true,
-              addItemTitle = "Load \"${skill.name}\"",
-              addItemDescription = "Description: ${skill.description}",
-              customData = skill,
-            )
+        turnExecutionContext?.reportProgress(
+          ToolProgressEvent.completed(
+            progressTitle = ToolProgressTitle.LoadSkill(skill.name),
+            progressStepTitle = ToolProgressStepTitle.LoadSkill(skill.name),
+            addItemDescription = "Description: ${skill.description}",
+            skill = skill,
+            toolCall = toolCall,
           )
+        )
       } else {
-        executionContext
-          ?.actionChannel
-          ?.send(
-            SkillProgressToolAction(
-              label = "Failed to load skill \"$skillName\"",
-              inProgress = false,
-            )
+        turnExecutionContext?.reportProgress(
+          ToolProgressEvent.failed(
+            progressTitle = ToolProgressTitle.LoadSkill(skillName),
+            toolCall = toolCall,
           )
+        )
       }
 
       mapOf("skill_name" to (skill?.name ?: skillName), "skill_instructions" to skillContent)

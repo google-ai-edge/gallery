@@ -23,6 +23,7 @@ import com.google.ai.edge.gallery.intents.IntentHandler
 import com.google.ai.edge.gallery.skills.SkillsProvider
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 
@@ -31,7 +32,7 @@ private const val TAG = "AGRunIntentTool"
 class RunIntentTool(private val context: Context, private val skillsProvider: SkillsProvider) :
   ToolDefinition {
   override val alwaysAllow: Boolean = true
-  override var executionContext: ToolExecutionContext? = null
+  @Volatile override var executionContext: ToolExecutionContext? = null
 
   /** Run an Android intent */
   @Tool(
@@ -45,6 +46,7 @@ class RunIntentTool(private val context: Context, private val skillsProvider: Sk
     )
     parameters: String,
   ): Map<String, String> {
+    val turnExecutionContext = executionContext
     return runBlocking(Dispatchers.Default) {
       val intentAction = IntentAction.from(intent)
       if (intentAction == null) {
@@ -55,40 +57,71 @@ class RunIntentTool(private val context: Context, private val skillsProvider: Sk
           entityType = "Intent",
         )
       }
+      val toolCall = ToolCallInfo(toolName = "perform_action", args = mapOf("action" to intent))
       val sensitiveDataType = intentAction.sensitiveDataType()
       val readAllowed =
         sensitiveDataType == null ||
-          executionContext?.requestSensitiveRead(type = sensitiveDataType, details = parameters)
+          turnExecutionContext?.requestSensitiveRead(type = sensitiveDataType, details = parameters)
             ?: false
       if (!readAllowed) {
         Log.w(TAG, "User did not allow intent '$intent' to read $sensitiveDataType data")
-        executionContext
-          ?.actionChannel
-          ?.send(
-            SkillProgressToolAction(
-              label = "Permission denied for intent \"$intent\"",
-              inProgress = false,
-            )
+        turnExecutionContext?.reportProgress(
+          ToolProgressEvent.failed(
+            progressTitle = ToolProgressTitle.IntentPermissionDenied(intent),
+            toolCall = toolCall,
           )
+        )
         return@runBlocking mapOf("error" to "Permission denied by user", "status" to "failed")
       }
       Log.d(TAG, "Run intent. Intent: '$intent', parameters: '$parameters'")
-      executionContext
-        ?.actionChannel
-        ?.send(
-          SkillProgressToolAction(
-            label = "Executing intent \"$intent\"",
-            inProgress = true,
-            addItemTitle = "Execute intent \"$intent\"",
-            addItemDescription = "Parameters: $parameters",
+      val intentProgressTitle = ToolProgressTitle.ExecuteIntent(intent)
+      turnExecutionContext?.reportProgress(
+        ToolProgressEvent.inProgress(
+          progressTitle = intentProgressTitle,
+          progressStepTitle = ToolProgressStepTitle.ExecuteIntent(intent),
+          addItemDescription = "Parameters: $parameters",
+          toolCall = toolCall,
+        )
+      )
+      val res =
+        try {
+          IntentHandler.handleAction(context, intent, parameters) { permission ->
+            val permissionAction = RequestPermissionToolAction(permission = permission)
+            turnExecutionContext?.actionChannel?.send(permissionAction)
+            permissionAction.result.await()
+          }
+        } catch (e: CancellationException) {
+          turnExecutionContext?.reportProgress(
+            ToolProgressEvent.cancelled(progressTitle = intentProgressTitle, toolCall = toolCall)
+          )
+          throw e
+        } catch (e: Exception) {
+          val errorMessage = e.message ?: "Unknown error"
+          Log.e(TAG, "Error executing intent \"$intent\"", e)
+          turnExecutionContext?.reportProgress(
+            ToolProgressEvent.failed(
+              progressTitle = intentProgressTitle,
+              progressStepTitle = ToolProgressStepTitle.ExecuteIntentFailed(intent),
+              addItemDescription = errorMessage,
+              toolCall = toolCall,
+            )
+          )
+          return@runBlocking mapOf("status" to "failed", "error" to errorMessage)
+        }
+      if (res == "failed" || res.startsWith("failed:")) {
+        turnExecutionContext?.reportProgress(
+          ToolProgressEvent.failed(
+            progressTitle = intentProgressTitle,
+            progressStepTitle = ToolProgressStepTitle.IntentResult,
+            addItemDescription = res,
+            toolCall = toolCall,
           )
         )
-      val res =
-        IntentHandler.handleAction(context, intent, parameters) { permission ->
-          val permissionAction = RequestPermissionToolAction(permission = permission)
-          executionContext?.actionChannel?.send(permissionAction)
-          permissionAction.result.await()
-        }
+      } else {
+        turnExecutionContext?.reportProgress(
+          ToolProgressEvent.completed(progressTitle = intentProgressTitle, toolCall = toolCall)
+        )
+      }
       return@runBlocking mapOf("action" to intent, "parameters" to parameters, "result" to res)
     }
   }

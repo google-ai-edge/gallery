@@ -43,10 +43,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -57,10 +61,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.vectorResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.google.ai.edge.gallery.R
+import com.google.ai.edge.gallery.tools.ProgressPanelStatus
+import com.google.ai.edge.gallery.tools.ToolProgressStepTitle
+import com.google.ai.edge.gallery.tools.ToolProgressTitle
 
 private const val MAX_DESCRIPTION_LINES = 5
 
@@ -72,10 +83,22 @@ private const val MAX_DESCRIPTION_LINES = 5
 fun MessageBodyCollapsableProgressPanel(message: ChatMessageCollapsableProgressPanel) {
   var isExpanded by remember { mutableStateOf(false) }
   var showLogsViewer by remember { mutableStateOf(false) }
+  val statusDescription =
+    stringResource(
+      when (message.status) {
+        ProgressPanelStatus.IN_PROGRESS -> R.string.cd_progress_panel_in_progress
+        ProgressPanelStatus.COMPLETED -> R.string.cd_progress_panel_completed
+        ProgressPanelStatus.FAILED -> R.string.cd_progress_panel_failed
+        ProgressPanelStatus.CANCELLED -> R.string.cd_progress_panel_cancelled
+      }
+    )
+
+  val displayTitle = message.progressTitle?.localizedTitle(message.status) ?: message.title
 
   Column(
     modifier =
       Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh)
+        .semantics { stateDescription = statusDescription }
         .clickable { isExpanded = !isExpanded }
         .fillMaxWidth()
   ) {
@@ -90,23 +113,47 @@ fun MessageBodyCollapsableProgressPanel(message: ChatMessageCollapsableProgressP
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        // Spinner on the most left when loading
+        // Leading status indicator on the left.
         Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
-          if (message.inProgress) {
-            CircularProgressIndicator(
-              modifier = Modifier.size(16.dp),
-              strokeWidth = 2.dp,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          } else {
-            Icon(message.doneIcon, contentDescription = null, modifier = Modifier.size(24.dp))
+          when (message.status) {
+            ProgressPanelStatus.IN_PROGRESS ->
+              CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            ProgressPanelStatus.COMPLETED ->
+              Icon(
+                imageVector =
+                  when (message.completedIcon) {
+                    ProgressPanelIcon.CHECK -> Icons.Rounded.Check
+                    ProgressPanelIcon.SKILL -> ImageVector.vectorResource(R.drawable.skill)
+                  },
+                contentDescription = null,
+                modifier = Modifier.size(24.dp),
+                tint = LocalContentColor.current,
+              )
+            ProgressPanelStatus.FAILED ->
+              Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                modifier = Modifier.size(24.dp),
+                tint = MaterialTheme.colorScheme.error,
+              )
+            ProgressPanelStatus.CANCELLED ->
+              Icon(
+                imageVector = Icons.Rounded.Cancel,
+                contentDescription = null,
+                modifier = Modifier.size(24.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
           }
         }
 
         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
           // Title.
           AnimatedContent(
-            targetState = message.title,
+            targetState = displayTitle,
             transitionSpec = {
               slideInVertically { it } + fadeIn() togetherWith
                 slideOutVertically { -it } + fadeOut()
@@ -121,7 +168,8 @@ fun MessageBodyCollapsableProgressPanel(message: ChatMessageCollapsableProgressP
       Icon(
         imageVector =
           if (isExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-        contentDescription = if (isExpanded) "Collapse panel" else "Expand panel",
+        contentDescription =
+          stringResource(if (isExpanded) R.string.cd_collapse_icon else R.string.cd_expand_icon),
       )
     }
 
@@ -164,7 +212,7 @@ fun MessageBodyCollapsableProgressPanel(message: ChatMessageCollapsableProgressP
             Column() {
               // Title.
               Text(
-                item.title,
+                item.progressStepTitle?.localizedTitle() ?: item.title,
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.padding(bottom = 2.dp),
               )
@@ -212,3 +260,82 @@ fun MessageBodyCollapsableProgressPanel(message: ChatMessageCollapsableProgressP
     LogsViewer(logs = message.logMessages, onDismissRequest = { showLogsViewer = false })
   }
 }
+
+@Composable
+private fun ToolProgressTitle.localizedTitle(status: ProgressPanelStatus): String =
+  when (this) {
+    is ToolProgressTitle.LoadSkill ->
+      stringResource(
+        when (status) {
+          ProgressPanelStatus.IN_PROGRESS -> R.string.tool_progress_loading_skill
+          ProgressPanelStatus.COMPLETED -> R.string.tool_progress_loaded_skill
+          ProgressPanelStatus.FAILED -> R.string.tool_progress_failed_load_skill
+          ProgressPanelStatus.CANCELLED -> R.string.tool_progress_stopped_loading_skill
+        },
+        skillName,
+      )
+    is ToolProgressTitle.CallJsScript ->
+      stringResource(
+        when (status) {
+          ProgressPanelStatus.IN_PROGRESS -> R.string.tool_progress_calling_js_script
+          ProgressPanelStatus.COMPLETED -> R.string.tool_progress_called_js_script
+          ProgressPanelStatus.FAILED -> R.string.tool_progress_failed_call_js_script
+          ProgressPanelStatus.CANCELLED -> R.string.tool_progress_stopped_calling_js_script
+        },
+        scriptPath,
+      )
+    is ToolProgressTitle.CallSkillFailed ->
+      stringResource(R.string.tool_progress_failed_call_skill, skillName)
+    is ToolProgressTitle.SkillPermissionDenied ->
+      stringResource(R.string.tool_progress_permission_denied_skill, skillName)
+    is ToolProgressTitle.ExecuteIntent ->
+      stringResource(
+        when (status) {
+          ProgressPanelStatus.IN_PROGRESS -> R.string.tool_progress_executing_intent
+          ProgressPanelStatus.COMPLETED -> R.string.tool_progress_executed_intent
+          ProgressPanelStatus.FAILED -> R.string.tool_progress_failed_execute_intent
+          ProgressPanelStatus.CANCELLED -> R.string.tool_progress_stopped_executing_intent
+        },
+        intent,
+      )
+    is ToolProgressTitle.IntentPermissionDenied ->
+      stringResource(R.string.tool_progress_permission_denied_intent, intent)
+    is ToolProgressTitle.CallMcpTool ->
+      stringResource(
+        when (status) {
+          ProgressPanelStatus.IN_PROGRESS -> R.string.tool_progress_calling_mcp_tool
+          ProgressPanelStatus.COMPLETED -> R.string.tool_progress_called_mcp_tool
+          ProgressPanelStatus.FAILED -> R.string.tool_progress_failed_call_mcp_tool
+          ProgressPanelStatus.CANCELLED -> R.string.tool_progress_stopped_calling_mcp_tool
+        },
+        toolName,
+      )
+    is ToolProgressTitle.McpToolSucceeded ->
+      stringResource(R.string.tool_progress_succeeded_calling_mcp_tool, toolName)
+    is ToolProgressTitle.McpPermissionDenied ->
+      stringResource(R.string.tool_progress_permission_denied_mcp_tool, toolName)
+    is ToolProgressTitle.Literal -> formatEnglish(status)
+  }
+
+@Composable
+private fun ToolProgressStepTitle.localizedTitle(): String =
+  when (this) {
+    is ToolProgressStepTitle.LoadSkill ->
+      stringResource(R.string.tool_progress_step_load_skill, skillName)
+    is ToolProgressStepTitle.CallJsScript ->
+      stringResource(R.string.tool_progress_step_call_js_script, scriptPath)
+    is ToolProgressStepTitle.CallJsScriptFailed ->
+      stringResource(R.string.tool_progress_step_call_js_script_failed, scriptPath)
+    is ToolProgressStepTitle.ExecuteIntent ->
+      stringResource(R.string.tool_progress_step_execute_intent, intent)
+    is ToolProgressStepTitle.ExecuteIntentFailed ->
+      stringResource(R.string.tool_progress_step_execute_intent_failed, intent)
+    ToolProgressStepTitle.IntentResult -> stringResource(R.string.tool_progress_step_result)
+    is ToolProgressStepTitle.CallMcpTool ->
+      stringResource(R.string.tool_progress_step_call_mcp_tool, toolName)
+    is ToolProgressStepTitle.CallMcpToolSucceeded ->
+      stringResource(R.string.tool_progress_step_call_mcp_tool_succeeded, toolName)
+    is ToolProgressStepTitle.CallMcpToolFailed ->
+      stringResource(R.string.tool_progress_step_call_mcp_tool_failed, toolName)
+    is ToolProgressStepTitle.Literal -> formatEnglish()
+  }

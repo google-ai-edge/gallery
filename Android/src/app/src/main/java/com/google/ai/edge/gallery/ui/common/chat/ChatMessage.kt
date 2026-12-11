@@ -20,15 +20,17 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
 import androidx.annotation.StringRes
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.Dp
 import com.google.ai.edge.gallery.agent.sessions.formatAttachedFilePrompt
 import com.google.ai.edge.gallery.common.Classification
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.PromptTemplate
+import com.google.ai.edge.gallery.proto.Skill
+import com.google.ai.edge.gallery.tools.ProgressPanelStatus
+import com.google.ai.edge.gallery.tools.ToolProgressEvent
+import com.google.ai.edge.gallery.tools.ToolProgressStepTitle
+import com.google.ai.edge.gallery.tools.ToolProgressTitle
 import com.google.ai.edge.litertlm.Message
 import java.util.UUID
 import kotlinx.coroutines.sync.Mutex
@@ -454,7 +456,11 @@ class ChatMessageWebView(
   }
 }
 
-data class ProgressPanelItem(val title: String, val description: String)
+data class ProgressPanelItem(
+  val title: String,
+  val description: String,
+  val progressStepTitle: ToolProgressStepTitle? = null,
+)
 
 enum class LogMessageLevel {
   Info,
@@ -469,31 +475,159 @@ data class LogMessage(
   val message: String = "",
 )
 
+/** Domain icon identifier shown when a [ChatMessageCollapsableProgressPanel] completes. */
+enum class ProgressPanelIcon {
+  CHECK,
+  SKILL,
+}
+
 /** Chat message for showing a collapsable progress panel. */
 class ChatMessageCollapsableProgressPanel(
   val title: String,
-  val inProgress: Boolean,
+  val status: ProgressPanelStatus,
   override val accelerator: String,
-  val doneIcon: ImageVector = Icons.Rounded.Check,
+  val completedTitle: String = title,
+  val failedTitle: String = title,
+  val cancelledTitle: String = title,
+  val progressTitle: ToolProgressTitle? = null,
+  val completedIcon: ProgressPanelIcon = ProgressPanelIcon.CHECK,
   val items: List<ProgressPanelItem> = listOf(),
   val logMessages: List<LogMessage> = listOf(),
-  val customData: Any? = null,
+  val skill: Skill? = null,
+  override val hideSenderLabel: Boolean = false,
+  override val id: String = UUID.randomUUID().toString(),
 ) :
   ChatMessage(
     type = ChatMessageType.COLLAPSABLE_PROGRESS_PANEL,
     side = ChatSide.AGENT,
     accelerator = accelerator,
+    hideSenderLabel = hideSenderLabel,
+    id = id,
   ) {
-  override fun clone(): ChatMessageCollapsableProgressPanel {
-    return ChatMessageCollapsableProgressPanel(
+  /** Whether this progress panel is actively running. */
+  val inProgress: Boolean
+    get() = status == ProgressPanelStatus.IN_PROGRESS
+
+  private fun copy(
+    title: String = this.title,
+    status: ProgressPanelStatus = this.status,
+    accelerator: String = this.accelerator,
+    completedTitle: String = this.completedTitle,
+    failedTitle: String = this.failedTitle,
+    cancelledTitle: String = this.cancelledTitle,
+    progressTitle: ToolProgressTitle? = this.progressTitle,
+    completedIcon: ProgressPanelIcon = this.completedIcon,
+    items: List<ProgressPanelItem> = this.items,
+    logMessages: List<LogMessage> = this.logMessages,
+    skill: Skill? = this.skill,
+    hideSenderLabel: Boolean = this.hideSenderLabel,
+    id: String = this.id,
+  ): ChatMessageCollapsableProgressPanel =
+    ChatMessageCollapsableProgressPanel(
       title = title,
-      inProgress = inProgress,
+      status = status,
       accelerator = accelerator,
-      doneIcon = doneIcon,
-      items = items.toList(),
-      logMessages = logMessages.toList(),
-      customData = customData,
+      completedTitle = completedTitle,
+      failedTitle = failedTitle,
+      cancelledTitle = cancelledTitle,
+      progressTitle = progressTitle,
+      completedIcon = completedIcon,
+      items = items,
+      logMessages = logMessages,
+      skill = skill,
+      hideSenderLabel = hideSenderLabel,
+      id = id,
     )
+
+  /**
+   * Returns a finalized copy of this panel in [terminalStatus] with its pre-declared terminal
+   * title, or `this` if the panel is already finalized.
+   */
+  fun finalized(terminalStatus: ProgressPanelStatus): ChatMessageCollapsableProgressPanel {
+    require(terminalStatus != ProgressPanelStatus.IN_PROGRESS) {
+      "terminalStatus must be a terminal ProgressPanelStatus"
+    }
+    if (!inProgress) {
+      return this
+    }
+    val terminalTitle =
+      when (terminalStatus) {
+        ProgressPanelStatus.COMPLETED -> completedTitle
+        ProgressPanelStatus.FAILED -> failedTitle
+        ProgressPanelStatus.CANCELLED -> cancelledTitle
+        ProgressPanelStatus.IN_PROGRESS -> error("unreachable")
+      }
+    return copy(title = terminalTitle, status = terminalStatus)
+  }
+
+  /** Returns a copy of this panel updated with [event] and [accelerator]. */
+  fun withProgress(
+    event: ToolProgressEvent,
+    accelerator: String = this.accelerator,
+  ): ChatMessageCollapsableProgressPanel =
+    copy(
+      title = event.titleFor(),
+      status = event.status,
+      accelerator = accelerator,
+      completedTitle = event.completedTitle,
+      failedTitle = event.failedTitle,
+      cancelledTitle = event.cancelledTitle,
+      progressTitle = event.progressTitle,
+      items =
+        items +
+          if (event.addItemTitle.isNotEmpty()) {
+            listOf(
+              ProgressPanelItem(
+                title = event.addItemTitle,
+                description = event.addItemDescription,
+                progressStepTitle = event.progressStepTitle,
+              )
+            )
+          } else {
+            emptyList()
+          },
+      skill = event.skill ?: skill,
+    )
+
+  /** Returns a copy of this panel with [logMessage] appended. */
+  fun withLogMessage(logMessage: LogMessage): ChatMessageCollapsableProgressPanel =
+    copy(logMessages = logMessages + logMessage)
+
+  override fun clone(): ChatMessageCollapsableProgressPanel =
+    copy(items = items.toList(), logMessages = logMessages.toList())
+
+  companion object {
+    /** Creates a new [ChatMessageCollapsableProgressPanel] initialized from [event]. */
+    fun fromToolProgress(
+      event: ToolProgressEvent,
+      accelerator: String,
+      completedIcon: ProgressPanelIcon = ProgressPanelIcon.CHECK,
+      hideSenderLabel: Boolean = false,
+    ): ChatMessageCollapsableProgressPanel =
+      ChatMessageCollapsableProgressPanel(
+        title = event.titleFor(),
+        status = event.status,
+        accelerator = accelerator,
+        completedTitle = event.completedTitle,
+        failedTitle = event.failedTitle,
+        cancelledTitle = event.cancelledTitle,
+        progressTitle = event.progressTitle,
+        completedIcon = completedIcon,
+        items =
+          if (event.addItemTitle.isNotEmpty()) {
+            listOf(
+              ProgressPanelItem(
+                title = event.addItemTitle,
+                description = event.addItemDescription,
+                progressStepTitle = event.progressStepTitle,
+              )
+            )
+          } else {
+            emptyList()
+          },
+        skill = event.skill,
+        hideSenderLabel = hideSenderLabel,
+      )
   }
 }
 
