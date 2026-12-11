@@ -21,22 +21,97 @@ limitations under the License.
   </head>
   <body>
     <script>
-      const SAFE_LANG_REGEX = /^[a-z]{2,3}(-[a-z]+)*$/i;
+      const WIKI_LANG_RE = /^(?:simple|[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2})$/;
+      const MAX_LANG_LENGTH = 16;
+      const MAX_INFOBOX_VALUE_CHARS = 160;
+      const SUMMARY_HEADER = "--- SUMMARY ---\n";
+      const INFOBOX_HEADER = "--- INFOBOX ---\n";
 
+      function isValidWikiLang(lang) {
+        return lang.length <= MAX_LANG_LENGTH && WIKI_LANG_RE.test(lang);
+      }
+
+      function maxCharsForLang(lang) {
+        const baseLang = lang.split("-")[0];
+        switch (baseLang) {
+          case "zh":
+            return 750;
+          case "ja":
+            return 850;
+          case "ko":
+            return 1050;
+          case "ar":
+          case "hi":
+          case "th":
+          case "he":
+            return 1150;
+          case "ru":
+          case "uk":
+          case "el":
+            return 1400;
+          case "fr":
+            return 1750;
+          case "es":
+          case "de":
+            return 1850;
+          case "en":
+          default:
+            return 2000;
+        }
+      }
+
+      function trimWithEllipsis(text, limit) {
+        if (text.length <= limit) return text;
+        if (limit <= 3) return text.substring(0, limit);
+        return text.substring(0, limit - 3).trimEnd() + "...";
+      }
+
+      function trimSummary(text, limit) {
+        if (text.length <= limit) return text;
+        if (limit <= 3) return text.substring(0, limit);
+        const slice = text.substring(0, limit);
+        const minCut = Math.floor(limit * 0.5);
+        const sentenceCut = Math.max(
+          slice.lastIndexOf(". "),
+          slice.lastIndexOf("! "),
+          slice.lastIndexOf("? "),
+          slice.lastIndexOf("。"),
+          slice.lastIndexOf("\n")
+        );
+        if (sentenceCut >= minCut) {
+          return slice.substring(0, sentenceCut + 1).trim();
+        }
+        const ellipsisSlice = text.substring(0, limit - 3);
+        const wordCut = ellipsisSlice.lastIndexOf(" ");
+        if (wordCut >= Math.floor((limit - 3) * 0.5)) {
+          return ellipsisSlice.substring(0, wordCut).trim() + "...";
+        }
+        return ellipsisSlice.trim() + "...";
+      }
+
+      function trimInfobox(text, limit) {
+        const trimmed = text.trim();
+        if (trimmed.length <= limit) return trimmed;
+        const lines = trimmed.split("\n");
+        let out = "";
+        for (const line of lines) {
+          const candidate = out ? `${out}\n${line}` : line;
+          if (candidate.length > limit) {
+            if (!out) out = trimWithEllipsis(line, limit);
+            break;
+          }
+          out = candidate;
+        }
+        return out;
+      }
       /**
        * Performs a fuzzy search to get the intro, then fetches Section 0 HTML to parse the infobox.
        * @param {string} topic - The search keywords.
-       * @param {string} lang - The two-letter language code.
+       * @param {string} lang - The validated lowercase Wikipedia language code.
        */
       async function fetchWikiFuzzyAndInfobox(topic, lang) {
-        const normalizedLang = typeof lang === "string" ? lang.trim().toLowerCase() : "";
-        if (!SAFE_LANG_REGEX.test(normalizedLang)) {
-          return {
-            error: `Invalid Wikipedia language code '${lang}'.`,
-          };
-        }
-        const baseUrl = `https://${normalizedLang}.wikipedia.org/w/api.php`;
-        // Step 1: Fuzzy search to get the exact title and the clean introduction
+        const baseUrl = `https://${lang}.wikipedia.org/w/api.php`;
+        // Step 1: Fuzzy search to get the exact title and the clean introduction.
         const searchParams = new URLSearchParams({
           action: "query",
           format: "json",
@@ -60,8 +135,14 @@ limitations under the License.
         const firstPageKey = Object.keys(pages)[0];
         const page = pages[firstPageKey];
         const title = page?.title;
-        let extract = page?.extract || "";
-        // Step 2: Fetch the HTML of Section 0 (the top of the page) to grab the infobox
+        if (!title) {
+          return {
+            error: `No Wikipedia articles found matching '${topic}' in language '${lang}'.`,
+          };
+        }
+        const extract = page?.extract || "";
+
+        // Step 2: Fetch Section 0 HTML to parse structured infobox key/value pairs.
         let infoboxText = "";
         try {
           const parseParams = new URLSearchParams({
@@ -73,77 +154,111 @@ limitations under the License.
             origin: "*",
           });
           const parseRes = await fetch(`${baseUrl}?${parseParams.toString()}`);
-          const parseData = await parseRes.json();
-          const html = parseData?.parse?.text["*"];
-          if (html) {
-            // Use DOMParser to parse the HTML and find the infobox table
-            const parser = new DOMParser();
-            const doc = parser.parseFromString(html, "text/html");
-            const infobox = doc.querySelector("table.infobox");
-            if (infobox) {
-              const rows = infobox.querySelectorAll("tr");
-              rows.forEach((row) => {
-                const th = row.querySelector("th");
-                const td = row.querySelector("td");
-                if (th && td) {
-                  // Clean up text (remove citation brackets like [1] and swap newlines for separators)
-                  let key = th.textContent.replace(/\[\d+\]/g, "").trim();
-                  let value = td.textContent
-                    .replace(/\[\d+\]/g, "")
-                    .trim()
-                    .replace(/\n+/g, " | ");
-                  infoboxText += `${key}: ${value}\n`;
-                }
-              });
+          if (parseRes.ok) {
+            const parseData = await parseRes.json();
+            const html = parseData?.parse?.text?.["*"];
+            if (html) {
+              const parser = new DOMParser();
+              const doc = parser.parseFromString(html, "text/html");
+              const infobox = doc.querySelector("table.infobox");
+              if (infobox) {
+                infobox
+                  .querySelectorAll("style, script, noscript, link, sup.reference, .noprint")
+                  .forEach((el) => el.remove());
+                infobox.querySelectorAll("tr").forEach((row) => {
+                  if (row.closest("table") !== infobox) return;
+                  const th = row.querySelector(":scope > th");
+                  const td = row.querySelector(":scope > td");
+                  if (th && td) {
+                    const key = th.textContent.replace(/\[\d+\]/g, "").replace(/\s+/g, " ").trim();
+                    const rawValue = td.textContent
+                      .replace(/\[\d+\]/g, "")
+                      .trim()
+                      .replace(/\s*\n\s*/g, " | ")
+                      .replace(/[ \t]+/g, " ");
+                    if (key && rawValue) {
+                      const value = trimWithEllipsis(rawValue, MAX_INFOBOX_VALUE_CHARS);
+                      infoboxText += `${key}: ${value}\n`;
+                    }
+                  }
+                });
+              }
             }
           }
         } catch (e) {
           console.warn("Failed to parse infobox:", e);
-          // If parsing fails, we just silently continue and return the extract
         }
-        // Step 3: Combine Infobox and Extract
-        let finalResult = "";
-        if (infoboxText) {
-          finalResult += `--- INFOBOX ---\n${infoboxText}\n\n`;
-        }
-        if (extract) {
-          finalResult += `--- SUMMARY ---\n${extract}`;
-        }
-        if (!finalResult.trim()) {
+
+        // Step 3: Apply balanced language-based budgets so both lead summary and structured
+        // infobox facts survive truncation while keeping multi-turn queries within a 4K context.
+        const cleanExtract = extract.trim();
+        const cleanInfobox = infoboxText.trim();
+        if (!cleanExtract && !cleanInfobox) {
           return { error: `Found page '${title}' but no text or infobox was available.` };
         }
-        // Step 4: Apply language-based safety caps
-        let maxChars;
-        switch (normalizedLang) {
-          case "zh":
-            maxChars = 1500;
-            break;
-          case "fr":
-            maxChars = 4300;
-            break;
-          case "es":
-            maxChars = 4500;
-            break;
-          case "en":
-          default:
-            maxChars = 5000;
-            break;
+        const maxChars = maxCharsForLang(lang);
+        const headerOverhead =
+          (cleanExtract ? SUMMARY_HEADER.length : 0) +
+          (cleanInfobox ? INFOBOX_HEADER.length : 0) +
+          (cleanExtract && cleanInfobox ? 2 : 0);
+        const contentBudget = Math.max(200, maxChars - headerOverhead);
+        let summaryPart = "";
+        let infoboxPart = "";
+        if (cleanExtract && cleanInfobox) {
+          const summaryBudget = Math.max(
+            Math.floor(contentBudget * 0.6),
+            contentBudget - cleanInfobox.length
+          );
+          summaryPart = trimSummary(cleanExtract, summaryBudget);
+          const remainingBudget = Math.max(0, contentBudget - summaryPart.length);
+          infoboxPart = trimInfobox(cleanInfobox, remainingBudget);
+        } else if (cleanExtract) {
+          summaryPart = trimSummary(cleanExtract, contentBudget);
+        } else {
+          infoboxPart = trimInfobox(cleanInfobox, contentBudget);
         }
-        if (finalResult.length > maxChars) {
-          finalResult = finalResult.substring(0, maxChars) + "\n\n... [TRUNCATED TO SAVE CONTEXT]";
+        let finalResult = "";
+        if (summaryPart) {
+          finalResult += `${SUMMARY_HEADER}${summaryPart}`;
         }
-        return { title: title, result: finalResult };
+        if (infoboxPart) {
+          if (finalResult) finalResult += "\n\n";
+          finalResult += `${INFOBOX_HEADER}${infoboxPart}`;
+        }
+        return { result: finalResult };
       }
+
       window["ai_edge_gallery_get_result"] = async (data) => {
+        let jsonData;
         try {
-          const jsonData = JSON.parse(data);
-          if (!jsonData.topic) return JSON.stringify({ error: "No topic provided to search." });
-          if (!jsonData.lang) return JSON.stringify({ error: "No language code (lang) provided." });
-          const wikiResponse = await fetchWikiFuzzyAndInfobox(jsonData.topic, jsonData.lang);
+          jsonData = JSON.parse(data);
+        } catch (e) {
+          console.error(e);
+          return JSON.stringify({
+            error: `Invalid JSON in data (${e?.message || String(e)}). Retry run_js with a valid JSON object string, e.g. {"topic": "Albert Einstein", "lang": "en"}.`,
+          });
+        }
+        if (!jsonData || typeof jsonData !== "object" || Array.isArray(jsonData)) {
+          return JSON.stringify({
+            error:
+              'Invalid data format: expected a JSON object. Retry run_js with e.g. {"topic": "Albert Einstein", "lang": "en"}.',
+          });
+        }
+        try {
+          const topic = typeof jsonData.topic === "string" ? jsonData.topic.trim() : "";
+          const lang = typeof jsonData.lang === "string" ? jsonData.lang.trim().toLowerCase() : "";
+          if (!topic) return JSON.stringify({ error: "No topic provided to search." });
+          if (!lang) return JSON.stringify({ error: "No language code (lang) provided." });
+          if (!isValidWikiLang(lang)) {
+            return JSON.stringify({
+              error: "Invalid language code (lang). Use a Wikipedia language code such as 'en'.",
+            });
+          }
+          const wikiResponse = await fetchWikiFuzzyAndInfobox(topic, lang);
           return JSON.stringify(wikiResponse);
         } catch (e) {
           console.error(e);
-          return JSON.stringify({ error: `Failed to query Wikipedia: ${e.message}` });
+          return JSON.stringify({ error: `Failed to query Wikipedia: ${e?.message || String(e)}` });
         }
       };
     </script>
