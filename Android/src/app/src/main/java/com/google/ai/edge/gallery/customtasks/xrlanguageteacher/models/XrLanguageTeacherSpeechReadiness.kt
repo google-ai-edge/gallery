@@ -23,13 +23,20 @@ import com.google.ai.edge.gallery.proto.Language
 import com.google.ai.edge.gallery.services.asr.AsrServiceError
 
 /**
- * Whether [language] is supported by a speech engine that advertises [supportedLocaleTags]. An
- * empty tag list means the engine does not restrict its languages.
+ * Whether [language] is supported by a speech engine that advertises [supportedLocaleTags]. When
+ * [allowEmptyAsUnrestricted] is `false` (for built-in Android OS engines whose installed language
+ * set has been resolved), an empty tag list returns `false`.
  */
 internal fun isLanguageSupportedByEngineLocales(
   language: Language,
   supportedLocaleTags: Collection<String>,
-): Boolean = resolveEngineLocaleTagForLanguage(language, supportedLocaleTags) != null
+  allowEmptyAsUnrestricted: Boolean = true,
+): Boolean =
+  if (supportedLocaleTags.isEmpty()) {
+    allowEmptyAsUnrestricted
+  } else {
+    resolveEngineLocaleTagForLanguage(language, supportedLocaleTags) != null
+  }
 
 /** A line of the "Initializing Teacher Model…" overlay. */
 enum class TeacherInitStepKind(@StringRes val labelResId: Int) {

@@ -37,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -44,6 +45,8 @@ import androidx.compose.ui.unit.dp
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.ui.common.humanReadableSize
 import com.google.ai.edge.gallery.ui.theme.staticGreen60
+import java.text.NumberFormat
+import java.util.Locale
 
 /**
  * Returns the line shown under a language pack's name for [status]: the download error, the
@@ -54,6 +57,12 @@ fun languagePackStatusText(status: LanguagePackUiStatus): String? =
   when {
     status is LanguagePackUiStatus.Failed ->
       stringResource(R.string.tts_language_pack_download_failed)
+    status is LanguagePackUiStatus.Downloading && status.progressPercent != null -> {
+      val locale =
+        LocalConfiguration.current.locales.takeUnless { it.isEmpty }?.get(0) ?: Locale.ROOT
+      NumberFormat.getPercentInstance(locale)
+        .format(status.progressPercent.coerceIn(0, 100) / 100.0)
+    }
     status is LanguagePackUiStatus.Downloading && status.totalBytes > 0L ->
       stringResource(
         R.string.modelitem_optional_components_progress_format,

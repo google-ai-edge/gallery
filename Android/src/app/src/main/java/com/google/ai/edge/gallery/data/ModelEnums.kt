@@ -95,6 +95,14 @@ enum class RuntimeType(
     supportsDelete = false,
     installsLanguagePacks = true,
   ),
+  @SerializedName("android_system")
+  ANDROID_SYSTEM(
+    downloadsViaRepository = false,
+    autoDownloadsOnStartup = false,
+    supportsTopLevelDownload = false,
+    supportsDelete = false,
+    installsLanguagePacks = false,
+  ),
 }
 
 enum class AICoreModelReleaseStage {

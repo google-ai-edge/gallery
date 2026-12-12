@@ -726,9 +726,17 @@ private fun rememberIsTtsLanguageSupported(
   speechEngineLocales: SelectedSpeechEngineLocales,
   languagePacksUiState: TeacherLanguagePackUiState,
 ): (Language) -> Boolean =
-  remember(speechEngineLocales.ttsLocaleTags, languagePacksUiState) {
+  remember(
+    speechEngineLocales.ttsLocaleTags,
+    speechEngineLocales.isTtsLanguageSetKnown,
+    languagePacksUiState,
+  ) {
     { language ->
-      isLanguageSupportedByEngineLocales(language, speechEngineLocales.ttsLocaleTags) &&
+      isLanguageSupportedByEngineLocales(
+        language,
+        speechEngineLocales.ttsLocaleTags,
+        allowEmptyAsUnrestricted = !speechEngineLocales.isTtsLanguageSetKnown,
+      ) &&
         languagePacksUiState.statusOf(TeacherLanguageRole.LEARN, language) !=
           LanguagePackUiStatus.Unavailable
     }
@@ -739,9 +747,17 @@ private fun rememberIsAsrLanguageSupported(
   speechEngineLocales: SelectedSpeechEngineLocales,
   languagePacksUiState: TeacherLanguagePackUiState,
 ): (Language) -> Boolean =
-  remember(speechEngineLocales.asrLocaleTags, languagePacksUiState) {
+  remember(
+    speechEngineLocales.asrLocaleTags,
+    speechEngineLocales.isAsrLanguageSetKnown,
+    languagePacksUiState,
+  ) {
     { language ->
-      isLanguageSupportedByEngineLocales(language, speechEngineLocales.asrLocaleTags) &&
+      isLanguageSupportedByEngineLocales(
+        language,
+        speechEngineLocales.asrLocaleTags,
+        allowEmptyAsUnrestricted = !speechEngineLocales.isAsrLanguageSetKnown,
+      ) &&
         languagePacksUiState.statusOf(TeacherLanguageRole.NATIVE, language) !=
           LanguagePackUiStatus.Unavailable
     }

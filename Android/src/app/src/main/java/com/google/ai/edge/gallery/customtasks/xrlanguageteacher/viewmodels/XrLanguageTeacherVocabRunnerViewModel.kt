@@ -80,6 +80,10 @@ data class XrLanguageTeacherVocabRunnerUiState(
   val celebrationMultiplier: Int = 1,
   /** Whether [celebrationWord] is a missed word, shown as a "Word was" error hint. */
   val isCelebrationMissedWord: Boolean = false,
+  /** Language being practiced in this round, used for upfront speech readiness messaging. */
+  val learnLanguage: Language = Language.LANGUAGE_UNSPECIFIED,
+  /** Whether built-in Android Speech Recognition is currently selected as the ASR engine. */
+  val isSystemAsrSelected: Boolean = false,
 )
 
 /** The arena state of a `Vocab Runner` run, published once per frame and read while drawing. */
@@ -163,7 +167,15 @@ class XrLanguageTeacherVocabRunnerViewModel(
         XrLanguageTeacherGameMicState.STARTING
       }
     _uiState.value =
-      chromeStateFor(newEngine.state, base = XrLanguageTeacherVocabRunnerUiState(mode = mode))
+      chromeStateFor(
+          newEngine.state,
+          base =
+            XrLanguageTeacherVocabRunnerUiState(
+              mode = mode,
+              learnLanguage = learnLanguage,
+              isSystemAsrSelected = dependencies.isSystemAsrSelected(),
+            ),
+        )
         .copy(isMuted = soundEffects.isMuted, micState = initialMicState)
     _arenaState.update {
       it.copy(game = newEngine.state, edgeGlowIntensity = 0f, isCollisionGlow = false)

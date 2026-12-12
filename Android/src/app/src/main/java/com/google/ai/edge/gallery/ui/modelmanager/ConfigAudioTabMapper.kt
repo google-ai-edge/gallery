@@ -33,7 +33,10 @@ import com.google.ai.edge.gallery.services.asr.AsrEngineType
 import com.google.ai.edge.gallery.services.asr.AsrModelIdentifier
 import com.google.ai.edge.gallery.services.asr.AsrModelRegistry
 import com.google.ai.edge.gallery.services.asr.AsrServiceStatus
+import com.google.ai.edge.gallery.services.asr.SystemSpeechAsrService
+import com.google.ai.edge.gallery.services.asr.SystemSpeechLanguageSupport
 import com.google.ai.edge.gallery.services.tts.DEFAULT_TTS_LANGUAGE_CODE
+import com.google.ai.edge.gallery.services.tts.SystemTtsOfflineLocales
 import com.google.ai.edge.gallery.services.tts.TtsModelIdentifier
 import com.google.ai.edge.gallery.services.tts.TtsSettingsRepository
 import com.google.ai.edge.gallery.services.tts.TtsSettingsUiState
@@ -64,6 +67,10 @@ internal fun buildConfigAudioTabUiState(
   ttsSettingsUiState: TtsSettingsUiState? = null,
   ttsDownloadStatus: ModelDownloadStatus? = null,
   voicePreviewUiState: VoicePreviewUiState = VoicePreviewUiState(),
+  systemAsrLanguageSupport: SystemSpeechLanguageSupport? = null,
+  systemAsrLanguagePackStatus: Map<String, ModelDownloadStatus> = emptyMap(),
+  systemTtsInstalledOfflineLocales: SystemTtsOfflineLocales? = null,
+  isSystemTtsAvailable: Boolean = true,
 ): ConfigAudioTabUiState {
   val asrSection =
     if (task.supportsSpeechInput && enableAsr) {
@@ -83,6 +90,8 @@ internal fun buildConfigAudioTabUiState(
         downloadedAsrModels = downloadedAsrModels,
         asrDownloadStatus = asrDownloadStatus,
         showInterimResults = showInterimResults,
+        systemAsrLanguageSupport = systemAsrLanguageSupport,
+        systemAsrLanguagePackStatus = systemAsrLanguagePackStatus,
       )
     } else {
       null
@@ -101,6 +110,8 @@ internal fun buildConfigAudioTabUiState(
         ttsSettingsUiState = ttsSettingsUiState,
         ttsDownloadStatus = ttsDownloadStatus,
         voicePreviewUiState = voicePreviewUiState,
+        systemTtsInstalledOfflineLocales = systemTtsInstalledOfflineLocales,
+        isSystemTtsAvailable = isSystemTtsAvailable,
       )
     } else {
       null
@@ -125,6 +136,8 @@ private fun buildConfigAsrSection(
   downloadedAsrModels: List<Model>,
   asrDownloadStatus: ModelDownloadStatus?,
   showInterimResults: Boolean,
+  systemAsrLanguageSupport: SystemSpeechLanguageSupport?,
+  systemAsrLanguagePackStatus: Map<String, ModelDownloadStatus>,
 ): ConfigAsrSectionUiState {
   val allAsrModels =
     (supplementaryModels.filter { it.modelType == ModelType.ASR } + downloadedAsrModels)
@@ -208,6 +221,8 @@ private fun buildConfigAsrSection(
         selectedAsrLanguageCode = selectedAsrLanguageCode,
         languageStates = selectedAsrModel?.let { languageStates[it.name] }.orEmpty(),
         languagePackStatus = selectedAsrModel?.let { languagePackStatus[it.name] }.orEmpty(),
+        systemAsrLanguageSupport = systemAsrLanguageSupport,
+        systemAsrLanguagePackStatus = systemAsrLanguagePackStatus,
       )
     } else {
       null
@@ -236,13 +251,19 @@ private fun buildAsrModelDropdownItems(
   supportedAsrEngines: Set<AsrEngineType>,
 ): List<ConfigAudioModelDropdownItemUiState> = buildList {
   if (!hideSystemSpeechDefaults) {
+    val systemAsrStatus =
+      if (AsrEngineType.SYSTEM_DEFAULT in supportedAsrEngines) {
+        ConfigAudioModelItemStatus.Ready
+      } else {
+        ConfigAudioModelItemStatus.Unavailable(R.string.model_unavailable_status)
+      }
     add(
       ConfigAudioModelDropdownItemUiState(
         key = AsrModelIdentifier.SYSTEM_DEFAULT,
         label = ConfigAudioText.Resource(R.string.asr_engine_system_default),
         target = ConfigAudioModelSelectionTarget.SystemAsr,
         isSelected = isSystemDefaultAsr,
-        status = ConfigAudioModelItemStatus.Ready,
+        status = systemAsrStatus,
       )
     )
   }
@@ -455,17 +476,25 @@ private fun buildAsrLanguageDropdown(
   selectedAsrLanguageCode: String,
   languageStates: Map<String, LanguageState>,
   languagePackStatus: Map<String, ModelDownloadStatus>,
-): ConfigAudioLanguageDropdownUiState {
+  systemAsrLanguageSupport: SystemSpeechLanguageSupport?,
+  systemAsrLanguagePackStatus: Map<String, ModelDownloadStatus>,
+): ConfigAudioLanguageDropdownUiState? {
   val builtInEngine =
     selectedAsrModel?.let { AsrModelRegistry.engineTypeForModelId(it.modelId) }
       ?: selectedAsrEngineType
   val metadata = AsrModelRegistry.metadataFor(builtInEngine)
 
   val isAutoDetectModel = !isSystemDefaultAsr && metadata.isLanguageAutoDetected
+  val isSystemAsrEngine = isSystemDefaultAsr || AsrModelIdentifier.isSystemEngine(metadata.modelId)
+  val isSystemAsrWithSupport = isSystemAsrEngine && systemAsrLanguageSupport != null
+  if (isSystemAsrWithSupport && !systemAsrLanguageSupport.isServiceAvailable) {
+    return null
+  }
 
   val languageCodes: List<String> =
     when {
-      isSystemDefaultAsr || AsrModelIdentifier.isSystemEngine(metadata.modelId) ->
+      isSystemAsrWithSupport -> systemAsrLanguageSupport.allOnDeviceLanguages
+      isSystemAsrEngine ->
         (listOf(AsrDefaults.LANGUAGE_CODE) +
             AsrModelRegistry.MLKIT_ADVANCED_SUPPORTED_LOCALES +
             listOfNotNull(selectedAsrLanguageCode.takeIf { it.isNotEmpty() }))
@@ -483,7 +512,9 @@ private fun buildAsrLanguageDropdown(
         }
     }.filterNot(String::isPseudoLocale)
 
-  val supportsPerLanguageDownload = metadata.installsLanguagePacks
+  val supportsSystemAsrDownloads =
+    isSystemAsrWithSupport && systemAsrLanguageSupport.supportsOnDeviceDownloads
+  val supportsPerLanguageDownload = metadata.installsLanguagePacks || supportsSystemAsrDownloads
   val isSelectionEnabled = !isAutoDetectModel
   val descriptionRes =
     if (isAutoDetectModel) {
@@ -499,10 +530,16 @@ private fun buildAsrLanguageDropdown(
 
   val items = languageCodes.mapNotNull { code ->
     val packStatus =
-      if (supportsPerLanguageDownload) {
-        resolveLanguagePackUiStatus(code, languageStates, languagePackStatus)
-      } else {
-        LanguagePackUiStatus.Installed
+      when {
+        supportsSystemAsrDownloads ->
+          resolveSystemAsrLanguagePackUiStatus(
+            code = code,
+            support = systemAsrLanguageSupport,
+            overrides = systemAsrLanguagePackStatus,
+          )
+        supportsPerLanguageDownload ->
+          resolveLanguagePackUiStatus(code, languageStates, languagePackStatus)
+        else -> LanguagePackUiStatus.Installed
       }
     if (packStatus == LanguagePackUiStatus.Unavailable) {
       return@mapNotNull null
@@ -518,6 +555,7 @@ private fun buildAsrLanguageDropdown(
 
   val resolvedSelectedLanguageCode =
     effectiveLanguageCode.takeIf { selected -> items.any { it.languageCode == selected } }
+      ?: items.firstOrNull { it.isSelectable }?.languageCode
       ?: items.firstOrNull()?.languageCode
       ?: effectiveLanguageCode
 
@@ -529,11 +567,38 @@ private fun buildAsrLanguageDropdown(
     model = selectedAsrModel,
     descriptionRes = descriptionRes,
     showInfoTooltip =
-      supportsPerLanguageDownload ||
+      metadata.installsLanguagePacks ||
         builtInEngine == AsrEngineType.MLKIT_BASIC ||
         builtInEngine == AsrEngineType.MLKIT_ADVANCED ||
         selectedAsrModel?.backendSpec?.runtimeType == RuntimeType.MLKIT_ASR,
+    isSystemAsr = isSystemAsrEngine,
   )
+}
+
+internal fun resolveSystemAsrLanguagePackUiStatus(
+  code: String,
+  support: SystemSpeechLanguageSupport,
+  overrides: Map<String, ModelDownloadStatus>,
+): LanguagePackUiStatus {
+  val overrideStatus = overrides[code]
+  if (overrideStatus != null) {
+    when (overrideStatus.status) {
+      ModelDownloadStatusType.IN_PROGRESS,
+      ModelDownloadStatusType.UNZIPPING,
+      ModelDownloadStatusType.FAILED,
+      ModelDownloadStatusType.SUCCEEDED -> return overrideStatus.toLanguagePackUiStatus()
+      else -> Unit
+    }
+  }
+  return when {
+    SystemSpeechAsrService.matchesAnyExactLanguageTag(code, support.installedOnDeviceLanguages) ->
+      LanguagePackUiStatus.Installed
+    SystemSpeechAsrService.matchesAnyExactLanguageTag(code, support.pendingOnDeviceLanguages) ->
+      LanguagePackUiStatus.Downloading(receivedBytes = 0L, totalBytes = 0L, stalled = true)
+    SystemSpeechAsrService.matchesAnyExactLanguageTag(code, support.supportedOnDeviceLanguages) ->
+      LanguagePackUiStatus.Downloadable
+    else -> LanguagePackUiStatus.Unavailable
+  }
 }
 
 private fun buildConfigTtsSection(
@@ -547,6 +612,8 @@ private fun buildConfigTtsSection(
   ttsSettingsUiState: TtsSettingsUiState,
   ttsDownloadStatus: ModelDownloadStatus?,
   voicePreviewUiState: VoicePreviewUiState,
+  systemTtsInstalledOfflineLocales: SystemTtsOfflineLocales?,
+  isSystemTtsAvailable: Boolean,
 ): ConfigTtsSectionUiState {
   val allTtsModels =
     (supplementaryModels.filter { it.modelType == ModelType.TTS } +
@@ -580,7 +647,12 @@ private fun buildConfigTtsSection(
           label = ConfigAudioText.Resource(R.string.tts_android_system_builtin_name),
           target = ConfigAudioModelSelectionTarget.SystemTts,
           isSelected = isEffectiveSystemEngine,
-          status = ConfigAudioModelItemStatus.Ready,
+          status =
+            if (isSystemTtsAvailable) {
+              ConfigAudioModelItemStatus.Ready
+            } else {
+              ConfigAudioModelItemStatus.Unavailable(R.string.model_unavailable_status)
+            },
         )
       )
     }
@@ -631,6 +703,7 @@ private fun buildConfigTtsSection(
     buildTtsStatusRow(
       isEffectiveSystemEngine = isEffectiveSystemEngine,
       hideSystemSpeechDefaults = hideSystemSpeechDefaults,
+      isSystemTtsAvailable = isSystemTtsAvailable,
       isVoiceListLoading = ttsSettingsUiState.isVoiceListLoading,
       unavailableModelName = ttsSettingsUiState.unavailableModelName,
       selectedModelState = selectedModelState,
@@ -650,6 +723,25 @@ private fun buildConfigTtsSection(
       ?: DEFAULT_TTS_LANGUAGE_CODE.takeIf { it in supportedLanguages }
       ?: supportedLanguages.firstOrNull().orEmpty()
 
+  val concreteSystemVoiceLocales =
+    if (isEffectiveSystemEngine) {
+      ttsSettingsUiState.availableVoices
+        .filter { it.id.isNotEmpty() && it.id != TtsSettingsRepository.DEFAULT_SYSTEM_VOICE }
+        .mapNotNull { it.locale.ifBlank { null } }
+        .distinct()
+    } else {
+      emptyList()
+    }
+  val hasKnownSystemOfflineVoices =
+    isEffectiveSystemEngine &&
+      (systemTtsInstalledOfflineLocales != null || concreteSystemVoiceLocales.isNotEmpty())
+  val installedSystemOfflineLocales =
+    if (hasKnownSystemOfflineVoices) {
+      systemTtsInstalledOfflineLocales?.installedLanguageTags ?: concreteSystemVoiceLocales
+    } else {
+      emptyList()
+    }
+
   val languageDropdown =
     if (task.showsAudioLanguageSelectors) {
       val supportsPerLanguageDownload =
@@ -666,11 +758,15 @@ private fun buildConfigTtsSection(
         if (packStatus == LanguagePackUiStatus.Unavailable) {
           return@mapNotNull null
         }
+        val isOfflineVoiceMissing =
+          hasKnownSystemOfflineVoices &&
+            !SystemSpeechAsrService.matchesAnyLanguageTag(code, installedSystemOfflineLocales)
         ConfigAudioLanguageItemUiState(
           languageCode = code,
           isSelected = code == effectiveLanguageCode,
           isSelectable = packStatus == LanguagePackUiStatus.Installed,
           packStatus = packStatus,
+          isOfflineVoiceMissing = isOfflineVoiceMissing,
         )
       }
       val resolvedSelectedLanguageCode =
@@ -685,10 +781,23 @@ private fun buildConfigTtsSection(
         model = selectedTtsModel,
         descriptionRes =
           if (isEffectiveSystemEngine) null else R.string.tts_config_language_note_single,
+        isSystemTts = isEffectiveSystemEngine,
+        showOfflineVoiceAvailability = hasKnownSystemOfflineVoices,
       )
     } else {
       null
     }
+
+  val selectedLocaleMissingOfflineVoice =
+    hasKnownSystemOfflineVoices &&
+      isSystemTtsAvailable &&
+      !hideSystemSpeechDefaults &&
+      (installedSystemOfflineLocales.isEmpty() ||
+        (effectiveLanguageCode.isNotEmpty() &&
+          !SystemSpeechAsrService.matchesAnyLanguageTag(
+            effectiveLanguageCode,
+            installedSystemOfflineLocales,
+          )))
 
   val voiceDropdown =
     buildTtsVoiceDropdown(
@@ -707,12 +816,25 @@ private fun buildConfigTtsSection(
     voiceDropdown = voiceDropdown,
     showAutoPlayToggle = task.supportsAutoPlayTts,
     autoPlayEnabled = ttsSettingsUiState.autoPlayTts,
+    showMissingOfflineVoiceBanner = selectedLocaleMissingOfflineVoice,
+    missingOfflineVoiceLanguageCode =
+      if (selectedLocaleMissingOfflineVoice) {
+        effectiveLanguageCode.ifEmpty { null }
+      } else {
+        null
+      },
+    showInstallOfflineVoicesAction =
+      isEffectiveSystemEngine &&
+        isSystemTtsAvailable &&
+        !hideSystemSpeechDefaults &&
+        !selectedLocaleMissingOfflineVoice,
   )
 }
 
 private fun buildTtsStatusRow(
   isEffectiveSystemEngine: Boolean,
   hideSystemSpeechDefaults: Boolean,
+  isSystemTtsAvailable: Boolean,
   isVoiceListLoading: Boolean,
   unavailableModelName: String?,
   selectedModelState: SpeechModelState?,
@@ -736,6 +858,12 @@ private fun buildTtsStatusRow(
   if (isEffectiveSystemEngine) {
     if (hideSystemSpeechDefaults) {
       return null
+    }
+    if (!isSystemTtsAvailable) {
+      return ConfigAudioStatusRowUiState(
+        tone = ConfigAudioStatusTone.ERROR,
+        text = ConfigAudioText.Resource(R.string.model_unavailable_status),
+      )
     }
     return ConfigAudioStatusRowUiState(
       tone = ConfigAudioStatusTone.READY,

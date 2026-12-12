@@ -166,8 +166,8 @@ fun ModelNameAndStatus(
     ) {
       Text(
         model.displayName.ifEmpty { model.name },
-        maxLines = 1,
-        overflow = TextOverflow.MiddleEllipsis,
+        maxLines = if (isExpanded) Int.MAX_VALUE else 1,
+        overflow = if (isExpanded) TextOverflow.Clip else TextOverflow.MiddleEllipsis,
         style = MaterialTheme.typography.titleMedium,
         modifier = Modifier.weight(1f, fill = false),
       )

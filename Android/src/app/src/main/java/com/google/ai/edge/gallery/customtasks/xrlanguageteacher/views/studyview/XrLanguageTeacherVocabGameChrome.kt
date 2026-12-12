@@ -62,6 +62,7 @@ import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -104,10 +105,12 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.XrLanguageTeacherVocabGameMode
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.XrLanguageTeacherVocabPopperEngine
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.getLanguageName
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.XrLanguageTeacherGameMicState
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.viewmodels.XrLanguageTeacherGameHeardWord
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.viewmodels.XrLanguageTeacherVocabGameViewModel
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.views.StudyBackgroundShapes
+import com.google.ai.edge.gallery.proto.Language
 import com.google.ai.edge.gallery.ui.common.OnAppBackgroundedEffect
 import com.google.ai.edge.gallery.ui.common.PermissionAccessKind
 import com.google.ai.edge.gallery.ui.common.rememberPermissionAccessState
@@ -601,11 +604,24 @@ fun VocabGameStatusBar(
   celebrationText: String?,
   heardWords: List<XrLanguageTeacherGameHeardWord>,
   modifier: Modifier = Modifier,
+  learnLanguage: Language = Language.LANGUAGE_UNSPECIFIED,
+  isSystemAsrSelected: Boolean = false,
+  onOpenAsrSettings: (() -> Unit)? = null,
 ) {
   val isCelebrating = !celebrationText.isNullOrEmpty()
-  val isError =
-    micState == XrLanguageTeacherGameMicState.PERMISSION_DENIED ||
-      micState == XrLanguageTeacherGameMicState.UNAVAILABLE
+  val isUnavailable = micState == XrLanguageTeacherGameMicState.UNAVAILABLE
+  val isError = micState == XrLanguageTeacherGameMicState.PERMISSION_DENIED || isUnavailable
+  val unavailableMessage =
+    if (learnLanguage != Language.LANGUAGE_UNSPECIFIED && learnLanguage != Language.UNRECOGNIZED) {
+      val languageName = getLanguageName(learnLanguage)
+      if (isSystemAsrSelected) {
+        stringResource(R.string.xrteacher_game_asr_unavailable_for_system_asr, languageName)
+      } else {
+        stringResource(R.string.xrteacher_game_asr_unavailable_for_language, languageName)
+      }
+    } else {
+      stringResource(R.string.xrteacher_game_asr_unavailable)
+    }
   val statusMessage =
     if (!celebrationText.isNullOrEmpty()) {
       celebrationText
@@ -616,8 +632,7 @@ fun VocabGameStatusBar(
           stringResource(R.string.xrteacher_game_starting_mic)
         XrLanguageTeacherGameMicState.LISTENING -> listeningHint
         XrLanguageTeacherGameMicState.PERMISSION_DENIED -> micPermissionMessage
-        XrLanguageTeacherGameMicState.UNAVAILABLE ->
-          stringResource(R.string.xrteacher_game_asr_unavailable)
+        XrLanguageTeacherGameMicState.UNAVAILABLE -> unavailableMessage
       }
     }
   val palette = vocabGamePalette
@@ -627,6 +642,7 @@ fun VocabGameStatusBar(
       isError -> palette.urgentRed
       else -> palette.chromeText
     }
+  val pillShape = if (isUnavailable) RoundedCornerShape(24.dp) else CircleShape
   Column(
     modifier = modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
@@ -651,42 +667,56 @@ fun VocabGameStatusBar(
         }
       }
     }
-    Row(
+    Column(
       modifier =
         Modifier.vocabGameChromePill(
             palette = palette,
-            shape = CircleShape,
+            shape = pillShape,
             fill = palette.chromePill.copy(alpha = 0.95f),
           )
           .padding(start = 8.dp, end = 18.dp, top = 8.dp, bottom = 8.dp)
           .semantics { liveRegion = LiveRegionMode.Polite },
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-      Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier.size(34.dp).background(accentColor.copy(alpha = 0.18f), CircleShape),
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        Icon(
-          imageVector = if (isError) Icons.Filled.MicOff else Icons.Filled.Mic,
-          contentDescription = null,
-          tint = accentColor,
-          modifier = Modifier.size(18.dp),
-        )
+        Box(
+          contentAlignment = Alignment.Center,
+          modifier = Modifier.size(34.dp).background(accentColor.copy(alpha = 0.18f), CircleShape),
+        ) {
+          Icon(
+            imageVector = if (isError) Icons.Filled.MicOff else Icons.Filled.Mic,
+            contentDescription = null,
+            tint = accentColor,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+        AnimatedContent(
+          targetState = statusMessage,
+          transitionSpec = { fadeIn() togetherWith fadeOut() },
+          label = "gameStatusMessage",
+        ) { message ->
+          Text(
+            text = message,
+            fontSize = if (isUnavailable) 14.sp else 15.sp,
+            fontWeight = if (isCelebrating) FontWeight.Bold else FontWeight.Medium,
+            color = accentColor,
+            maxLines = if (isUnavailable) Int.MAX_VALUE else 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       }
-      AnimatedContent(
-        targetState = statusMessage,
-        transitionSpec = { fadeIn() togetherWith fadeOut() },
-        label = "gameStatusMessage",
-      ) { message ->
-        Text(
-          text = message,
-          fontSize = 15.sp,
-          fontWeight = if (isCelebrating) FontWeight.Bold else FontWeight.Medium,
-          color = accentColor,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+      if (isUnavailable && onOpenAsrSettings != null) {
+        TextButton(onClick = onOpenAsrSettings) {
+          Text(
+            text = stringResource(R.string.xrteacher_asr_unsupported_open_settings),
+            color = accentColor,
+            fontWeight = FontWeight.SemiBold,
+          )
+        }
       }
     }
   }

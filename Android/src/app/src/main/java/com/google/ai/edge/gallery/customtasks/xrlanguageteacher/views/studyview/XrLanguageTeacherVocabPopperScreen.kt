@@ -106,6 +106,7 @@ fun VocabPopperScreen(
   viewModel: XrLanguageTeacherVocabPopperViewModel,
   onExit: () -> Unit,
   modifier: Modifier = Modifier,
+  onOpenAsrSettings: (() -> Unit)? = null,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val arenaState = viewModel.arenaState.collectAsStateWithLifecycle()
@@ -128,6 +129,7 @@ fun VocabPopperScreen(
     onExit = onExit,
     onArenaTap = viewModel::handleArenaTap,
     onReplayPromptAudio = viewModel::replayPromptAudio,
+    onOpenAsrSettings = onOpenAsrSettings,
     modifier = modifier,
   )
 }
@@ -147,6 +149,7 @@ fun VocabPopperContent(
   modifier: Modifier = Modifier,
   onArenaTap: (Float, Float, Float) -> Unit = { _, _, _ -> },
   onReplayPromptAudio: () -> Unit = {},
+  onOpenAsrSettings: (() -> Unit)? = null,
 ) {
   if (uiState.phase == XrLanguageTeacherVocabPopperPhase.FINISHED) {
     val headlineRes =
@@ -243,6 +246,9 @@ fun VocabPopperContent(
               }
             },
           heardWords = heardWords,
+          learnLanguage = uiState.learnLanguage,
+          isSystemAsrSelected = uiState.isSystemAsrSelected,
+          onOpenAsrSettings = onOpenAsrSettings,
         )
       }
     }

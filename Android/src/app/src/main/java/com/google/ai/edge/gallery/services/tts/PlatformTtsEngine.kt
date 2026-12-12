@@ -107,6 +107,99 @@ internal constructor(
       TtsModelIdentifier.LEGACY_ANDROID_NATIVE,
     )
 
+  /** Whether Speech Services by Google (`com.google.android.tts`) is installed and enabled. */
+  override val isSystemServiceAvailable: Boolean
+    get() = isGoogleTtsAvailable(context.applicationContext)
+
+  /**
+   * Whether offline voice capabilities have been resolved (either via [TextToSpeech.getVoices] or
+   * because `com.google.android.tts` is unavailable).
+   */
+  override fun hasResolvedOfflineCapabilities(): Boolean =
+    cachedCapabilities != null || !isGoogleTtsAvailable(context.applicationContext)
+
+  /**
+   * Returns distinct BCP-47 locale tags that have at least one strictly installed offline [Voice]
+   * (filtered by [OfflinePlatformTtsHelper.isSelectableOfflineVoice]). Network-only locales from
+   * `TextToSpeech.availableLanguages` are excluded.
+   */
+  override fun installedOfflineLanguageTags(): List<String> {
+    if (!isGoogleTtsAvailable(context.applicationContext)) return emptyList()
+    val snapshot =
+      cachedCapabilities
+        ?: run {
+          refreshCachedVoicesAndLanguages()
+          cachedCapabilities
+        }
+    return snapshot?.voiceLocales?.values?.distinct().orEmpty()
+  }
+
+  /**
+   * Returns strictly installed offline voice BCP-47 locale tags.
+   *
+   * Reuses the live bound [TextToSpeech] instance when already initialized (or waits for early init
+   * if in flight); otherwise binds a short-lived probe [TextToSpeech] with a timeout and shuts it
+   * down in `finally` so callers like `ON_RESUME` never leak a permanently bound service when
+   * another TTS engine is active or after [destroy].
+   */
+  override suspend fun queryInstalledOfflineLanguageTags(forceRefresh: Boolean): List<String> =
+    initMutex.withLock {
+      if (!isGoogleTtsAvailable(context.applicationContext)) {
+        cachedCapabilities = null
+        return@withLock emptyList()
+      }
+      var existing = tts
+      if (existing != null && !isInitialized) {
+        val unused = withTimeoutOrNull(TTS_BIND_TIMEOUT_MS) { initDeferred.await() }
+        existing = tts
+      }
+      if (isInitialized && existing != null) {
+        if (!forceRefresh && cachedCapabilities != null) {
+          return@withLock cachedCapabilities?.voiceLocales?.values?.distinct().orEmpty()
+        }
+        if (tryRefreshCachedVoicesAndLanguages(existing)) {
+          return@withLock cachedCapabilities?.voiceLocales?.values?.distinct().orEmpty()
+        }
+        // Existing Binder returned null voices (e.g. Speech Services restarted or updated): rebind
+        // so subsequent synthesis and capability queries use a live connection.
+        Log.w(TAG, "Platform TTS Binder returned null voices on refresh; rebinding")
+        runCatching { existing.shutdown() }
+        tts = null
+        isInitialized = false
+        isPrepared = false
+        activeOfflineVoice = null
+        activeLocale = null
+        try {
+          val rebound = bindNewTtsWithTimeout()
+          tts = rebound
+          rebound.setOnUtteranceProgressListener(globalListener)
+          refreshCachedVoicesAndLanguages(rebound)
+          isInitialized = true
+          _status.value = TtsServiceStatus.Ready
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.w(TAG, "Failed to rebind PlatformTtsEngine after stale Binder", e)
+        }
+        return@withLock cachedCapabilities?.voiceLocales?.values?.distinct().orEmpty()
+      }
+      if (!forceRefresh && cachedCapabilities != null) {
+        return@withLock cachedCapabilities?.voiceLocales?.values?.distinct().orEmpty()
+      }
+      var probe: TextToSpeech? = null
+      try {
+        probe = bindNewTtsWithTimeout()
+        refreshCachedVoicesAndLanguages(probe)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to probe PlatformTtsEngine offline voices", e)
+      } finally {
+        runCatching { probe?.shutdown() }
+      }
+      cachedCapabilities?.voiceLocales?.values?.distinct().orEmpty()
+    }
+
   override suspend fun checkModelAvailability(modelId: String): TtsModelAvailability =
     if (isGoogleTtsAvailable(context.applicationContext)) {
       TtsModelAvailability.Downloaded
@@ -136,11 +229,16 @@ internal constructor(
   @Volatile private var activeOfflineVoice: Voice? = null
   @Volatile private var activeLocale: Locale? = null
 
-  private fun refreshCachedVoicesAndLanguages() {
-    val instance = tts ?: return
-    try {
+  private fun refreshCachedVoicesAndLanguages(instance: TextToSpeech? = tts) {
+    val unused = tryRefreshCachedVoicesAndLanguages(instance)
+  }
+
+  private fun tryRefreshCachedVoicesAndLanguages(instance: TextToSpeech? = tts): Boolean {
+    val activeInstance = instance ?: return false
+    return try {
+      val rawVoices = activeInstance.voices ?: return false
       val availableLanguages =
-        instance.availableLanguages
+        activeInstance.availableLanguages
           ?.mapNotNull { locale ->
             locale.toLanguageTag().takeIf { tag ->
               tag.isNotEmpty() &&
@@ -150,8 +248,7 @@ internal constructor(
           }
           .orEmpty()
       val selectableVoices =
-        instance.voices
-          .orEmpty()
+        rawVoices
           .filter(::isSelectableSystemVoice)
           .distinctBy { it.name }
           .sortedWith(
@@ -178,8 +275,10 @@ internal constructor(
           voiceDescriptions = voiceDescriptions,
           voiceLocales = voiceLocales,
         )
+      true
     } catch (e: Exception) {
       Log.w(TAG, "Failed to cache platform TTS voices/languages", e)
+      false
     }
   }
 
@@ -273,20 +372,42 @@ internal constructor(
       )
     } else {
       try {
-        createTextToSpeech { status ->
-            if (status == TextToSpeech.SUCCESS) {
-              isInitialized = true
-              _status.value = TtsServiceStatus.Ready
-              initDeferred.complete(true)
-              refreshCachedVoicesAndLanguages()
-            } else {
-              initDeferred.complete(false)
-            }
-          }
-          .also { instance ->
+        val initLock = Any()
+        var createdInstance: TextToSpeech? = null
+        var syncStatus: Int? = null
+        fun completeEarlyInit(instance: TextToSpeech, status: Int) {
+          if (status == TextToSpeech.SUCCESS) {
             tts = instance
             instance.setOnUtteranceProgressListener(globalListener)
+            refreshCachedVoicesAndLanguages(instance)
+            isInitialized = true
+            _status.value = TtsServiceStatus.Ready
+            initDeferred.complete(true)
+          } else {
+            initDeferred.complete(false)
           }
+        }
+        val instance = createTextToSpeech { status ->
+          val bound =
+            synchronized(initLock) {
+              val current = createdInstance
+              if (current == null) {
+                syncStatus = status
+              }
+              current
+            }
+          if (bound != null) {
+            completeEarlyInit(bound, status)
+          }
+        }
+        tts = instance
+        instance.setOnUtteranceProgressListener(globalListener)
+        val pendingStatus =
+          synchronized(initLock) {
+            createdInstance = instance
+            syncStatus
+          }
+        pendingStatus?.let { status -> completeEarlyInit(instance, status) }
       } catch (e: Exception) {
         initDeferred.complete(false)
         _status.value = TtsServiceStatus.Failed(e)
@@ -309,6 +430,111 @@ internal constructor(
     if (activeCallbacks.isEmpty()) {
       _status.value = TtsServiceStatus.Ready
     }
+  }
+
+  /**
+   * Binds a new [TextToSpeech] instance with a synchronized handshake and [timeoutMs] ceiling,
+   * shutting down the created instance on failure, cancellation, timeout, or late callback.
+   */
+  private suspend fun bindNewTtsWithTimeout(timeoutMs: Long = TTS_BIND_TIMEOUT_MS): TextToSpeech {
+    val bound =
+      withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine<TextToSpeech> { continuation ->
+          val bindLock = Any()
+          var ttsInstance: TextToSpeech? = null
+          var syncInitStatus: Int? = null
+          var completed = false
+          fun finishBind(instance: TextToSpeech, status: Int) {
+            val shouldResume =
+              synchronized(bindLock) {
+                if (completed) {
+                  false
+                } else {
+                  completed = true
+                  true
+                }
+              }
+            if (!shouldResume) {
+              runCatching { instance.shutdown() }
+              return
+            }
+            when {
+              status == TextToSpeech.SUCCESS && continuation.isActive ->
+                continuation.resume(instance)
+              continuation.isActive -> {
+                runCatching { instance.shutdown() }
+                continuation.resumeWithException(
+                  RuntimeException("Failed to initialize Android TextToSpeech")
+                )
+              }
+              else -> runCatching { instance.shutdown() }
+            }
+          }
+          val createdTts = createTextToSpeech { status ->
+            val instance =
+              synchronized(bindLock) {
+                val current = ttsInstance
+                if (current == null) {
+                  syncInitStatus = status
+                }
+                current
+              }
+            if (instance != null) {
+              finishBind(instance, status)
+            }
+          }
+          val pendingStatus =
+            synchronized(bindLock) {
+              ttsInstance = createdTts
+              syncInitStatus
+            }
+          pendingStatus?.let { status -> finishBind(createdTts, status) }
+          continuation.invokeOnCancellation {
+            val shouldShutdown =
+              synchronized(bindLock) {
+                if (completed) {
+                  false
+                } else {
+                  completed = true
+                  true
+                }
+              }
+            if (shouldShutdown) {
+              runCatching { createdTts.shutdown() }
+            }
+          }
+        }
+      }
+    return bound ?: throw RuntimeException("Timed out initializing Android TextToSpeech")
+  }
+
+  /**
+   * Ensures a live, initialized [TextToSpeech] instance is bound to [tts], waiting for early init
+   * when in flight or creating a fresh binding if [tts] is `null` (for example after [destroy]).
+   * Must be called while holding [initMutex].
+   */
+  private suspend fun ensureTtsBoundLocked(): TextToSpeech {
+    val existing = tts
+    if (isInitialized && existing != null) {
+      return existing
+    }
+    if (existing != null && !isInitialized) {
+      val unused = withTimeoutOrNull(TTS_BIND_TIMEOUT_MS) { initDeferred.await() }
+      val initializedExisting = tts
+      if (isInitialized && initializedExisting != null) {
+        return initializedExisting
+      }
+    }
+
+    tts?.shutdown()
+    tts = null
+
+    val bound = bindNewTtsWithTimeout()
+    bound.setOnUtteranceProgressListener(globalListener)
+    isInitialized = true
+    tts = bound
+    refreshCachedVoicesAndLanguages(bound)
+    return bound
   }
 
   override suspend fun prepare(config: TtsConfig) = initMutex.withLock {
@@ -342,64 +568,16 @@ internal constructor(
 
     _status.value = TtsServiceStatus.Initializing
     try {
-      if (tts != null && !isInitialized) {
-        val unused = withTimeoutOrNull(2000L) { initDeferred.await() }
-      }
-      if (isInitialized && tts != null) {
-        speakMutex.withLock {
-          if (activeCallbacks.isEmpty()) {
-            val unused = applyConfig(config)
-          }
-        }
-        isPrepared = true
-        if (activeCallbacks.isEmpty()) {
-          _status.value = TtsServiceStatus.Ready
-        }
-        return@withLock
-      }
-
-      tts?.shutdown()
-      tts = null
-
-      tts = suspendCancellableCoroutine { continuation ->
-        var ttsInstance: TextToSpeech? = null
-        var syncInitStatus: Int? = null
-        val createdTts = createTextToSpeech { status ->
-          val instance = ttsInstance
-          if (instance == null) {
-            syncInitStatus = status
-            return@createTextToSpeech
-          }
-          if (status == TextToSpeech.SUCCESS) {
-            isInitialized = true
-            instance.setOnUtteranceProgressListener(globalListener)
-            continuation.resume(instance)
-          } else {
-            continuation.resumeWithException(
-              RuntimeException("Failed to initialize Android TextToSpeech")
-            )
-          }
-        }
-        ttsInstance = createdTts
-        syncInitStatus?.let { status ->
-          if (status == TextToSpeech.SUCCESS) {
-            isInitialized = true
-            createdTts.setOnUtteranceProgressListener(globalListener)
-            continuation.resume(createdTts)
-          } else {
-            continuation.resumeWithException(
-              RuntimeException("Failed to initialize Android TextToSpeech")
-            )
-          }
-        }
-        continuation.invokeOnCancellation { createdTts.shutdown() }
-      }
-      refreshCachedVoicesAndLanguages()
+      val unused = ensureTtsBoundLocked()
       speakMutex.withLock {
-        val unused = applyConfig(config)
+        if (activeCallbacks.isEmpty()) {
+          val unused = applyConfig(config)
+        }
       }
       isPrepared = true
-      _status.value = TtsServiceStatus.Ready
+      if (activeCallbacks.isEmpty()) {
+        _status.value = TtsServiceStatus.Ready
+      }
     } catch (e: CancellationException) {
       _status.value =
         if (isPrepared && tts != null) TtsServiceStatus.Ready else TtsServiceStatus.Downloaded
@@ -706,5 +884,7 @@ internal constructor(
       }
       return descriptions
     }
+
+    private const val TTS_BIND_TIMEOUT_MS = 2_000L
   }
 }

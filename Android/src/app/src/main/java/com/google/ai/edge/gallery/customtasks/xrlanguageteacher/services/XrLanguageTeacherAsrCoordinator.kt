@@ -43,6 +43,7 @@ import com.google.ai.edge.gallery.services.asr.AsrServiceError
 import com.google.ai.edge.gallery.services.asr.AsrServiceStatus
 import com.google.ai.edge.gallery.services.asr.AsrSessionSettings
 import com.google.ai.edge.gallery.services.asr.AsrUnavailabilityReason
+import com.google.ai.edge.gallery.services.asr.SystemSpeechAsrService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.catch
@@ -51,13 +52,33 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 
 /**
+ * Returns whether the concrete installed on-device locale set is already known for ASR [modelId]
+ * (so an empty list means 0 installed languages rather than unrestricted support).
+ */
+internal fun XrLanguageTeacherViewModel.isSupportedLocaleSetKnownForAsrModel(
+  modelId: String
+): Boolean {
+  val engineType = AsrModelRegistry.resolveEngineType(modelId) ?: return false
+  if (!AsrModelRegistry.isSystemEngine(engineType)) return false
+  val service = asrServiceProvider.serviceOrNull(engineType) as? SystemSpeechAsrService
+  return service?.languageSupport?.value != null
+}
+
+/**
  * Returns the BCP-47 locales reported by the ASR engine or [AsrModelRegistry] for [modelId], or an
- * empty list when unrestricted (such as System Default ASR).
+ * empty list when unrestricted or when built-in Android Speech Recognition has 0 installed
+ * on-device languages (see [isSupportedLocaleSetKnownForAsrModel]).
  */
 internal fun XrLanguageTeacherViewModel.getSupportedLocaleTagsForAsrModel(
   modelId: String
 ): List<String> {
   val engineType = AsrModelRegistry.resolveEngineType(modelId)
+  if (engineType != null && AsrModelRegistry.isSystemEngine(engineType)) {
+    val systemService = asrServiceProvider.serviceOrNull(engineType) as? SystemSpeechAsrService
+    systemService?.languageSupport?.value?.let { support ->
+      return support.installedOnDeviceLanguages
+    }
+  }
   val engineTags =
     engineType
       ?.let { type ->
@@ -168,6 +189,28 @@ internal suspend fun XrLanguageTeacherViewModel.selectedAsrEngineErrorCause(
   val engineCause =
     when {
       model != null -> speechSelectionUseCase.resolveState(model).toSpeechEngineErrorCause()
+      service is SystemSpeechAsrService -> {
+        var support = service.queryOnDeviceLanguageSupport()
+        if (
+          !support.isServiceAvailable ||
+            (support.supportsOnDeviceDownloads &&
+              !SystemSpeechAsrService.matchesAnyLanguageTag(
+                languageTag,
+                support.installedOnDeviceLanguages,
+              ))
+        ) {
+          support = service.queryOnDeviceLanguageSupport(forceRefresh = true)
+        }
+        when {
+          !support.isServiceAvailable -> SpeechEngineErrorCause.SPEECH_SERVICES_OUTDATED
+          support.supportsOnDeviceDownloads &&
+            !SystemSpeechAsrService.matchesAnyLanguageTag(
+              languageTag,
+              support.installedOnDeviceLanguages,
+            ) -> SpeechEngineErrorCause.LANGUAGE_NOT_INSTALLED
+          else -> null
+        }
+      }
       !AsrModelRegistry.isSystemEngine(engineType) &&
         speechSelectionUseCase.hasRegisteredModels(SpeechModality.ASR) ->
         SpeechEngineErrorCause.NOT_SUPPORTED

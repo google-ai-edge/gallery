@@ -93,6 +93,9 @@ data class ConfigTtsSectionUiState(
   val voiceDropdown: ConfigTtsVoiceDropdownUiState,
   val showAutoPlayToggle: Boolean = false,
   val autoPlayEnabled: Boolean = false,
+  val showMissingOfflineVoiceBanner: Boolean = false,
+  val missingOfflineVoiceLanguageCode: String? = null,
+  val showInstallOfflineVoicesAction: Boolean = false,
 )
 
 /** Opaque selection target for an item in the ASR or TTS model dropdown. */
@@ -207,6 +210,9 @@ data class ConfigAudioLanguageDropdownUiState(
   @StringRes val descriptionRes: Int? = null,
   val description: ConfigAudioText? = descriptionRes?.let { ConfigAudioText.Resource(it) },
   val showInfoTooltip: Boolean = supportsPerLanguageDownload,
+  val isSystemAsr: Boolean = false,
+  val isSystemTts: Boolean = false,
+  val showOfflineVoiceAvailability: Boolean = false,
 )
 
 /**
@@ -243,6 +249,7 @@ data class ConfigAudioLanguageItemUiState(
   val isSelected: Boolean,
   val isSelectable: Boolean,
   val packStatus: LanguagePackUiStatus = LanguagePackUiStatus.Installed,
+  val isOfflineVoiceMissing: Boolean = false,
 )
 
 /**
@@ -285,6 +292,8 @@ class ConfigAudioTabActions(
   val onSelectAsrLanguage: (String) -> Unit = {},
   val onSelectTtsLanguage: (String) -> Unit = {},
   val onDownloadLanguagePack: (model: Model, languageCode: String) -> Unit = { _, _ -> },
+  val onDownloadSystemAsrLanguagePack: (languageCode: String) -> Unit = {},
+  val onRefreshSystemSpeechSupport: () -> Unit = {},
   val onLanguageDropdownExpanded: (Model) -> Unit = {},
   val onLiveTranscriptionChanged: (Boolean) -> Unit = {},
   val onSelectTtsVoice: (String) -> Unit = {},

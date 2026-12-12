@@ -34,6 +34,7 @@ import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.presynt
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.stopTtsPlayback
 import com.google.ai.edge.gallery.proto.DictionaryEntry
 import com.google.ai.edge.gallery.proto.Language
+import com.google.ai.edge.gallery.services.asr.AsrModelIdentifier
 import com.google.ai.edge.gallery.services.tts.TtsService
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
@@ -85,6 +86,10 @@ fun XrLanguageTeacherViewModel.createVocabGameDependencies(
     onRoundStarted = { releaseTeacherModelForGame() },
     onSpeakWord = { word, learnLanguage -> playGamePromptWord(word, learnLanguage) },
     onStopSpeech = { stopTtsPlayback() },
+    isSystemAsrSelected = {
+      val modelId = selectedAsrModelID.value
+      modelId.isEmpty() || AsrModelIdentifier.isSystemEngine(modelId)
+    },
   )
 
 /**

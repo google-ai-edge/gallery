@@ -28,13 +28,21 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.speech.ModelDownloadListener
 import android.speech.RecognitionListener
+import android.speech.RecognitionSupport
+import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
+import com.google.ai.edge.gallery.data.supplementary.SpeechServicesVersion
 import java.io.IOException
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -52,8 +60,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -92,6 +103,43 @@ enum class SystemSpeechSessionMode {
 }
 
 /**
+ * Snapshot of on-device language packs reported by Android's built-in Speech Recognition service
+ * (`com.google.android.tts`).
+ *
+ * On API 33+, populated via [SpeechRecognizer.checkRecognitionSupport]. On API 31–32, when
+ * `com.google.android.tts` is available, falls back to the device default locale with
+ * [supportsOnDeviceDownloads] set to `false`.
+ */
+data class SystemSpeechLanguageSupport(
+  val installedOnDeviceLanguages: List<String> = emptyList(),
+  val pendingOnDeviceLanguages: List<String> = emptyList(),
+  val supportedOnDeviceLanguages: List<String> = emptyList(),
+  val isServiceAvailable: Boolean = true,
+  val supportsOnDeviceDownloads: Boolean = false,
+) {
+  /** All distinct on-device locale tags known to the recognizer, installed languages first. */
+  val allOnDeviceLanguages: List<String>
+    get() =
+      (installedOnDeviceLanguages + pendingOnDeviceLanguages + supportedOnDeviceLanguages)
+        .filter { it.isNotBlank() }
+        .distinctBy { it.replace('_', '-').lowercase(Locale.ROOT) }
+}
+
+/** Progress and terminal events emitted while downloading an Android OS ASR language pack. */
+sealed interface SystemSpeechLanguageDownloadEvent {
+  data class Progress(val percent: Int) : SystemSpeechLanguageDownloadEvent
+
+  data object Scheduled : SystemSpeechLanguageDownloadEvent
+
+  data object Success : SystemSpeechLanguageDownloadEvent
+
+  data object Cancelled : SystemSpeechLanguageDownloadEvent
+
+  data class Error(val errorCode: Int, val message: String? = null) :
+    SystemSpeechLanguageDownloadEvent
+}
+
+/**
  * [AsrService] implementation backed by Android's platform [SpeechRecognizer]
  * (`AsrEngineType.SYSTEM_DEFAULT`).
  *
@@ -113,6 +161,19 @@ class SystemSpeechAsrService(
     GoogleRecognitionServiceResolver::resolve,
   private val speechRecognizerFactory: (Context, ComponentName) -> SpeechRecognizer =
     SpeechRecognizer::createSpeechRecognizer,
+  private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
+  private val defaultLocaleTagProvider: () -> String = { Locale.getDefault().toLanguageTag() },
+  private val recognitionSupportChecker:
+    (suspend (ComponentName, Intent) -> SystemSpeechLanguageSupport)? =
+    null,
+  private val modelDownloadTrigger:
+    ((ComponentName, Intent) -> Flow<SystemSpeechLanguageDownloadEvent>)? =
+    null,
+  private val downloadActivityLauncher: ((Intent) -> Boolean)? = null,
+  private val downloadPollIntervalMs: Long = DOWNLOAD_POLL_INTERVAL_MS,
+  private val downloadPollMaxAttempts: Int = DOWNLOAD_POLL_MAX_ATTEMPTS,
+  private val downloadCancelGracePolls: Int = DOWNLOAD_CANCEL_GRACE_POLLS,
+  private val triggerDownloadInitialTimeoutMs: Long = TRIGGER_DOWNLOAD_INITIAL_TIMEOUT_MS,
 ) : AsrService {
 
   override val engineType: AsrEngineType = AsrEngineType.SYSTEM_DEFAULT
@@ -127,10 +188,13 @@ class SystemSpeechAsrService(
   }
 
   private var speechRecognizer: SpeechRecognizer? = null
+  private var api33DownloadRecognizer: SpeechRecognizer? = null
   private val mainScope = CoroutineScope(SupervisorJob() + mainDispatcher)
   private val ioScope = CoroutineScope(SupervisorJob() + ioDispatcher)
   private var preparedConfig: AsrPreparationConfig = AsrPreparationConfig()
-  private val usesSegmentedSession = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+  private val usesSegmentedSession: Boolean
+    get() = sdkIntProvider() >= Build.VERSION_CODES.TIRAMISU
+
   private val activeAudioStream = AtomicReference<ActiveAudioStream?>(null)
 
   @Volatile private var activeProducerScope: ProducerScope<String>? = null
@@ -148,6 +212,11 @@ class SystemSpeechAsrService(
 
   private val _currentAmplitude = MutableStateFlow(0f)
   override val currentAmplitude: StateFlow<Float> = _currentAmplitude.asStateFlow()
+
+  private val _languageSupport = MutableStateFlow<SystemSpeechLanguageSupport?>(null)
+
+  /** Latest on-device language pack snapshot queried from `com.google.android.tts`, or `null`. */
+  val languageSupport: StateFlow<SystemSpeechLanguageSupport?> = _languageSupport.asStateFlow()
 
   override val activeModel: AsrModelMetadata = AsrModelRegistry.systemDefaultModel()
 
@@ -168,6 +237,490 @@ class SystemSpeechAsrService(
       newStatus
     }
 
+  internal fun buildLanguageSupportIntent(languageCode: String? = null): Intent =
+    Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+      putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+      if (!languageCode.isNullOrBlank()) {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageCode)
+      }
+    }
+
+  /**
+   * Queries on-device language pack availability from the pinned `com.google.android.tts`
+   * recognition service.
+   *
+   * On API 33+, uses [SpeechRecognizer.checkRecognitionSupport] with `EXTRA_PREFER_OFFLINE = true`.
+   * On API 31–32, falls back to `[Locale.getDefault().toLanguageTag()]` when
+   * `com.google.android.tts` is installed and enabled.
+   */
+  suspend fun queryOnDeviceLanguageSupport(
+    forceRefresh: Boolean = false
+  ): SystemSpeechLanguageSupport {
+    if (!forceRefresh) {
+      _languageSupport.value?.let {
+        return it
+      }
+    }
+    val component = withContext(mainDispatcher) { recognitionServiceResolver(context) }
+    if (component == null) {
+      _unavailabilityReason = AsrUnavailabilityReason.SPEECH_SERVICES_OUTDATED_OR_MISSING
+      _status.value = AsrServiceStatus.Unavailable
+      return SystemSpeechLanguageSupport(
+          isServiceAvailable = false,
+          supportsOnDeviceDownloads = false,
+        )
+        .also { _languageSupport.value = it }
+    }
+    _unavailabilityReason = null
+    if (
+      _status.value is AsrServiceStatus.Unknown || _status.value is AsrServiceStatus.Unavailable
+    ) {
+      _status.value = AsrServiceStatus.Ready
+    }
+    if (sdkIntProvider() < Build.VERSION_CODES.TIRAMISU) {
+      val fallbackLocale = defaultLocaleTagProvider().takeIf { it.isNotBlank() }
+      return SystemSpeechLanguageSupport(
+          installedOnDeviceLanguages = listOfNotNull(fallbackLocale),
+          isServiceAvailable = true,
+          supportsOnDeviceDownloads = false,
+        )
+        .also { _languageSupport.value = it }
+    }
+
+    val intent = buildLanguageSupportIntent()
+    val customChecker = recognitionSupportChecker
+    val queriedSupport: SystemSpeechLanguageSupport? =
+      when {
+        customChecker != null ->
+          try {
+            customChecker(component, intent)
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            Log.w(TAG, "Custom recognition support check failed", e)
+            null
+          }
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+          checkRecognitionSupportApi33(component, intent)
+        else ->
+          SystemSpeechLanguageSupport(isServiceAvailable = true, supportsOnDeviceDownloads = false)
+      }
+    if (queriedSupport != null) {
+      _languageSupport.value = queriedSupport
+      return queriedSupport
+    }
+    return _languageSupport.value?.takeIf { it.isServiceAvailable }
+      ?: SystemSpeechLanguageSupport(isServiceAvailable = true, supportsOnDeviceDownloads = false)
+  }
+
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  private suspend fun checkRecognitionSupportApi33(
+    component: ComponentName,
+    intent: Intent,
+  ): SystemSpeechLanguageSupport? =
+    withContext(mainDispatcher) {
+      var tempRecognizer: SpeechRecognizer? = null
+      try {
+        val recognizer = speechRecognizerFactory(context, component)
+        tempRecognizer = recognizer
+        val executor = ContextCompat.getMainExecutor(context)
+        withTimeoutOrNull(RECOGNITION_SUPPORT_TIMEOUT_MS) {
+          suspendCancellableCoroutine<SystemSpeechLanguageSupport?> { continuation ->
+            val callback =
+              object : RecognitionSupportCallback {
+                override fun onSupportResult(recognitionSupport: RecognitionSupport) {
+                  if (continuation.isActive) {
+                    continuation.resume(
+                      SystemSpeechLanguageSupport(
+                        installedOnDeviceLanguages =
+                          recognitionSupport.installedOnDeviceLanguages.distinct(),
+                        pendingOnDeviceLanguages =
+                          recognitionSupport.pendingOnDeviceLanguages.distinct(),
+                        supportedOnDeviceLanguages =
+                          recognitionSupport.supportedOnDeviceLanguages.distinct(),
+                        isServiceAvailable = true,
+                        supportsOnDeviceDownloads = true,
+                      )
+                    )
+                  }
+                }
+
+                override fun onError(error: Int) {
+                  Log.w(TAG, "checkRecognitionSupport failed with error code $error")
+                  if (continuation.isActive) {
+                    continuation.resume(null)
+                  }
+                }
+              }
+            recognizer.checkRecognitionSupport(intent, executor, callback)
+          }
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to query on-device recognition support", e)
+        null
+      } finally {
+        runCatching { tempRecognizer?.destroy() }
+      }
+    }
+
+  internal fun buildDownloadLanguageActivityIntent(languageCode: String): Intent =
+    Intent(ACTION_DOWNLOAD_LANGUAGE).apply {
+      setPackage(SpeechServicesVersion.PACKAGE_NAME)
+      putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageCode)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+  private fun launchDownloadLanguageActivity(intent: Intent): Boolean {
+    val packageManager = context.packageManager
+    val resolved =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        packageManager.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(0L))
+      } else {
+        @Suppress("DEPRECATION") packageManager.resolveActivity(intent, 0)
+      }
+    val activityInfo = resolved?.activityInfo ?: return false
+    if (
+      activityInfo.packageName != SpeechServicesVersion.PACKAGE_NAME ||
+        !activityInfo.enabled ||
+        !activityInfo.exported
+    ) {
+      return false
+    }
+    return try {
+      context.startActivity(intent)
+      true
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to launch Speech Services download activity", e)
+      false
+    }
+  }
+
+  /**
+   * Triggers an on-device language pack download for [languageCode] via `com.google.android.tts` on
+   * API 33+, reporting progress/completion events.
+   *
+   * When `com.google.android.tts` exports its language-download confirmation activity
+   * ([ACTION_DOWNLOAD_LANGUAGE]), launches it directly from this app's foreground process and polls
+   * [queryOnDeviceLanguageSupport] until the pack installs or the prompt is cancelled. Direct
+   * launch avoids Android 15+ background activity launch (BAL) restrictions that block
+   * `com.google.android.tts` from showing its confirmation dialog from a bound
+   * `RecognitionService`.
+   *
+   * Otherwise falls back to [SpeechRecognizer.triggerModelDownload] (with a [ModelDownloadListener]
+   * and initial-response timeout on API 34+, or fire-and-forget on API 33).
+   */
+  fun triggerLanguagePackDownload(languageCode: String): Flow<SystemSpeechLanguageDownloadEvent> =
+    callbackFlow {
+      val component = withContext(mainDispatcher) { recognitionServiceResolver(context) }
+      if (component == null) {
+        _unavailabilityReason = AsrUnavailabilityReason.SPEECH_SERVICES_OUTDATED_OR_MISSING
+        _status.value = AsrServiceStatus.Unavailable
+        val unused =
+          trySend(
+            SystemSpeechLanguageDownloadEvent.Error(
+              errorCode = SpeechRecognizer.ERROR_CLIENT,
+              message = "Speech Services by Google is unavailable",
+            )
+          )
+        close()
+        return@callbackFlow
+      }
+      val sdkInt = sdkIntProvider()
+      if (sdkInt < Build.VERSION_CODES.TIRAMISU) {
+        val unused =
+          trySend(
+            SystemSpeechLanguageDownloadEvent.Error(
+              errorCode = SpeechRecognizer.ERROR_CLIENT,
+              message = "On-device model download requires Android 13 or higher",
+            )
+          )
+        close()
+        return@callbackFlow
+      }
+
+      val intent = buildLanguageSupportIntent(languageCode)
+      val customTrigger = modelDownloadTrigger
+      if (customTrigger != null) {
+        customTrigger(component, intent).collect { event ->
+          updateLanguageSupportForDownloadEvent(languageCode, event)
+          val unused = trySend(event)
+        }
+        close()
+        return@callbackFlow
+      }
+
+      val downloadActivityIntent = buildDownloadLanguageActivityIntent(languageCode)
+      val launchedDownloadActivity =
+        withContext(mainDispatcher) {
+          val launcher = downloadActivityLauncher ?: ::launchDownloadLanguageActivity
+          runCatching { launcher(downloadActivityIntent) }.getOrDefault(false)
+        }
+      if (launchedDownloadActivity) {
+        val terminalEvent = pollLanguagePackDownloadCompletion(languageCode)
+        updateLanguageSupportForDownloadEvent(languageCode, terminalEvent)
+        val unused = trySend(terminalEvent)
+        close()
+        return@callbackFlow
+      }
+
+      var tempRecognizer: SpeechRecognizer? = null
+      var initialTimeoutJob: Job? = null
+      val receivedFirstEvent = AtomicBoolean(false)
+      withContext(mainDispatcher) {
+        try {
+          when {
+            sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+              Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+              val recognizer = speechRecognizerFactory(context, component)
+              tempRecognizer = recognizer
+              initialTimeoutJob =
+                this@callbackFlow.launch {
+                  delay(triggerDownloadInitialTimeoutMs)
+                  if (receivedFirstEvent.compareAndSet(false, true)) {
+                    Log.w(
+                      TAG,
+                      "Timed out waiting for initial triggerModelDownload callback for $languageCode",
+                    )
+                    val unused =
+                      trySend(
+                        SystemSpeechLanguageDownloadEvent.Error(
+                          errorCode = SpeechRecognizer.ERROR_CLIENT,
+                          message = "Timed out starting language pack download",
+                        )
+                      )
+                    close()
+                  }
+                }
+              triggerModelDownloadApi34(
+                recognizer = recognizer,
+                intent = intent,
+                languageCode = languageCode,
+                onEvent = { event ->
+                  receivedFirstEvent.set(true)
+                  initialTimeoutJob?.cancel()
+                  updateLanguageSupportForDownloadEvent(languageCode, event)
+                  val unused = trySend(event)
+                },
+                onTerminal = {
+                  initialTimeoutJob?.cancel()
+                  close()
+                },
+              )
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+              // Keep the API 33 recognizer alive across ServiceConnection bind/dispatch;
+              // destroying it immediately after triggerModelDownload(Intent) drops queued
+              // mPendingTasks before onServiceConnected(). It is destroyed on release().
+              val recognizer =
+                api33DownloadRecognizer
+                  ?: speechRecognizerFactory(context, component).also {
+                    api33DownloadRecognizer = it
+                  }
+              triggerModelDownloadApi33(recognizer, intent)
+              val scheduled = SystemSpeechLanguageDownloadEvent.Scheduled
+              updateLanguageSupportForDownloadEvent(languageCode, scheduled)
+              val unused = trySend(scheduled)
+              close()
+            }
+            else -> {
+              val unused =
+                trySend(
+                  SystemSpeechLanguageDownloadEvent.Error(
+                    errorCode = SpeechRecognizer.ERROR_CLIENT,
+                    message = "On-device model download requires Android 13 or higher",
+                  )
+                )
+              close()
+            }
+          }
+        } catch (e: CancellationException) {
+          initialTimeoutJob?.cancel()
+          val recognizerToDestroy = tempRecognizer
+          tempRecognizer = null
+          runCatching { recognizerToDestroy?.destroy() }
+          throw e
+        } catch (e: Exception) {
+          initialTimeoutJob?.cancel()
+          Log.w(TAG, "Failed to trigger model download for $languageCode", e)
+          val unused =
+            trySend(
+              SystemSpeechLanguageDownloadEvent.Error(
+                errorCode = SpeechRecognizer.ERROR_CLIENT,
+                message = e.message,
+              )
+            )
+          close()
+        }
+      }
+
+      awaitClose {
+        initialTimeoutJob?.cancel()
+        val recognizerToDestroy = tempRecognizer
+        tempRecognizer = null
+        if (recognizerToDestroy != null) {
+          mainScope.launch { runCatching { recognizerToDestroy.destroy() } }
+        }
+      }
+    }
+
+  private suspend fun pollLanguagePackDownloadCompletion(
+    languageCode: String
+  ): SystemSpeechLanguageDownloadEvent {
+    var sawPending = false
+    var pollsWithoutProgress = 0
+    for (attempt in 1..downloadPollMaxAttempts) {
+      delay(downloadPollIntervalMs)
+      val support = queryOnDeviceLanguageSupport(forceRefresh = true)
+      if (!support.isServiceAvailable) {
+        return SystemSpeechLanguageDownloadEvent.Error(
+          errorCode = SpeechRecognizer.ERROR_CLIENT,
+          message = "Speech Services by Google is unavailable",
+        )
+      }
+      if (matchesAnyExactLanguageTag(languageCode, support.installedOnDeviceLanguages)) {
+        return SystemSpeechLanguageDownloadEvent.Success
+      }
+      if (matchesAnyExactLanguageTag(languageCode, support.pendingOnDeviceLanguages)) {
+        sawPending = true
+        pollsWithoutProgress = 0
+      } else {
+        pollsWithoutProgress++
+        if (!sawPending && pollsWithoutProgress >= downloadCancelGracePolls) {
+          return SystemSpeechLanguageDownloadEvent.Cancelled
+        }
+        if (sawPending && pollsWithoutProgress >= DOWNLOAD_POST_PENDING_GRACE_POLLS) {
+          return SystemSpeechLanguageDownloadEvent.Cancelled
+        }
+      }
+    }
+    return if (sawPending) {
+      SystemSpeechLanguageDownloadEvent.Scheduled
+    } else {
+      SystemSpeechLanguageDownloadEvent.Cancelled
+    }
+  }
+
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  private fun triggerModelDownloadApi33(recognizer: SpeechRecognizer, intent: Intent) {
+    recognizer.triggerModelDownload(intent)
+  }
+
+  @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+  private fun triggerModelDownloadApi34(
+    recognizer: SpeechRecognizer,
+    intent: Intent,
+    languageCode: String,
+    onEvent: (SystemSpeechLanguageDownloadEvent) -> Unit,
+    onTerminal: () -> Unit,
+  ) {
+    val executor = ContextCompat.getMainExecutor(context)
+    val listener =
+      object : ModelDownloadListener {
+        override fun onProgress(completedPercent: Int) {
+          onEvent(SystemSpeechLanguageDownloadEvent.Progress(completedPercent.coerceIn(0, 100)))
+        }
+
+        override fun onSuccess() {
+          onEvent(SystemSpeechLanguageDownloadEvent.Success)
+          onTerminal()
+        }
+
+        override fun onScheduled() {
+          onEvent(SystemSpeechLanguageDownloadEvent.Scheduled)
+          onTerminal()
+        }
+
+        override fun onError(error: Int) {
+          Log.w(TAG, "triggerModelDownload failed for $languageCode with error code $error")
+          onEvent(SystemSpeechLanguageDownloadEvent.Error(errorCode = error))
+          onTerminal()
+        }
+      }
+    recognizer.triggerModelDownload(intent, executor, listener)
+  }
+
+  private fun updateLanguageSupportForDownloadEvent(
+    languageCode: String,
+    event: SystemSpeechLanguageDownloadEvent,
+  ) {
+    _languageSupport.update { current ->
+      if (current == null) return@update null
+      when (event) {
+        is SystemSpeechLanguageDownloadEvent.Success -> {
+          val installed =
+            if (matchesAnyExactLanguageTag(languageCode, current.installedOnDeviceLanguages)) {
+              current.installedOnDeviceLanguages
+            } else {
+              current.installedOnDeviceLanguages + languageCode
+            }
+          val pending =
+            current.pendingOnDeviceLanguages.filterNot { matchesExactLanguageTag(languageCode, it) }
+          val supported =
+            current.supportedOnDeviceLanguages.filterNot {
+              matchesExactLanguageTag(languageCode, it)
+            }
+          current.copy(
+            installedOnDeviceLanguages = installed,
+            pendingOnDeviceLanguages = pending,
+            supportedOnDeviceLanguages = supported,
+          )
+        }
+        is SystemSpeechLanguageDownloadEvent.Scheduled -> {
+          if (
+            !matchesAnyExactLanguageTag(languageCode, current.installedOnDeviceLanguages) &&
+              !matchesAnyExactLanguageTag(languageCode, current.pendingOnDeviceLanguages)
+          ) {
+            current.copy(
+              pendingOnDeviceLanguages = current.pendingOnDeviceLanguages + languageCode,
+              supportedOnDeviceLanguages =
+                current.supportedOnDeviceLanguages.filterNot {
+                  matchesExactLanguageTag(languageCode, it)
+                },
+            )
+          } else {
+            current
+          }
+        }
+        is SystemSpeechLanguageDownloadEvent.Progress,
+        is SystemSpeechLanguageDownloadEvent.Cancelled,
+        is SystemSpeechLanguageDownloadEvent.Error -> current
+      }
+    }
+  }
+
+  override suspend fun checkLanguageStatus(languageCode: String): AsrServiceStatus {
+    val support = queryOnDeviceLanguageSupport()
+    if (!support.isServiceAvailable) {
+      return AsrServiceStatus.Unavailable
+    }
+    return when {
+      matchesAnyLanguageTag(languageCode, support.installedOnDeviceLanguages) ->
+        AsrServiceStatus.Ready
+      matchesAnyLanguageTag(languageCode, support.pendingOnDeviceLanguages) ->
+        AsrServiceStatus.Downloading(progress = 0f)
+      matchesAnyLanguageTag(languageCode, support.supportedOnDeviceLanguages) ->
+        AsrServiceStatus.NotDownloaded
+      else -> AsrServiceStatus.Unavailable
+    }
+  }
+
+  override fun downloadLanguage(languageCode: String): Flow<AsrServiceStatus> =
+    triggerLanguagePackDownload(languageCode).map { event ->
+      when (event) {
+        is SystemSpeechLanguageDownloadEvent.Progress -> {
+          val percent = event.percent.coerceIn(0, 100)
+          AsrServiceStatus.Downloading(progress = percent / 100f)
+        }
+        is SystemSpeechLanguageDownloadEvent.Scheduled,
+        is SystemSpeechLanguageDownloadEvent.Cancelled -> AsrServiceStatus.NotDownloaded
+        is SystemSpeechLanguageDownloadEvent.Success -> AsrServiceStatus.Ready
+        is SystemSpeechLanguageDownloadEvent.Error -> AsrServiceStatus.Failed
+      }
+    }
+
   override suspend fun prepare(config: AsrPreparationConfig) {
     preparedConfig = config
     val currentStatus = checkStatus()
@@ -176,6 +729,9 @@ class SystemSpeechAsrService(
     }
   }
 
+  // API 33 RecognizerIntent extras below are guarded by `usesSegmentedSession` (API 33+); Android
+  // Lint's InlinedApi check does not trace through the helper property.
+  @SuppressLint("InlinedApi")
   internal fun buildRecognizerIntent(
     options: AsrRecordingOptions,
     audioSourcePfd: ParcelFileDescriptor? = null,
@@ -761,15 +1317,89 @@ class SystemSpeechAsrService(
     mainScope.launch {
       runCatching { speechRecognizer?.destroy() }
       speechRecognizer = null
+      runCatching { api33DownloadRecognizer?.destroy() }
+      api33DownloadRecognizer = null
       _status.value = AsrServiceStatus.Ready
     }
   }
 
   companion object {
     internal const val STOP_RECOGNITION_TIMEOUT_MS = 2_000L
+    internal const val RECOGNITION_SUPPORT_TIMEOUT_MS = 5_000L
     internal const val AUDIO_FLUSH_TIMEOUT_MS = 1_000L
     internal const val STARTUP_BUSY_RETRY_DELAY_MS = 120L
     internal const val EXTRA_UNSTABLE_TEXT = "android.speech.extra.UNSTABLE_TEXT"
+    internal const val ACTION_DOWNLOAD_LANGUAGE = "com.google.recognition.action.DOWNLOAD_LANGUAGE"
+    internal const val DOWNLOAD_POLL_INTERVAL_MS = 1_500L
+    internal const val DOWNLOAD_POLL_MAX_ATTEMPTS = 60
+    internal const val DOWNLOAD_CANCEL_GRACE_POLLS = 10
+    internal const val DOWNLOAD_POST_PENDING_GRACE_POLLS = 2
+    internal const val TRIGGER_DOWNLOAD_INITIAL_TIMEOUT_MS = 15_000L
+
+    /**
+     * Exact normalized BCP-47 tag match used for per-pack status lookup and list updates so
+     * regional packs of the same language (e.g. `en-US` vs. `en-GB`) stay distinct.
+     */
+    fun matchesExactLanguageTag(requested: String, candidate: String): Boolean {
+      val normalizedRequested = requested.trim().replace('_', '-').lowercase(Locale.ROOT)
+      val normalizedCandidate = candidate.trim().replace('_', '-').lowercase(Locale.ROOT)
+      return normalizedRequested.isNotEmpty() && normalizedRequested == normalizedCandidate
+    }
+
+    fun matchesAnyExactLanguageTag(requested: String, candidates: Collection<String>): Boolean =
+      candidates.any {
+        matchesExactLanguageTag(requested, it)
+      }
+
+    fun matchesLanguageTag(requested: String, candidate: String): Boolean {
+      val normalizedRequested = requested.trim().replace('_', '-').lowercase(Locale.ROOT)
+      val normalizedCandidate = candidate.trim().replace('_', '-').lowercase(Locale.ROOT)
+      if (normalizedRequested.isEmpty() || normalizedCandidate.isEmpty()) return false
+      if (normalizedRequested == normalizedCandidate) return true
+      val reqLocale = Locale.forLanguageTag(normalizedRequested)
+      val candLocale = Locale.forLanguageTag(normalizedCandidate)
+      val reqLang = canonicalPrimaryLanguage(reqLocale.language)
+      val candLang = canonicalPrimaryLanguage(candLocale.language)
+      if (reqLang.isEmpty() || reqLang != candLang) return false
+      if (reqLang == "zh") {
+        val reqScript = effectiveChineseScript(normalizedRequested, reqLocale)
+        val candScript = effectiveChineseScript(normalizedCandidate, candLocale)
+        if (reqScript.isNotEmpty() && candScript.isNotEmpty()) {
+          return reqScript == candScript
+        }
+      }
+      return true
+    }
+
+    fun matchesAnyLanguageTag(requested: String, candidates: Collection<String>): Boolean =
+      candidates.any {
+        matchesLanguageTag(requested, it)
+      }
+
+    private fun canonicalPrimaryLanguage(language: String): String =
+      when (language.lowercase(Locale.ROOT)) {
+        "cmn" -> "zh"
+        "in" -> "id"
+        "iw" -> "he"
+        else -> language.lowercase(Locale.ROOT)
+      }
+
+    private fun effectiveChineseScript(normalizedTag: String, locale: Locale): String {
+      if (locale.script.isNotEmpty()) return locale.script.lowercase(Locale.ROOT)
+      return when (locale.country.uppercase(Locale.ROOT)) {
+        "TW",
+        "HK",
+        "MO" -> "hant"
+        "CN",
+        "SG" -> "hans"
+        else ->
+          when {
+            "hant" in normalizedTag -> "hant"
+            "hans" in normalizedTag -> "hans"
+            else -> ""
+          }
+      }
+    }
 
     /**
      * 5-minute ceiling per continuous segmented session segment on API 33+, passed as an [Int]

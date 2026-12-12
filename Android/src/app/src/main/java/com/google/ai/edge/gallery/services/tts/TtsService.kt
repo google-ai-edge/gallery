@@ -24,6 +24,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 
 /**
+ * Resolved snapshot of distinct BCP-47 locale tags that have strictly installed offline voices on
+ * the built-in Android TTS engine.
+ *
+ * Held as a nullable snapshot (`SystemTtsOfflineLocales?`) by UI/ViewModel state so `null` ("not
+ * yet queried") is distinct from an empty [installedLanguageTags] list ("queried, 0 voices
+ * installed") without exposing a nullable collection.
+ */
+data class SystemTtsOfflineLocales(val installedLanguageTags: List<String> = emptyList())
+
+/**
  * Common contract implemented by every text-to-speech backend vended by [TtsServiceProvider].
  *
  * ## Lifecycle
@@ -86,6 +96,32 @@ interface TtsService : SpeechAvailabilityProbe {
    */
   val supportsSpeedControl: Boolean
     get() = true
+
+  /**
+   * Whether the backing system speech service is currently installed and enabled on this device.
+   * Non-platform engines return `true` by default.
+   */
+  val isSystemServiceAvailable: Boolean
+    get() = true
+
+  /**
+   * Whether this engine has resolved its concrete installed offline locale set (so an empty list
+   * from [installedOfflineLanguageTags] means 0 installed voices rather than unrestricted support).
+   */
+  fun hasResolvedOfflineCapabilities(): Boolean = false
+
+  /**
+   * Returns distinct BCP-47 locale tags that have strictly installed offline voices on this device.
+   */
+  fun installedOfflineLanguageTags(): List<String> = emptyList()
+
+  /**
+   * Queries and returns distinct BCP-47 locale tags that have strictly installed offline voices on
+   * this device, optionally forcing a fresh probe from the platform service when [forceRefresh] is
+   * `true`.
+   */
+  suspend fun queryInstalledOfflineLanguageTags(forceRefresh: Boolean = false): List<String> =
+    installedOfflineLanguageTags()
 
   /**
    * Whether this engine loads model weights into this app's process (native memory or GPU

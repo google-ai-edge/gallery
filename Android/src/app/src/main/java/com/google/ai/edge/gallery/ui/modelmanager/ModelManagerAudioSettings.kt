@@ -40,7 +40,11 @@ import com.google.ai.edge.gallery.services.asr.AsrServiceProvider
 import com.google.ai.edge.gallery.services.asr.AsrServiceStatus
 import com.google.ai.edge.gallery.services.asr.AsrSettingsRepository
 import com.google.ai.edge.gallery.services.asr.SpeechProcessorAsrService
+import com.google.ai.edge.gallery.services.asr.SystemSpeechAsrService
+import com.google.ai.edge.gallery.services.asr.SystemSpeechLanguageDownloadEvent
+import com.google.ai.edge.gallery.services.asr.SystemSpeechLanguageSupport
 import com.google.ai.edge.gallery.services.tts.DEFAULT_TTS_LANGUAGE_CODE
+import com.google.ai.edge.gallery.services.tts.SystemTtsOfflineLocales
 import com.google.ai.edge.gallery.services.tts.TtsConfig
 import com.google.ai.edge.gallery.services.tts.TtsEngineType
 import com.google.ai.edge.gallery.services.tts.TtsModelIdentifier
@@ -56,8 +60,10 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -695,12 +701,169 @@ fun ModelManagerViewModel.onAudioConfigOpened(task: Task) {
   if (task.supportsSpeechInput) {
     checkAsrEngineSupport()
   }
+  refreshSystemSpeechSupport(forceRefresh = true)
   supplementarySpeechModelRepository.prewarm()
   for (model in mutableUiState.value.supplementaryModels) {
     if (installsLanguagesSeparately(model)) {
       onAudioLanguageDropdownExpanded(model)
     }
   }
+}
+
+/**
+ * Refreshes built-in Android on-device ASR language packs (API 33+ `checkRecognitionSupport`, API
+ * 31–32 fallback) and built-in Android TTS strictly installed offline voices.
+ */
+fun ModelManagerViewModel.refreshSystemSpeechSupport(forceRefresh: Boolean = false) {
+  val job =
+    viewModelScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+      coroutineScope {
+        launch {
+          val systemAsr = asrServiceProvider.serviceOrNull(AsrEngineType.SYSTEM_DEFAULT)
+          if (systemAsr is SystemSpeechAsrService) {
+            try {
+              val unusedQueried =
+                systemAsr.queryOnDeviceLanguageSupport(forceRefresh = forceRefresh)
+              val support = systemAsr.languageSupport.value
+              if (support != null) {
+                _systemAsrLanguageSupport.value = support
+                _systemAsrLanguagePackStatus.update { current ->
+                  if (!support.isServiceAvailable) {
+                    emptyMap()
+                  } else {
+                    buildMap {
+                      for (code in support.installedOnDeviceLanguages) {
+                        put(code, ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED))
+                      }
+                      for (code in support.pendingOnDeviceLanguages) {
+                        put(
+                          code,
+                          ModelDownloadStatus(
+                            status = ModelDownloadStatusType.FAILED,
+                            failureReason = ModelDownloadFailureReason.STALLED,
+                          ),
+                        )
+                      }
+                      for (code in support.supportedOnDeviceLanguages) {
+                        put(
+                          code,
+                          ModelDownloadStatus(status = ModelDownloadStatusType.NOT_DOWNLOADED),
+                        )
+                      }
+                      for ((code, status) in current) {
+                        if (
+                          status.status == ModelDownloadStatusType.IN_PROGRESS &&
+                            systemAsrLanguageDownloadJobs[code]?.isActive == true
+                        ) {
+                          put(code, status)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            } catch (e: CancellationException) {
+              throw e
+            } catch (e: Exception) {
+              Log.w(TAG, "Failed to refresh built-in Android ASR language support", e)
+            }
+          }
+        }
+
+        launch {
+          val platformTts =
+            ttsSettingsRepository
+              .serviceProviderOrNull()
+              ?.serviceOrNull(TtsModelIdentifier.ANDROID_NATIVE)
+          if (platformTts != null) {
+            try {
+              val isAvailable = platformTts.isSystemServiceAvailable
+              _isSystemTtsAvailable.value = isAvailable
+              if (!isAvailable) {
+                _systemTtsInstalledOfflineLocales.value = SystemTtsOfflineLocales()
+              } else {
+                val installedLocales =
+                  platformTts.queryInstalledOfflineLanguageTags(forceRefresh = forceRefresh)
+                if (platformTts.hasResolvedOfflineCapabilities()) {
+                  _systemTtsInstalledOfflineLocales.value =
+                    SystemTtsOfflineLocales(installedLocales)
+                }
+              }
+              refreshTtsSettingsUiState()
+            } catch (e: CancellationException) {
+              throw e
+            } catch (e: Exception) {
+              Log.w(TAG, "Failed to refresh built-in Android TTS offline voices", e)
+            }
+          }
+        }
+      }
+    }
+  systemSpeechRefreshJob.getAndSet(job)?.cancel()
+  val unusedStarted = job.start()
+}
+
+/** Triggers an API 33+ on-device language pack download for built-in Android Speech Recognition. */
+fun ModelManagerViewModel.downloadSystemAsrLanguagePack(languageCode: String) {
+  val systemAsr =
+    asrServiceProvider.serviceOrNull(AsrEngineType.SYSTEM_DEFAULT) as? SystemSpeechAsrService
+      ?: return
+  if (systemAsrLanguageDownloadJobs[languageCode]?.isActive == true) {
+    return
+  }
+  val job = viewModelScope.launch {
+    _systemAsrLanguagePackStatus.update { current ->
+      current + (languageCode to ModelDownloadStatus(status = ModelDownloadStatusType.IN_PROGRESS))
+    }
+    try {
+      systemAsr.triggerLanguagePackDownload(languageCode).collect { event ->
+        val nextStatus =
+          when (event) {
+            is SystemSpeechLanguageDownloadEvent.Progress ->
+              ModelDownloadStatus(
+                status = ModelDownloadStatusType.IN_PROGRESS,
+                progressPercent = event.percent.coerceIn(0, 100),
+              )
+            SystemSpeechLanguageDownloadEvent.Scheduled ->
+              ModelDownloadStatus(
+                status = ModelDownloadStatusType.FAILED,
+                failureReason = ModelDownloadFailureReason.STALLED,
+              )
+            SystemSpeechLanguageDownloadEvent.Success ->
+              ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED)
+            SystemSpeechLanguageDownloadEvent.Cancelled ->
+              ModelDownloadStatus(status = ModelDownloadStatusType.NOT_DOWNLOADED)
+            is SystemSpeechLanguageDownloadEvent.Error ->
+              ModelDownloadStatus(
+                status = ModelDownloadStatusType.FAILED,
+                errorMessage = event.message.orEmpty(),
+              )
+          }
+        _systemAsrLanguagePackStatus.update { current -> current + (languageCode to nextStatus) }
+        systemAsr.languageSupport.value?.let { _systemAsrLanguageSupport.value = it }
+        if (
+          event is SystemSpeechLanguageDownloadEvent.Success ||
+            event is SystemSpeechLanguageDownloadEvent.Cancelled
+        ) {
+          refreshSystemSpeechSupport(forceRefresh = true)
+        }
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to download built-in Android ASR language pack '$languageCode'", e)
+      _systemAsrLanguagePackStatus.update { current ->
+        current +
+          (languageCode to
+            ModelDownloadStatus(
+              status = ModelDownloadStatusType.FAILED,
+              errorMessage = e.localizedMessage.orEmpty(),
+            ))
+      }
+    }
+  }
+  systemAsrLanguageDownloadJobs[languageCode] = job
+  job.invokeOnCompletion { systemAsrLanguageDownloadJobs.remove(languageCode, job) }
 }
 
 /** Refreshes the language pack statuses for [model] when its language dropdown opens. */
@@ -787,6 +950,12 @@ fun ModelManagerViewModel.buildAudioTabUiState(
   currentSupportedAsrEngines: Set<AsrEngineType> = supportedAsrEngines.value,
   currentShowInterimResults: Boolean = showInterimResults.value,
   currentVoicePreviewUiState: VoicePreviewUiState = voicePreviewUiState.value,
+  currentSystemAsrLanguageSupport: SystemSpeechLanguageSupport? = _systemAsrLanguageSupport.value,
+  currentSystemAsrLanguagePackStatus: Map<String, ModelDownloadStatus> =
+    _systemAsrLanguagePackStatus.value,
+  currentSystemTtsInstalledOfflineLocales: SystemTtsOfflineLocales? =
+    _systemTtsInstalledOfflineLocales.value,
+  currentIsSystemTtsAvailable: Boolean = _isSystemTtsAvailable.value,
 ): ConfigAudioTabUiState {
   val hideSystemSpeechDefaults =
     getCustomTaskByTaskId(task.id)?.modelSelectionConfig?.hideSystemSpeechDefaults == true
@@ -818,6 +987,10 @@ fun ModelManagerViewModel.buildAudioTabUiState(
     ttsSettingsUiState = currentTtsUiState,
     ttsDownloadStatus = selectedTtsModel?.let { currentUiState.modelDownloadStatus[it.name] },
     voicePreviewUiState = currentVoicePreviewUiState,
+    systemAsrLanguageSupport = currentSystemAsrLanguageSupport,
+    systemAsrLanguagePackStatus = currentSystemAsrLanguagePackStatus,
+    systemTtsInstalledOfflineLocales = currentSystemTtsInstalledOfflineLocales,
+    isSystemTtsAvailable = currentIsSystemTtsAvailable,
   )
 }
 
@@ -840,6 +1013,10 @@ fun ModelManagerViewModel.observeAudioTabUiState(task: Task): Flow<ConfigAudioTa
     repoModelStates,
     repoLanguageStates,
     voicePreviewUiState,
+    _systemAsrLanguageSupport,
+    _systemAsrLanguagePackStatus,
+    _systemTtsInstalledOfflineLocales,
+    _isSystemTtsAvailable,
   ) { _ ->
     buildAudioTabUiState(task = task)
   }
@@ -875,6 +1052,8 @@ fun ModelManagerViewModel.createAudioTabActions(task: Task): ConfigAudioTabActio
     onSelectAsrLanguage = ::selectAsrLanguage,
     onSelectTtsLanguage = ::selectTtsLanguage,
     onDownloadLanguagePack = ::downloadLanguagePack,
+    onDownloadSystemAsrLanguagePack = ::downloadSystemAsrLanguagePack,
+    onRefreshSystemSpeechSupport = { refreshSystemSpeechSupport(forceRefresh = true) },
     onLanguageDropdownExpanded = ::onAudioLanguageDropdownExpanded,
     onLiveTranscriptionChanged = ::setShowInterimResults,
     onSelectTtsVoice = { voiceId -> selectTtsVoice(voiceId, playPreview = false) },

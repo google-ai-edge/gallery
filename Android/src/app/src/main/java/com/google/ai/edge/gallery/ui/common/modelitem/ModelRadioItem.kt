@@ -40,6 +40,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.UnfoldLess
 import androidx.compose.material.icons.rounded.UnfoldMore
@@ -48,6 +49,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -71,11 +73,15 @@ import com.google.ai.edge.gallery.data.MODEL_INFO_ICON_SIZE
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.ModelDownloadStatus
 import com.google.ai.edge.gallery.data.ModelDownloadStatusType
+import com.google.ai.edge.gallery.data.RuntimeType
 import com.google.ai.edge.gallery.data.Task
 import com.google.ai.edge.gallery.ui.common.MarkdownText
 import com.google.ai.edge.gallery.ui.common.ProvideTrackableUriHandler
 import com.google.ai.edge.gallery.ui.common.tos.TosViewModel
+import com.google.ai.edge.gallery.ui.modelmanager.LanguagePackStatusControl
+import com.google.ai.edge.gallery.ui.modelmanager.LanguagePackUiStatus
 import com.google.ai.edge.gallery.ui.modelmanager.ModelManagerViewModel
+import com.google.ai.edge.gallery.ui.modelmanager.languagePackStatusText
 import com.google.ai.edge.gallery.ui.theme.customColors
 import java.util.Locale
 
@@ -109,6 +115,9 @@ fun ModelRadioItem(
   isMemoryLow: Boolean = false,
   onMemoryLowClick: () -> Unit = {},
   supportedLanguages: List<String> = emptyList(),
+  languagePackStatuses: Map<String, LanguagePackUiStatus> = emptyMap(),
+  onDownloadLanguagePack: ((String) -> Unit)? = null,
+  onOpenInstallVoiceData: (() -> Unit)? = null,
   modelManagerViewModel: ModelManagerViewModel? = null,
   tosViewModel: TosViewModel? = null,
 ) {
@@ -162,36 +171,68 @@ fun ModelRadioItem(
             modifier = Modifier.weight(1f),
             showLearnMore = expanded,
             collapsedSubtitle =
-              if (!expanded && supportedLanguages.isNotEmpty()) {
-                pluralStringResource(
-                  R.plurals.model_selection_languages_supported_count,
-                  supportedLanguages.size,
-                  supportedLanguages.size,
-                )
-              } else {
-                null
+              when {
+                expanded -> null
+                languagePackStatuses.isNotEmpty() -> {
+                  val installedCount =
+                    languagePackStatuses.values.count { it == LanguagePackUiStatus.Installed }
+                  pluralStringResource(
+                    R.plurals.supplementary_status_languages_installed,
+                    installedCount,
+                    installedCount,
+                    supportedLanguages.size,
+                  )
+                }
+                supportedLanguages.isNotEmpty() ->
+                  pluralStringResource(
+                    R.plurals.model_selection_languages_supported_count,
+                    supportedLanguages.size,
+                    supportedLanguages.size,
+                  )
+                else -> null
               },
             statusContent =
-              if (isMemoryLow) {
-                {
-                  Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                      Icons.Rounded.Error,
-                      tint = MaterialTheme.customColors.modelInfoIconColor,
-                      contentDescription = stringResource(R.string.cd_unavailable_icon),
-                      modifier = Modifier.padding(end = 4.dp).size(MODEL_INFO_ICON_SIZE),
-                    )
-                    Text(
-                      stringResource(R.string.not_available),
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      maxLines = 1,
-                      style = MaterialTheme.typography.bodyMedium,
-                      overflow = TextOverflow.Visible,
-                    )
+              when {
+                isMemoryLow -> {
+                  {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                      Icon(
+                        Icons.Rounded.Error,
+                        tint = MaterialTheme.customColors.modelInfoIconColor,
+                        contentDescription = stringResource(R.string.cd_unavailable_icon),
+                        modifier = Modifier.padding(end = 4.dp).size(MODEL_INFO_ICON_SIZE),
+                      )
+                      Text(
+                        stringResource(R.string.not_available),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        style = MaterialTheme.typography.bodyMedium,
+                        overflow = TextOverflow.Visible,
+                      )
+                    }
                   }
                 }
-              } else {
-                null
+                model.backendSpec.runtimeType == RuntimeType.ANDROID_SYSTEM &&
+                  downloadStatus?.status == ModelDownloadStatusType.SUCCEEDED -> {
+                  {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                      Icon(
+                        Icons.Rounded.CheckCircle,
+                        tint = MaterialTheme.colorScheme.primary,
+                        contentDescription = null,
+                        modifier = Modifier.padding(end = 4.dp).size(MODEL_INFO_ICON_SIZE),
+                      )
+                      Text(
+                        stringResource(R.string.model_status_ready_builtin),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        style = MaterialTheme.typography.bodyMedium,
+                        overflow = TextOverflow.Visible,
+                      )
+                    }
+                  }
+                }
+                else -> null
               },
           )
         }
@@ -235,12 +276,25 @@ fun ModelRadioItem(
         }
       }
 
-      AnimatedVisibility(visible = expanded && supportedLanguages.isNotEmpty()) {
-        SupportedLanguagesSection(
-          modelName = model.name,
-          supportedLanguages = supportedLanguages,
-          modifier = Modifier.padding(top = 4.dp),
-        )
+      AnimatedVisibility(
+        visible = expanded && (supportedLanguages.isNotEmpty() || onOpenInstallVoiceData != null)
+      ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (supportedLanguages.isNotEmpty()) {
+            SupportedLanguagesSection(
+              modelName = model.name,
+              supportedLanguages = supportedLanguages,
+              languagePackStatuses = languagePackStatuses,
+              onDownloadLanguagePack = onDownloadLanguagePack,
+              modifier = Modifier.padding(top = 4.dp),
+            )
+          }
+          if (onOpenInstallVoiceData != null) {
+            OutlinedButton(onClick = onOpenInstallVoiceData) {
+              Text(text = stringResource(R.string.tts_config_install_voice_button))
+            }
+          }
+        }
       }
 
       // Explain why the model can't be used.
@@ -304,6 +358,8 @@ private fun SupportedLanguagesSection(
   modelName: String,
   supportedLanguages: List<String>,
   modifier: Modifier = Modifier,
+  languagePackStatuses: Map<String, LanguagePackUiStatus> = emptyMap(),
+  onDownloadLanguagePack: ((String) -> Unit)? = null,
 ) {
   var isExpanded by rememberSaveable(modelName) { mutableStateOf(false) }
 
@@ -362,12 +418,60 @@ private fun SupportedLanguagesSection(
               remember(languageCode) {
                 Locale.forLanguageTag(languageCode).displayName.ifEmpty { languageCode }
               }
-            Text(
-              text = displayName,
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.onSurface,
-              modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-            )
+            val packStatus = languagePackStatuses[languageCode]
+            if (packStatus != null && onDownloadLanguagePack != null) {
+              val statusSubtitle =
+                languagePackStatusText(packStatus)
+                  ?: when (packStatus) {
+                    LanguagePackUiStatus.Installed ->
+                      stringResource(R.string.tts_language_pack_installed)
+                    LanguagePackUiStatus.Downloadable ->
+                      stringResource(R.string.model_status_not_downloaded)
+                    is LanguagePackUiStatus.Downloading ->
+                      stringResource(R.string.supplementary_status_downloading_background)
+                    LanguagePackUiStatus.Checking ->
+                      stringResource(R.string.supplementary_status_checking)
+                    LanguagePackUiStatus.Failed,
+                    LanguagePackUiStatus.Unavailable -> null
+                  }
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = displayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                  )
+                  if (statusSubtitle != null) {
+                    Text(
+                      text = statusSubtitle,
+                      style = MaterialTheme.typography.bodySmall,
+                      color =
+                        if (packStatus == LanguagePackUiStatus.Failed) {
+                          MaterialTheme.colorScheme.error
+                        } else {
+                          MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                  }
+                }
+                LanguagePackStatusControl(
+                  status = packStatus,
+                  languageDisplayName = displayName,
+                  onDownload = { onDownloadLanguagePack(languageCode) },
+                  showInstalledBadge = true,
+                )
+              }
+            } else {
+              Text(
+                text = displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+              )
+            }
           }
         }
       }

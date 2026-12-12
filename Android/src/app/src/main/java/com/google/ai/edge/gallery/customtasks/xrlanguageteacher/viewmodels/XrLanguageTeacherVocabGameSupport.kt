@@ -81,6 +81,7 @@ class XrLanguageTeacherVocabGameDependencies(
   val onRoundStarted: () -> Unit = {},
   val onSpeakWord: (word: String, learnLanguage: Language) -> Unit = { _, _ -> },
   val onStopSpeech: () -> Unit = {},
+  val isSystemAsrSelected: () -> Boolean = { false },
 )
 
 /** Longest frame step fed to a game engine, so a stalled frame never teleports the sprites. */

@@ -33,6 +33,8 @@ import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.cancelV
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.getSupportedLocaleTagsForAsrModel
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.getSupportedLocaleTagsForTtsModel
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.isAsrRecordingOrPending
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.isSupportedLocaleSetKnownForAsrModel
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.isSupportedLocaleSetKnownForTtsModel
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.prepareAsrEngine
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.prepareTtsEngine
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.releaseTtsAudioAfterStop
@@ -42,13 +44,16 @@ import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.SpeechEngineKind
 import com.google.ai.edge.gallery.data.supplementary.SpeechModality
 import com.google.ai.edge.gallery.proto.Language
+import com.google.ai.edge.gallery.services.asr.AsrEngineType
 import com.google.ai.edge.gallery.services.asr.AsrServiceStatus
+import com.google.ai.edge.gallery.services.asr.SystemSpeechAsrService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -58,8 +63,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal fun XrLanguageTeacherViewModel.createSelectedSpeechEngineLocalesFlow():
-  StateFlow<SelectedSpeechEngineLocales> =
-  combine(
+  StateFlow<SelectedSpeechEngineLocales> {
+  val systemAsrSupportFlow =
+    (asrServiceProvider.serviceOrNull(AsrEngineType.SYSTEM_DEFAULT) as? SystemSpeechAsrService)
+      ?.languageSupport ?: flowOf(null)
+  return combine(
       selectedAsrModelID,
       selectedTtsModelID,
       combine(
@@ -68,7 +76,11 @@ internal fun XrLanguageTeacherViewModel.createSelectedSpeechEngineLocalesFlow():
       ) { a, b ->
         a && b
       },
-      _uiState.map { it.asrReadiness }.distinctUntilChanged(),
+      combine(_uiState.map { it.asrReadiness }.distinctUntilChanged(), systemAsrSupportFlow) {
+        readiness,
+        support ->
+        readiness to support
+      },
       _uiState.map { it.ttsReadiness }.distinctUntilChanged(),
     ) { asrModelId, ttsModelId, _, _, _ ->
       try {
@@ -78,6 +90,8 @@ internal fun XrLanguageTeacherViewModel.createSelectedSpeechEngineLocalesFlow():
           ttsModelId = ttsModelId,
           ttsLocaleTags = getSupportedLocaleTagsForTtsModel(ttsModelId),
           reachableTtsLocaleTags = getReachableTtsLocaleTags(),
+          isAsrLanguageSetKnown = isSupportedLocaleSetKnownForAsrModel(asrModelId),
+          isTtsLanguageSetKnown = isSupportedLocaleSetKnownForTtsModel(ttsModelId),
         )
       } catch (e: CancellationException) {
         throw e
@@ -98,8 +112,11 @@ internal fun XrLanguageTeacherViewModel.createSelectedSpeechEngineLocalesFlow():
           ttsModelId = selectedTtsModelID.value,
           ttsLocaleTags = getSupportedLocaleTagsForTtsModel(selectedTtsModelID.value),
           reachableTtsLocaleTags = getReachableTtsLocaleTags(),
+          isAsrLanguageSetKnown = isSupportedLocaleSetKnownForAsrModel(selectedAsrModelID.value),
+          isTtsLanguageSetKnown = isSupportedLocaleSetKnownForTtsModel(selectedTtsModelID.value),
         ),
     )
+}
 
 /**
  * The languages any text-to-speech model the teacher's model selection offers can speak, whether or
@@ -124,6 +141,8 @@ internal fun XrLanguageTeacherViewModel.createLanguageOptionsFlow(
       TeacherLanguageOptions.fromLocaleTags(
         asrLocaleTags = it.asrLocaleTags,
         ttsLocaleTags = it.ttsLocaleTags,
+        asrUnrestrictedWhenEmpty = !it.isAsrLanguageSetKnown,
+        ttsUnrestrictedWhenEmpty = !it.isTtsLanguageSetKnown,
       )
     }
     .stateIn(
@@ -133,6 +152,9 @@ internal fun XrLanguageTeacherViewModel.createLanguageOptionsFlow(
         TeacherLanguageOptions.fromLocaleTags(
           asrLocaleTags = getSupportedLocaleTagsForAsrModel(selectedAsrModelID.value),
           ttsLocaleTags = getSupportedLocaleTagsForTtsModel(selectedTtsModelID.value),
+          asrUnrestrictedWhenEmpty =
+            !isSupportedLocaleSetKnownForAsrModel(selectedAsrModelID.value),
+          ttsUnrestrictedWhenEmpty = !isSupportedLocaleSetKnownForTtsModel(selectedTtsModelID.value),
         ),
     )
 
