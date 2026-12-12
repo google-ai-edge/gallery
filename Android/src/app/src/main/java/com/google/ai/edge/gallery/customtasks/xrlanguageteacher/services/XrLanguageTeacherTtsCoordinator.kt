@@ -392,8 +392,14 @@ internal fun XrLanguageTeacherViewModel.launchTtsPlayback(
       } catch (e: Exception) {
         Log.w(TAG, "TTS playback failed for ${persona.displayName}", e)
         if (ttsPlaybackEpoch.get() == playbackEpoch) {
+          val fallbackCause =
+            if (e is TtsServiceError.VoiceNotInstalledYet) {
+              SpeechEngineErrorCause.LANGUAGE_NOT_INSTALLED
+            } else {
+              SpeechEngineErrorCause.OTHER
+            }
           reportTtsEngineFailure(
-            SpeechEngineErrorCause.OTHER,
+            fallbackCause,
             isServiceConnectionLost = e.isTtsServiceConnectionFailure(),
           )
         }

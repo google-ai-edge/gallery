@@ -162,8 +162,10 @@ internal fun ModelManagerViewModel.observeTtsSettingsUiState() {
     combine(
         ttsSettingsRepository.warmingEngineIds,
         ttsSettingsRepository.selectedTtsModelID.flatMapLatest { engineId ->
-          ttsSettingsRepository.serviceProviderOrNull()?.service(forModelId = engineId)?.status
-            ?: flowOf(null)
+          ttsSettingsRepository
+            .serviceProviderOrNull()
+            ?.serviceOrNull(forModelId = engineId)
+            ?.status ?: flowOf(null)
         },
       ) { _, _ ->
         buildTtsSettingsUiState()
@@ -609,8 +611,8 @@ internal fun ModelManagerViewModel.buildTtsSettingsUiState(
 ): TtsSettingsUiState {
   val ttsModels = supplementaryModels.filter { it.modelType == ModelType.TTS }
   val selectableTtsModels = speechSelectionUseCase.selectableModels(SpeechModality.TTS)
-  // The saved model is never replaced. When it can't be used, the notice names it and the system
-  // engine, with its own voices, speaks instead.
+  // The saved model is never replaced and never silently falls back to Android System TTS.
+  // When it can't be used, the notice names it while keeping the saved engine and voice selection.
   val effectiveSelection = speechSelectionUseCase.effectiveTtsSelection()
   val savedModelId = ttsSettingsRepository.selectedTtsModelID.value
   val speakingModelId = effectiveSelection.engineId

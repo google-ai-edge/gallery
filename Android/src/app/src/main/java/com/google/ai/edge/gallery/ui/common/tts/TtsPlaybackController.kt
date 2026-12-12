@@ -279,9 +279,10 @@ private class AudioTrackSink : PcmAudioSink {
  * thread, and the [PcmAudioSink] is only touched on a single-threaded audio dispatcher, so the two
  * never race.
  *
- * Speech uses the saved TTS engine only while it is ready ([SpeechSelectionUseCase]). Otherwise the
- * system voice speaks and [selectionNotice] says why; the saved choice is kept. Runtime failures of
- * the saved engine are recovered once where that can help, then reported so its model stops being
+ * Speech uses the saved TTS engine only while it is ready ([SpeechSelectionUseCase]). When the
+ * saved engine is unavailable, [selectionNotice] explains why and playback ends cleanly without
+ * silently falling back to the system voice; the saved choice is kept. Runtime failures of the
+ * saved engine are recovered once where that can help, then reported so its model stops being
  * selectable:
  * - The sentence failed before any audio played, and the engine says to retry that failure
  *   ([TtsService.preStartRetryDelaysMs]): synthesize it again after each delay, for every sentence,
@@ -469,8 +470,8 @@ internal constructor(
   private val _selectionNotice = MutableStateFlow<SpeechSelectionNotice?>(null)
 
   /**
-   * Set while the saved TTS model can't be used, so the system voice reads aloud instead, or `null`
-   * while the saved engine speaks. The saved choice is kept.
+   * Set while the saved TTS model can't be used, or `null` while the saved engine can speak. The
+   * saved choice is kept and playback does not fall back to the system voice.
    */
   val selectionNotice: StateFlow<SpeechSelectionNotice?> = _selectionNotice.asStateFlow()
 
@@ -700,7 +701,9 @@ internal constructor(
    */
   private suspend fun resolvePreloadConfig(): TtsConfig? {
     if (speechSelectionUseCase?.hasRegisteredModels(SpeechModality.TTS) == false) return null
-    val config = resolveSelection().toTtsConfig()
+    val selection = resolveSelection()
+    if (selection.notice != null) return null
+    val config = selection.toTtsConfig()
     return config.takeUnless { TtsModelIdentifier.isSystemEngine(config.modelId) }
   }
 
@@ -1139,6 +1142,16 @@ internal constructor(
         if (generation != playbackGeneration) return
         _selectionNotice.value = selection.notice
         val sentenceConfig = selection.toTtsConfig()
+        val unavailableNotice = selection.notice
+        if (unavailableNotice != null) {
+          Log.w(
+            TAG,
+            "Skipping TTS playback because selected model '${unavailableNotice.modelName}' is" +
+              " unavailable: ${unavailableNotice.state}",
+          )
+          finishPlayback(completedNaturally = false)
+          return
+        }
         config = sentenceConfig
 
         val service = provider.service(forConfig = sentenceConfig)
@@ -1322,7 +1335,8 @@ internal constructor(
 
   /**
    * The engine, voice, and language to speak with: the saved ones while the saved engine is ready,
-   * otherwise the system voice with a notice.
+   * otherwise the saved selection with an unavailability notice (never falling back to the system
+   * voice).
    */
   private suspend fun resolveSelection(): EffectiveTtsSelection {
     speechSelectionUseCase?.let {

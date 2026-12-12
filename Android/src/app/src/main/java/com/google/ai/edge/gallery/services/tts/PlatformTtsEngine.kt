@@ -17,12 +17,12 @@
 package com.google.ai.edge.gallery.services.tts
 
 import android.content.Context
-import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
 import com.google.ai.edge.gallery.R
+import com.google.ai.edge.gallery.data.supplementary.SpeechServicesVersion
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -45,10 +45,15 @@ import kotlinx.coroutines.withTimeoutOrNull
 private const val TAG = "AGPlatformTtsEngine"
 
 /**
- * [TtsService] backed by the Android platform `TextToSpeech` engine.
+ * [TtsService] backed by Speech Services by Google (`com.google.android.tts`) via the Android
+ * platform `TextToSpeech` engine, enforcing strictly offline, already-installed voices.
  *
- * This is the fallback engine: it needs no model download and is available on every device. The
- * platform renders the audio itself, so [synthesize] returns [TtsOutput.DirectPlayback].
+ * The engine binds exclusively to [SpeechServicesVersion.PACKAGE_NAME] (`com.google.android.tts`)
+ * when installed and enabled so Android never routes speech through a third-party or OEM TTS app,
+ * pins an installed offline [Voice] on every utterance (including `"System Default"`), and refuses
+ * to synthesize when no installed offline voice exists for the requested locale so Speech Services
+ * never falls back to cloud network synthesis. The platform renders the audio itself, so
+ * [synthesize] returns [TtsOutput.DirectPlayback].
  *
  * The platform API reports progress through a single process-wide [UtteranceProgressListener], so
  * per-utterance callbacks are kept in [ConcurrentHashMap]s keyed by utterance id and evicted by
@@ -59,7 +64,9 @@ private const val TAG = "AGPlatformTtsEngine"
 class PlatformTtsEngine
 internal constructor(
   private val context: Context,
-  private val ttsFactory: ((Context, TextToSpeech.OnInitListener) -> TextToSpeech)? = null,
+  private val isGoogleTtsAvailable: (Context) -> Boolean =
+    OfflinePlatformTtsHelper::isGoogleTtsServiceAvailable,
+  private val ttsFactory: ((Context, TextToSpeech.OnInitListener, String) -> TextToSpeech)? = null,
 ) : TtsService {
 
   constructor(context: Context) : this(context = context, ttsFactory = null)
@@ -101,7 +108,14 @@ internal constructor(
     )
 
   override suspend fun checkModelAvailability(modelId: String): TtsModelAvailability =
-    TtsModelAvailability.Downloaded
+    if (isGoogleTtsAvailable(context.applicationContext)) {
+      TtsModelAvailability.Downloaded
+    } else {
+      TtsModelAvailability.Unavailable(
+        reason = TtsUnavailabilityReason.SPEECH_SERVICES_OUTDATED_OR_MISSING,
+        guideUrl = SpeechServicesVersion.PLAY_STORE_URL,
+      )
+    }
 
   override fun downloadModel(modelId: String, expectedTotalBytes: Long): Flow<TtsDownloadProgress> =
     flowOf(
@@ -119,6 +133,8 @@ internal constructor(
 
   @Volatile private var tts: TextToSpeech? = null
   @Volatile private var cachedCapabilities: CachedCapabilities? = null
+  @Volatile private var activeOfflineVoice: Voice? = null
+  @Volatile private var activeLocale: Locale? = null
 
   private fun refreshCachedVoicesAndLanguages() {
     val instance = tts ?: return
@@ -229,29 +245,53 @@ internal constructor(
       }
     }
 
+  private fun googleTtsUnavailableError(): TtsServiceError.EngineUnavailable =
+    TtsServiceError.EngineUnavailable(
+      "Speech Services by Google (${SpeechServicesVersion.PACKAGE_NAME}) is not installed or" +
+        " enabled."
+    )
+
   private fun createTextToSpeech(listener: TextToSpeech.OnInitListener): TextToSpeech =
-    ttsFactory?.invoke(context.applicationContext, listener)
-      ?: TextToSpeech(context.applicationContext, listener)
+    ttsFactory?.invoke(context.applicationContext, listener, SpeechServicesVersion.PACKAGE_NAME)
+      ?: TextToSpeech(context.applicationContext, listener, SpeechServicesVersion.PACKAGE_NAME)
+
+  private fun safeGetVoices(ttsInstance: TextToSpeech): Set<Voice> =
+    try {
+      ttsInstance.voices.orEmpty()
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to query platform TTS voices", e)
+      emptySet()
+    }
 
   init {
-    try {
-      createTextToSpeech { status ->
-          if (status == TextToSpeech.SUCCESS) {
-            isInitialized = true
-            _status.value = TtsServiceStatus.Ready
-            initDeferred.complete(true)
-            refreshCachedVoicesAndLanguages()
-          } else {
-            initDeferred.complete(false)
-          }
-        }
-        .also { instance ->
-          tts = instance
-          instance.setOnUtteranceProgressListener(globalListener)
-        }
-    } catch (e: Exception) {
+    if (!isGoogleTtsAvailable(context.applicationContext)) {
       initDeferred.complete(false)
-      Log.w(TAG, "Early platform TTS init failed: ${e.message}")
+      _status.value = TtsServiceStatus.Failed(googleTtsUnavailableError())
+      Log.w(
+        TAG,
+        "Early platform TTS init skipped: ${SpeechServicesVersion.PACKAGE_NAME} unavailable",
+      )
+    } else {
+      try {
+        createTextToSpeech { status ->
+            if (status == TextToSpeech.SUCCESS) {
+              isInitialized = true
+              _status.value = TtsServiceStatus.Ready
+              initDeferred.complete(true)
+              refreshCachedVoicesAndLanguages()
+            } else {
+              initDeferred.complete(false)
+            }
+          }
+          .also { instance ->
+            tts = instance
+            instance.setOnUtteranceProgressListener(globalListener)
+          }
+      } catch (e: Exception) {
+        initDeferred.complete(false)
+        _status.value = TtsServiceStatus.Failed(e)
+        Log.w(TAG, "Early platform TTS init failed: ${e.message}")
+      }
     }
   }
 
@@ -272,10 +312,25 @@ internal constructor(
   }
 
   override suspend fun prepare(config: TtsConfig) = initMutex.withLock {
+    if (!isGoogleTtsAvailable(context.applicationContext)) {
+      cancel()
+      tts?.shutdown()
+      tts = null
+      activeOfflineVoice = null
+      activeLocale = null
+      cachedCapabilities = null
+      isInitialized = false
+      isPrepared = false
+      val error = googleTtsUnavailableError()
+      _status.value = TtsServiceStatus.Failed(error)
+      Log.w(TAG, "Cannot prepare PlatformTtsEngine: ${error.message}")
+      throw error
+    }
+
     if (isInitialized && tts != null) {
       speakMutex.withLock {
         if (activeCallbacks.isEmpty()) {
-          applyConfig(config)
+          val unused = applyConfig(config)
         }
       }
       isPrepared = true
@@ -293,7 +348,7 @@ internal constructor(
       if (isInitialized && tts != null) {
         speakMutex.withLock {
           if (activeCallbacks.isEmpty()) {
-            applyConfig(config)
+            val unused = applyConfig(config)
           }
         }
         isPrepared = true
@@ -340,7 +395,9 @@ internal constructor(
         continuation.invokeOnCancellation { createdTts.shutdown() }
       }
       refreshCachedVoicesAndLanguages()
-      speakMutex.withLock { applyConfig(config) }
+      speakMutex.withLock {
+        val unused = applyConfig(config)
+      }
       isPrepared = true
       _status.value = TtsServiceStatus.Ready
     } catch (e: CancellationException) {
@@ -355,25 +412,56 @@ internal constructor(
     }
   }
 
-  private fun applyConfig(config: TtsConfig) {
-    val ttsInstance = tts ?: return
-    config.languageCode?.let { langTag ->
-      val locale = Locale.forLanguageTag(langTag)
-      val result = ttsInstance.setLanguage(locale)
-      if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-        Log.w(TAG, "Language $langTag is not supported or missing data")
-      }
+  private sealed interface OfflineVoicePinResult {
+    data class Pinned(val voice: Voice) : OfflineVoicePinResult
+
+    data class NotInstalled(val languageTag: String) : OfflineVoicePinResult
+
+    data class PinFailed(val voiceName: String, val errorCode: Int) : OfflineVoicePinResult
+  }
+
+  private fun pinOfflineVoice(ttsInstance: TextToSpeech, voice: Voice): OfflineVoicePinResult {
+    val result = ttsInstance.setVoice(voice)
+    if (result != TextToSpeech.SUCCESS) {
+      activeOfflineVoice = null
+      Log.w(TAG, "Failed to pin offline platform TTS voice '${voice.name}' (result=$result)")
+      return OfflineVoicePinResult.PinFailed(voiceName = voice.name, errorCode = result)
     }
-    config.voiceId?.let { voiceName ->
-      if (voiceName != TtsSettingsRepository.DEFAULT_SYSTEM_VOICE) {
-        val voice = ttsInstance.voices?.find { it.name == voiceName && isSelectableSystemVoice(it) }
-        if (voice != null) {
-          ttsInstance.voice = voice
-        }
+    activeOfflineVoice = voice
+    return OfflineVoicePinResult.Pinned(voice)
+  }
+
+  private fun applyConfig(config: TtsConfig): OfflineVoicePinResult {
+    val requestedLocale =
+      config.languageCode?.takeIf { it.isNotBlank() }?.let(Locale::forLanguageTag)
+        ?: Locale.getDefault()
+    val requestedTag =
+      config.languageCode?.takeIf { it.isNotBlank() } ?: requestedLocale.toLanguageTag()
+    val ttsInstance = tts ?: return OfflineVoicePinResult.NotInstalled(requestedTag)
+    activeLocale = requestedLocale
+
+    val matchedVoice =
+      OfflinePlatformTtsHelper.resolveOfflineVoice(
+        voices = safeGetVoices(ttsInstance),
+        requestedLocale = requestedLocale,
+        requestedVoiceId = config.voiceId,
+      )
+    val pinResult =
+      if (matchedVoice != null) {
+        pinOfflineVoice(ttsInstance, matchedVoice)
+      } else {
+        activeOfflineVoice = null
+        Log.w(
+          TAG,
+          "No installed offline voice found for locale ${requestedLocale.toLanguageTag()}" +
+            " (voiceId=${config.voiceId})",
+        )
+        OfflineVoicePinResult.NotInstalled(requestedTag)
       }
-    }
+
     config.speed?.let { ttsInstance.setSpeechRate(it) }
     config.pitch?.let { ttsInstance.setPitch(it) }
+    return pinResult
   }
 
   override fun synthesize(text: String, config: TtsConfig?): TtsOutput {
@@ -428,17 +516,66 @@ internal constructor(
         close()
       }
 
-      val params = Bundle()
-      params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+      val params = OfflinePlatformTtsHelper.createEmbeddedSynthesisParams(utteranceId)
 
+      var voiceError: TtsServiceError? = null
       val result = speakMutex.withLock {
-        config?.let { applyConfig(it) }
-        ttsInstance.speak(text, androidQueueMode, params, utteranceId)
+        val pinResult =
+          if (config != null) {
+            applyConfig(config)
+          } else {
+            val currentPinned = activeOfflineVoice
+            if (currentPinned != null) {
+              OfflineVoicePinResult.Pinned(currentPinned)
+            } else {
+              val targetLocale = activeLocale ?: Locale.getDefault()
+              val matched =
+                OfflinePlatformTtsHelper.resolveOfflineVoice(
+                  voices = safeGetVoices(ttsInstance),
+                  requestedLocale = targetLocale,
+                  requestedVoiceId = null,
+                )
+              if (matched != null) {
+                pinOfflineVoice(ttsInstance, matched)
+              } else {
+                OfflineVoicePinResult.NotInstalled(targetLocale.toLanguageTag())
+              }
+            }
+          }
+        when (pinResult) {
+          is OfflineVoicePinResult.Pinned ->
+            ttsInstance.speak(text, androidQueueMode, params, utteranceId)
+          is OfflineVoicePinResult.NotInstalled -> {
+            Log.w(
+              TAG,
+              "Refusing platform TTS synthesis for '${pinResult.languageTag}': no installed" +
+                " offline voice available",
+            )
+            voiceError = TtsServiceError.VoiceNotInstalledYet(pinResult.languageTag)
+            null
+          }
+          is OfflineVoicePinResult.PinFailed -> {
+            voiceError =
+              TtsServiceError.SynthesisFailed(
+                msg = "Failed to pin offline platform TTS voice '${pinResult.voiceName}'",
+                errorCode = pinResult.errorCode,
+              )
+            null
+          }
+        }
       }
-      if (result == TextToSpeech.ERROR) {
-        finishedOrStopped = true
-        close(RuntimeException("Failed to start speaking"))
-        cleanUp(utteranceId)
+      val pinError = voiceError
+      when {
+        pinError != null -> {
+          finishedOrStopped = true
+          close(pinError)
+          cleanUp(utteranceId)
+        }
+        result == TextToSpeech.ERROR -> {
+          finishedOrStopped = true
+          close(RuntimeException("Failed to start speaking"))
+          cleanUp(utteranceId)
+        }
       }
 
       awaitClose {
@@ -482,9 +619,19 @@ internal constructor(
       activeCompletions.remove(oldId)?.let { activeCompletions[newId] = it }
     }
 
+    if (activeOfflineVoice == null) {
+      val languageTag = (activeLocale ?: Locale.getDefault()).toLanguageTag()
+      Log.w(
+        TAG,
+        "Refusing platform TTS resume for '$languageTag': no installed offline voice pinned",
+      )
+      activeErrors[newId]?.invoke(TtsServiceError.VoiceNotInstalledYet(languageTag))
+      cleanUp(newId)
+      return
+    }
+
     _status.value = TtsServiceStatus.Synthesizing
-    val params = Bundle()
-    params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, newId)
+    val params = OfflinePlatformTtsHelper.createEmbeddedSynthesisParams(newId)
     val result = ttsInstance.speak(textToResume, TextToSpeech.QUEUE_FLUSH, params, newId)
     if (result == TextToSpeech.ERROR) {
       activeErrors[newId]?.invoke(RuntimeException("Failed to resume speaking"))
@@ -518,14 +665,14 @@ internal constructor(
     tts?.shutdown()
     tts = null
     cachedCapabilities = null
+    activeOfflineVoice = null
+    activeLocale = null
     isInitialized = false
     isPrepared = false
     _status.value = TtsServiceStatus.Downloaded
   }
 
   internal companion object {
-    private const val FEATURE_LEGACY_SET_LANGUAGE_VOICE = "legacySetLanguageVoice"
-    private const val LEGACY_LANGUAGE_VOICE_SUFFIX = "-language"
     private const val UNDETERMINED_LOCALE_TAG = "und"
 
     /**
@@ -533,52 +680,14 @@ internal constructor(
      * (excluding network voices, uninstalled voice packs, synthetic `<locale>-language` aliases, ML
      * Kit / VoiceLM Star voices surfaced through Speech Services, and testing pseudo-locales).
      */
-    internal fun isSelectableSystemVoice(voice: Voice): Boolean {
-      if (voice.isNetworkConnectionRequired) return false
-      val name = voice.name?.trim().orEmpty()
-      if (name.isEmpty()) return false
-      val features = voice.features.orEmpty()
-      if (TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED in features) return false
-      if (FEATURE_LEGACY_SET_LANGUAGE_VOICE in features) return false
-      if (name.endsWith(LEGACY_LANGUAGE_VOICE_SUFFIX, ignoreCase = true)) return false
-      if (isMlKitOrVoiceLmInternalVoice(name)) return false
-      val localeTag = voice.locale?.toLanguageTag().orEmpty()
-      if (
-        localeTag.isEmpty() ||
-          localeTag.equals(UNDETERMINED_LOCALE_TAG, ignoreCase = true) ||
-          localeTag.isPseudoLocale()
-      ) {
-        return false
-      }
-      return true
-    }
+    internal fun isSelectableSystemVoice(voice: Voice): Boolean =
+      OfflinePlatformTtsHelper.isSelectableOfflineVoice(voice)
 
     internal fun isMlKitOrVoiceLmInternalVoice(voiceName: String): Boolean =
-      voiceName.contains("-x-star", ignoreCase = true) ||
-        voiceName.contains("-x-gx", ignoreCase = true) ||
-        containsStarVoiceCode(voiceName)
+      OfflinePlatformTtsHelper.isMlKitOrVoiceLmInternalVoice(voiceName)
 
     /**
-     * Extracts the short speaker code from a platform voice identifier such as `en-us-x-hol-local`
-     * or `en-us-x-sfg#male` (`"hol"`, `"sfg"`), or returns `null` when the identifier does not
-     * follow the `-x-<code>` naming scheme.
-     */
-    internal fun extractSystemVoiceSpeakerCode(voiceName: String): String? {
-      val markerIndex = voiceName.indexOf("-x-", ignoreCase = true)
-      if (markerIndex < 0) return null
-      val afterMarker = voiceName.substring(markerIndex + 3)
-      val code =
-        afterMarker
-          .substringBefore('#')
-          .trim()
-          .lowercase(Locale.ROOT)
-          .removeSuffix("-local")
-          .removeSuffix("-network")
-      return code.takeIf { it.isNotEmpty() && '-' !in it }
-    }
-
-    /**
-     * Formats localized display labels (e.g., `"Voice 1 (hol)"`) for [voices], numbering voices
+     * Formats localized display labels (e.g., `"Voice 1"`) for [voices], numbering voices
      * sequentially starting at 1 within each BCP-47 locale in the iteration order of [voices].
      */
     internal fun buildSystemVoiceDescriptions(
@@ -591,18 +700,8 @@ internal constructor(
       }
       for ((_, localeVoices) in groupedByLocale) {
         for ((index, voice) in localeVoices.withIndex()) {
-          val voiceNumber = index + 1
-          val speakerCode = extractSystemVoiceSpeakerCode(voice.name)
           descriptions[voice.name] =
-            if (speakerCode != null) {
-              context.getString(
-                R.string.tts_system_voice_with_code_format,
-                voiceNumber,
-                speakerCode,
-              )
-            } else {
-              context.getString(R.string.tts_system_voice_numbered_format, voiceNumber)
-            }
+            context.getString(R.string.tts_system_voice_numbered_format, index + 1)
         }
       }
       return descriptions

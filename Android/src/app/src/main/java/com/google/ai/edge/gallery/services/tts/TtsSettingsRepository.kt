@@ -334,7 +334,11 @@ internal constructor(
         return resolved
       }
     }
-    val liveModel = liveModels.firstOrNull { it.modelId == engineId }
+    val liveModel = liveModels.firstOrNull {
+      it.modelId == engineId ||
+        (TtsModelIdentifier.isSystemEngine(engineId) &&
+          TtsModelIdentifier.isSystemEngine(it.modelId))
+    }
     val liveVoices = liveModel?.availableVoices.orEmpty()
     val liveDescriptions = liveModel?.voiceDescriptions.orEmpty()
     val liveLocales = liveModel?.voiceLocales.orEmpty()

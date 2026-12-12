@@ -90,9 +90,15 @@ internal constructor(
       )
     }
 
+    val service =
+      ttsServiceProvider.serviceOrNull(forModelId = engineId)
+        ?: return ModelDownloadStatus(
+          status = ModelDownloadStatusType.UNAVAILABLE,
+          unavailability = ModelUnavailability(reason = ModelUnavailabilityReason.UNSUPPORTED_MODEL),
+        )
     val availability =
       try {
-        ttsServiceProvider.service(forModelId = engineId).checkModelAvailability(engineId)
+        service.checkModelAvailability(engineId)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -131,7 +137,7 @@ internal constructor(
     if (engineId.isNullOrEmpty()) {
       return true
     }
-    return ttsServiceProvider.service(forModelId = engineId).isSupportedOnDevice()
+    return ttsServiceProvider.serviceOrNull(forModelId = engineId)?.isSupportedOnDevice() ?: false
   }
 
   override suspend fun queryLanguagePackStatus(
@@ -145,11 +151,15 @@ internal constructor(
         unavailability = ModelUnavailability(reason = ModelUnavailabilityReason.UNSUPPORTED_MODEL),
       )
     }
+    val service =
+      ttsServiceProvider.serviceOrNull(forModelId = engineId)
+        ?: return ModelDownloadStatus(
+          status = ModelDownloadStatusType.UNAVAILABLE,
+          unavailability = ModelUnavailability(reason = ModelUnavailabilityReason.UNSUPPORTED_MODEL),
+        )
     val availability =
       try {
-        ttsServiceProvider
-          .service(forModelId = engineId)
-          .checkLanguageAvailability(engineId, languageCode)
+        service.checkLanguageAvailability(engineId, languageCode)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -372,7 +382,7 @@ internal constructor(
     val engineId = model.ttsProfile?.engineModelId ?: return
     // Wait for any in-flight download to finish cancelling before deleting its files.
     activeDownloadJobs.remove(engineId)?.cancelAndJoin()
-    ttsServiceProvider.service(forModelId = engineId).deleteModel(engineId)
+    ttsServiceProvider.serviceOrNull(forModelId = engineId)?.deleteModel(engineId)
     ttsSettingsRepository.onModelDeleted(model)
   }
 

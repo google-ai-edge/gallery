@@ -46,8 +46,9 @@ private const val TAG = "AGTtsServiceProvider"
  *
  * Routing by model ID is driven by [TtsConfig.modelId] and each engine's
  * [TtsService.servedModelIds]: see [TtsModelIdentifier] for the recognized identifiers. An
- * unregistered engine type or unrecognized identifier falls back to the platform engine; the
- * fallback is logged so a typo does not silently degrade to system speech.
+ * unregistered engine type or unrecognized identifier never falls back silently to the platform
+ * engine; [service] throws [TtsServiceError.EngineUnavailable] or [TtsServiceError.ModelNotFound]
+ * instead.
  */
 open class TtsServiceProvider(
   private val engines: Map<TtsEngineType, @JvmSuppressWildcards TtsService>
@@ -94,34 +95,40 @@ open class TtsServiceProvider(
   open val availableModels: List<TtsModelMetadata>
     get() = distinctEngines.flatMap { it.availableModels }.distinctBy { it.modelId }
 
-  /** Returns the concrete [TtsService] instance corresponding to [forEngineType]. */
+  /**
+   * Returns the concrete [TtsService] instance corresponding to [forEngineType], or throws
+   * [TtsServiceError.EngineUnavailable] if none is registered. Never falls back to another engine.
+   */
   open fun service(forEngineType: TtsEngineType): TtsService =
     engines[forEngineType]
-      ?: platformEngine.also {
-        Log.w(TAG, "No TTS engine registered for $forEngineType; using the platform engine.")
-      }
+      ?: throw TtsServiceError.EngineUnavailable("No TTS engine registered for $forEngineType.")
+        .also { Log.w(TAG, "No TTS engine registered for $forEngineType") }
 
-  /** Returns the concrete [TtsService] instance that serves [forModelId]. */
+  /**
+   * Returns the concrete [TtsService] instance that serves [forModelId], or throws
+   * [TtsServiceError.ModelNotFound] if no registered engine serves [forModelId]. Passing `null`
+   * explicitly resolves the registered Android platform engine. Never falls back silently for a
+   * non-null unrecognized or unregistered model identifier.
+   */
   open fun service(forModelId: String?): TtsService {
-    val modelId = forModelId ?: TtsModelIdentifier.ANDROID_NATIVE
-    return enginesByModelId[modelId]
-      ?: platformEngine.also {
-        Log.w(
-          TAG,
-          "Unrecognized TTS modelId '$modelId'; falling back to the Android platform engine.",
-        )
+    if (forModelId == null) {
+      return platformEngine
+    }
+    return enginesByModelId[forModelId]
+      ?: throw TtsServiceError.ModelNotFound(forModelId).also {
+        Log.w(TAG, "No registered TTS engine serves modelId '$forModelId'")
       }
   }
 
   /**
    * Returns the concrete [TtsService] instance registered for [forEngineType], or `null` if none is
-   * registered. Unlike [service], this never falls back to the platform engine.
+   * registered.
    */
   open fun serviceOrNull(forEngineType: TtsEngineType): TtsService? = engines[forEngineType]
 
   /**
    * Returns the concrete [TtsService] instance that serves [forModelId], or `null` if no engine
-   * serves it. Unlike [service], this never falls back to the platform engine.
+   * serves it.
    */
   open fun serviceOrNull(forModelId: String): TtsService? = enginesByModelId[forModelId]
 

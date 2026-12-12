@@ -81,7 +81,8 @@ data class SpeechDefaultChoice(
 
 /**
  * Why the saved default of [modality] can't be used right now. The saved selection is kept;
- * consumers show the notice and use the system engine instead.
+ * consumers show the notice and propagate unavailability instead of silently falling back to
+ * another engine.
  *
  * @property modelName The display name of the saved model, or its saved identifier when no
  *   allowlist model matches it.
@@ -94,16 +95,16 @@ data class SpeechSelectionNotice(
 )
 
 /**
- * The TTS engine, voice, and language read-aloud uses.
+ * The TTS engine, voice, and language read-aloud resolved for the saved selection.
  *
- * @property engineId The engine to speak with: the saved engine, or the system engine when [notice]
- *   is set.
- * @property voiceId The voice to speak with.
+ * @property engineId The saved engine identifier (never silently replaced with the system engine).
+ * @property voiceId The saved voice identifier.
  * @property languageCode The language to speak. For a system engine ([engineId]), the saved
  *   language, or empty for the device default. For any other engine, always a concrete language:
  *   the saved one, or [DEFAULT_TTS_LANGUAGE_CODE] when none is saved, so the engine never falls
  *   back to whatever language it last prepared.
- * @property notice Set when the saved engine can't be used and the system engine speaks instead.
+ * @property notice Set when the saved engine can't be used right now; consumers must not fall back
+ *   to another engine when non-null.
  */
 data class EffectiveTtsSelection(
   val engineId: String,
@@ -116,7 +117,8 @@ data class EffectiveTtsSelection(
  * Applies the selection rules for supplementary speech models: a model can be the default engine if
  * and only if it is [SpeechModelState.Ready], automatic defaults are only picked among ready
  * models, and a saved default that can't be used is never replaced silently. Instead, consumers get
- * an [EffectiveTtsSelection] with a [SpeechSelectionNotice] and the saved choice is kept.
+ * an [EffectiveTtsSelection] with a [SpeechSelectionNotice] and the saved choice is kept without
+ * falling back to the system engine.
  *
  * This is also the one place that matches saved TTS engine identifiers and ASR selections to
  * allowlist models.
@@ -398,11 +400,12 @@ constructor(
     repository.installsLanguagePacksSeparately(model)
 
   /**
-   * The TTS engine read-aloud uses for [selection], from the states known now. A saved model that
-   * isn't ready, or that installs languages separately and doesn't have the language read-aloud
-   * speaks ([spokenTtsLanguageCode]), yields the system engine with a notice. A saved model whose
+   * The TTS engine read-aloud resolves for [selection], from the states known now. A saved model
+   * that isn't ready, or that installs languages separately and doesn't have the language
+   * read-aloud speaks ([spokenTtsLanguageCode]), keeps the saved engine ID and attaches a
+   * [SpeechSelectionNotice] rather than falling back to the system engine. A saved model whose
    * first check hasn't finished, or any saved model before the allowlist registered the TTS models,
-   * is used as saved; see [resolveEffectiveTtsSelection] to wait for the check.
+   * is returned without a notice; see [resolveEffectiveTtsSelection] to wait for the check.
    */
   fun effectiveTtsSelection(
     selection: SpeechSelection = currentSelection()
@@ -425,7 +428,7 @@ constructor(
       if (!hasRegisteredModels(SpeechModality.TTS)) {
         return saved
       }
-      return systemFallback(
+      return unavailableSelection(
         selection,
         SpeechSelectionNotice(
           modality = SpeechModality.TTS,
@@ -446,7 +449,7 @@ constructor(
         return saved
       }
       // The engine is ready but can't speak the language read-aloud uses.
-      return systemFallback(
+      return unavailableSelection(
         selection,
         SpeechSelectionNotice(
           modality = SpeechModality.TTS,
@@ -455,7 +458,7 @@ constructor(
         ),
       )
     }
-    return systemFallback(
+    return unavailableSelection(
       selection,
       SpeechSelectionNotice(
         modality = SpeechModality.TTS,
@@ -532,7 +535,7 @@ constructor(
     if (effective.notice == null && !TtsModelIdentifier.isSystemEngine(effective.engineId)) {
       val model = ttsModelFor(selection.ttsEngineId)
       if (model != null && repository.getModelState(model.name) == null) {
-        return systemFallback(
+        return unavailableSelection(
           selection,
           SpeechSelectionNotice(
             modality = SpeechModality.TTS,
@@ -545,14 +548,14 @@ constructor(
     return effective
   }
 
-  private fun systemFallback(
+  private fun unavailableSelection(
     selection: SpeechSelection,
     notice: SpeechSelectionNotice,
   ): EffectiveTtsSelection =
     EffectiveTtsSelection(
-      engineId = TtsModelIdentifier.ANDROID_NATIVE,
-      voiceId = TtsSettingsRepository.DEFAULT_SYSTEM_VOICE,
-      languageCode = selection.ttsLanguageCode,
+      engineId = selection.ttsEngineId,
+      voiceId = selection.ttsVoiceId,
+      languageCode = spokenTtsLanguageCode(selection),
       notice = notice,
     )
 
@@ -681,7 +684,7 @@ constructor(
   /**
    * Called when a screen that reads aloud resumes. Clears a transient runtime failure of the saved
    * TTS engine reported by [reportTtsEngineError] or [onTtsVoiceUnavailable], so the next playback
-   * tries that engine again instead of the system voice.
+   * tries that engine again.
    */
   fun onReadAloudScreenResumed() {
     val model = ttsModelFor(currentSelection().ttsEngineId) ?: return
