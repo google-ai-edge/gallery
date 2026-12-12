@@ -24,15 +24,17 @@ import com.google.ai.edge.gallery.intents.IntentHandler
 import com.google.ai.edge.gallery.skills.SkillsProvider
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 
 private const val TAG = "AGRunIntentTool"
+private val SKILL_NAME_SEPARATOR_REGEX = Regex("[\\s_]+")
 
 class RunIntentTool(private val context: Context, private val skillsProvider: SkillsProvider) :
   ToolDefinition {
-  override val alwaysAllow: Boolean = true
+  override val alwaysAllow: Boolean = false
   @Volatile override var executionContext: ToolExecutionContext? = null
 
   /** Run an Android intent */
@@ -59,6 +61,21 @@ class RunIntentTool(private val context: Context, private val skillsProvider: Sk
         )
       }
       val toolCall = ToolCallInfo(toolName = "perform_action", args = mapOf("action" to intent))
+      if (!isIntentEnabled(intentAction)) {
+        Log.w(TAG, "Intent '$intent' is not enabled by any active built-in skill")
+        turnExecutionContext?.reportProgress(
+          ToolProgressEvent.failed(
+            progressTitle = ToolProgressTitle.ExecuteIntent(intent),
+            progressStepTitle = ToolProgressStepTitle.ExecuteIntentFailed(intent),
+            addItemDescription = "Intent \"$intent\" is not enabled",
+            toolCall = toolCall,
+          )
+        )
+        return@runBlocking mapOf(
+          "error" to "Intent \"$intent\" is not enabled",
+          "status" to "failed",
+        )
+      }
       val sensitiveDataType = intentAction.sensitiveDataType()
       val readAllowed =
         sensitiveDataType == null ||
@@ -66,6 +83,20 @@ class RunIntentTool(private val context: Context, private val skillsProvider: Sk
             ?: false
       if (!readAllowed) {
         Log.w(TAG, "User did not allow intent '$intent' to read $sensitiveDataType data")
+        turnExecutionContext?.reportProgress(
+          ToolProgressEvent.failed(
+            progressTitle = ToolProgressTitle.IntentPermissionDenied(intent),
+            toolCall = toolCall,
+          )
+        )
+        return@runBlocking mapOf("error" to "Permission denied by user", "status" to "failed")
+      }
+      val actionAllowed =
+        !intentAction.requiresExecutionConsent() ||
+          turnExecutionContext?.requestActionExecution(actionName = intent, parameters = parameters)
+            ?: false
+      if (!actionAllowed) {
+        Log.w(TAG, "User did not allow intent '$intent'")
         turnExecutionContext?.reportProgress(
           ToolProgressEvent.failed(
             progressTitle = ToolProgressTitle.IntentPermissionDenied(intent),
@@ -130,6 +161,15 @@ class RunIntentTool(private val context: Context, private val skillsProvider: Sk
       }
     }
   }
+
+  private suspend fun isIntentEnabled(intentAction: IntentAction): Boolean {
+    val expectedSkillNames = intentAction.enablingSkillNames()
+    return skillsProvider.getAvailableSkills().any { skill ->
+      skill.builtIn &&
+        skill.name.trim().lowercase(Locale.ROOT).replace(SKILL_NAME_SEPARATOR_REGEX, "-") in
+          expectedSkillNames
+    }
+  }
 }
 
 /**
@@ -145,4 +185,40 @@ private fun IntentAction.sensitiveDataType(): SensitiveDataType? =
     IntentAction.CREATE_CALENDAR_EVENT,
     IntentAction.GET_CURRENT_DATE_AND_TIME,
     IntentAction.SCHEDULE_NOTIFICATION -> null
+  }
+
+/**
+ * Returns whether this intent requires explicit per-call user confirmation before executing.
+ * Deliberately exhaustive so that every new intent is classified.
+ */
+private fun IntentAction.requiresExecutionConsent(): Boolean =
+  when (this) {
+    IntentAction.SEND_EMAIL,
+    IntentAction.SEND_SMS,
+    IntentAction.CREATE_CALENDAR_EVENT,
+    IntentAction.SCHEDULE_NOTIFICATION -> true
+    // READ_CALENDAR_EVENTS is already gated by sensitiveDataType(); GET_CURRENT_DATE_AND_TIME only
+    // returns the local clock.
+    IntentAction.READ_CALENDAR_EVENTS,
+    IntentAction.GET_CURRENT_DATE_AND_TIME -> false
+  }
+
+/**
+ * Returns the normalized built-in skill names authorized to invoke this intent. Only built-in
+ * skills can enable system intents so untrusted imported skills cannot unlock disabled intents.
+ */
+private fun IntentAction.enablingSkillNames(): Set<String> =
+  when (this) {
+    IntentAction.SEND_EMAIL -> setOf("send-email")
+    IntentAction.SEND_SMS -> setOf("send-sms")
+    IntentAction.CREATE_CALENDAR_EVENT -> setOf("create-calendar-event")
+    IntentAction.READ_CALENDAR_EVENTS -> setOf("read-calendar-events")
+    IntentAction.SCHEDULE_NOTIFICATION -> setOf("schedule-notification", "learn-something-new")
+    IntentAction.GET_CURRENT_DATE_AND_TIME ->
+      setOf(
+        "create-calendar-event",
+        "read-calendar-events",
+        "schedule-notification",
+        "learn-something-new",
+      )
   }

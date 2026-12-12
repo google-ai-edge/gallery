@@ -119,6 +119,24 @@ sealed interface SensitiveDataRequest {
    */
   data class ShareWithSkill(val skillName: String, val scriptName: String, val data: String) :
     SensitiveDataRequest
+
+  /**
+   * A third-party or secret-requiring skill script is about to run.
+   *
+   * @property skillName The name of the skill.
+   * @property scriptName The model-chosen script file to load.
+   * @property data The model-supplied data passed to the script.
+   */
+  data class RunSkill(val skillName: String, val scriptName: String, val data: String) :
+    SensitiveDataRequest
+
+  /**
+   * A side-effecting system action / Android intent is about to run on the model's behalf.
+   *
+   * @property actionName The intent or action name (e.g. `send_email`, `schedule_notification`).
+   * @property parameters The model-supplied JSON parameters for the action.
+   */
+  data class RunAction(val actionName: String, val parameters: String) : SensitiveDataRequest
 }
 
 /**

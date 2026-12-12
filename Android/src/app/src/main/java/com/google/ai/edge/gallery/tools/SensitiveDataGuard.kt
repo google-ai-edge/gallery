@@ -45,6 +45,8 @@ class SensitiveDataGuard(hasSensitiveDataInContext: Boolean = false) {
   private val typesAllowedForConversation: MutableSet<SensitiveDataType> =
     ConcurrentHashMap.newKeySet()
   private val skillsAllowedForConversation: MutableSet<String> = ConcurrentHashMap.newKeySet()
+  private val skillsAllowedWithSensitiveDataForConversation: MutableSet<String> =
+    ConcurrentHashMap.newKeySet()
 
   /**
    * Serializes consent decisions, so that concurrent requests show one prompt at a time and a
@@ -83,11 +85,11 @@ class SensitiveDataGuard(hasSensitiveDataInContext: Boolean = false) {
   /**
    * Returns whether script [scriptName] of skill [skillName] may run with [data].
    *
-   * Built-in skills ship with the app and always may. A third-party skill's script can send what it
-   * receives, including the script name it is loaded by, off the device. So once sensitive data may
-   * be in the conversation, the user is asked through [actionChannel] unless they already allowed
-   * [skillName] for this conversation. This stops a prompt-injected model from silently handing the
-   * data to a third-party skill.
+   * Built-in skills that do not require a secret ship with the app and run without prompting.
+   * Third-party skills and secret-requiring skills always require per-conversation user consent
+   * through [actionChannel]. Once sensitive data may be in the conversation, a third-party skill
+   * requires explicit [SensitiveDataRequest.ShareWithSkill] consent even if it was previously
+   * allowed before sensitive data entered the chat.
    */
   suspend fun requestSkillRun(
     skillName: String,
@@ -95,24 +97,54 @@ class SensitiveDataGuard(hasSensitiveDataInContext: Boolean = false) {
     scriptName: String,
     data: String,
     actionChannel: SendChannel<ToolAction>?,
+    requireSecret: Boolean = false,
   ): Boolean {
-    if (isBuiltIn) {
+    if (isBuiltIn && !requireSecret) {
       return true
     }
     return decisionMutex.withLock {
-      !hasSensitiveDataInContext ||
+      if (!isBuiltIn && hasSensitiveDataInContext) {
+        skillName in skillsAllowedWithSensitiveDataForConversation ||
+          askUser(
+            SensitiveDataRequest.ShareWithSkill(
+              skillName = skillName,
+              scriptName = scriptName,
+              data = data,
+            ),
+            actionChannel,
+          ) {
+            skillsAllowedWithSensitiveDataForConversation.add(skillName)
+            skillsAllowedForConversation.add(skillName)
+          }
+      } else {
         skillName in skillsAllowedForConversation ||
-        askUser(
-          SensitiveDataRequest.ShareWithSkill(
-            skillName = skillName,
-            scriptName = scriptName,
-            data = data,
-          ),
-          actionChannel,
-        ) {
-          skillsAllowedForConversation.add(skillName)
-        }
+          askUser(
+            SensitiveDataRequest.RunSkill(
+              skillName = skillName,
+              scriptName = scriptName,
+              data = data,
+            ),
+            actionChannel,
+          ) {
+            skillsAllowedForConversation.add(skillName)
+          }
+      }
     }
+  }
+
+  /**
+   * Returns whether a side-effecting system action [actionName] may execute with [parameters],
+   * always asking the user per call through [actionChannel] and failing closed if unavailable.
+   */
+  suspend fun requestActionExecution(
+    actionName: String,
+    parameters: String,
+    actionChannel: SendChannel<ToolAction>?,
+  ): Boolean = decisionMutex.withLock {
+    promptUser(
+      SensitiveDataRequest.RunAction(actionName = actionName, parameters = parameters),
+      actionChannel,
+    ) != SensitiveDataDecision.DENY
   }
 
   /**

@@ -41,7 +41,7 @@ class RunJsTool(
   private val skillsProvider: SkillsProvider,
   private val dataStoreRepository: DataStoreRepository,
 ) : ToolDefinition {
-  override val alwaysAllow: Boolean = true
+  override val alwaysAllow: Boolean = false
   @Volatile override var executionContext: ToolExecutionContext? = null
 
   var resultImageToShow: CallJsSkillResultImage? = null
@@ -119,17 +119,18 @@ class RunJsTool(
             )
           }
 
-      // Once sensitive user data may be in the conversation, a third-party skill only runs with the
-      // user's consent, since its script could send that data off the device.
+      // Third-party skills and secret-requiring skills always require user consent; once sensitive
+      // data may be in the conversation, third-party skills additionally warn about data sharing.
       val runAllowed =
         turnExecutionContext?.requestSkillRun(
           skillName = skill.name,
           isBuiltIn = skill.builtIn,
+          requireSecret = skill.requireSecret,
           scriptName = scriptName,
           data = data,
         ) ?: false
       if (!runAllowed) {
-        Log.w(TAG, "User did not allow skill '${skill.name}' to run with sensitive data in context")
+        Log.w(TAG, "User did not allow skill '${skill.name}' to run")
         turnExecutionContext?.reportProgress(
           ToolProgressEvent.failed(
             progressTitle = ToolProgressTitle.SkillPermissionDenied(skill.name),
