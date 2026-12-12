@@ -77,6 +77,12 @@ data class ModelSelectionSection(
  *   empty list means a model doesn't restrict its languages). When set, the screen's summary sheet
  *   says which languages are shared, and disables Try it with an error when they share none. `null`
  *   for tasks that don't need this.
+ * @property minSystemSpeechLanguages Minimum number of task-supported languages that a built-in
+ *   Android system speech engine (ASR or TTS) must have installed on-device before the task can
+ *   launch. `0` disables this check.
+ * @property installedTaskLanguageCount Optional mapper returning how many distinct task-supported
+ *   languages are represented by the given installed BCP-47 locale tags. When null, the count of
+ *   distinct non-blank locale tags is used.
  */
 data class ModelSelectionConfig(
   val sections: List<ModelSelectionSection>,
@@ -84,11 +90,34 @@ data class ModelSelectionConfig(
   val speechLanguageOverlap:
     ((asrLanguageTags: List<String>, ttsLanguageTags: List<String>) -> SpeechLanguageOverlap)? =
     null,
+  val minSystemSpeechLanguages: Int = 0,
+  val installedTaskLanguageCount: ((Collection<String>) -> Int)? = null,
 )
+
+/** Blocking problem detected between the selected speech models on the model selection screen. */
+enum class SpeechLanguageOverlapIssue {
+  /** The selected ASR and TTS models share no supported languages. */
+  NO_SHARED_LANGUAGES,
+
+  /** Built-in Android Speech Recognition has fewer installed on-device languages than required. */
+  SYSTEM_ASR_INSUFFICIENT_LANGUAGES,
+
+  /** Built-in Android TTS has fewer installed offline voice languages than required. */
+  SYSTEM_TTS_INSUFFICIENT_LANGUAGES,
+}
 
 /**
  * How the languages of the selected speech recognition and text-to-speech models overlap.
  *
  * @property shared BCP-47 tags of the languages both models support.
+ * @property issue Blocking issue preventing launch, or `null` when compatible. Defaults to
+ *   [SpeechLanguageOverlapIssue.NO_SHARED_LANGUAGES] when [shared] is empty.
  */
-data class SpeechLanguageOverlap(val shared: List<String>)
+data class SpeechLanguageOverlap(
+  val shared: List<String>,
+  val issue: SpeechLanguageOverlapIssue? =
+    if (shared.isEmpty()) SpeechLanguageOverlapIssue.NO_SHARED_LANGUAGES else null,
+) {
+  val isBlocking: Boolean
+    get() = issue != null || shared.isEmpty()
+}

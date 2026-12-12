@@ -26,8 +26,11 @@ import com.google.ai.edge.gallery.ui.modelmanager.LanguagePackUiStatus
 import com.google.ai.edge.gallery.ui.modelmanager.toLanguagePackUiStatus
 
 /**
- * The ASR and TTS engines selected for the teacher, with the BCP-47 locale tags each supports. An
- * empty tag list means the engine doesn't restrict its languages.
+ * The ASR and TTS engines selected for the teacher, with the BCP-47 locale tags each supports.
+ *
+ * When [isAsrLanguageSetKnown] (or [isTtsLanguageSetKnown]) is `true`—for example for built-in
+ * Android OS speech engines once their installed on-device languages have been queried—an empty tag
+ * list means 0 installed languages rather than unrestricted support for all languages.
  */
 data class SelectedSpeechEngineLocales(
   val asrModelId: String = "",
@@ -39,6 +42,8 @@ data class SelectedSpeechEngineLocales(
    * `null` when one of them doesn't restrict its languages.
    */
   val reachableTtsLocaleTags: List<String>? = null,
+  val isAsrLanguageSetKnown: Boolean = false,
+  val isTtsLanguageSetKnown: Boolean = false,
 )
 
 /** A speech engine that installs each language as a separate pack, such as ML Kit ASR Basic. */

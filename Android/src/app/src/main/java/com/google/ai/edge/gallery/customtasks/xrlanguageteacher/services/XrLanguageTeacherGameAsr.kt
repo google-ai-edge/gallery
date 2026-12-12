@@ -28,6 +28,7 @@ import com.google.ai.edge.gallery.services.asr.AsrModelRegistry
 import com.google.ai.edge.gallery.services.asr.AsrPreparationConfig
 import com.google.ai.edge.gallery.services.asr.AsrService
 import com.google.ai.edge.gallery.services.asr.AsrSessionSettings
+import com.google.ai.edge.gallery.services.asr.SystemSpeechAsrService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 
@@ -47,10 +48,14 @@ internal suspend fun XrLanguageTeacherViewModel.resolveGameAsrTarget(
   val modelId = selectedAsrModelID.value
   val service = asrServiceProvider.serviceOrNull(engineType) ?: return null
   if (AsrModelRegistry.isSystemEngine(engineType)) {
+    val localeTag = learnLanguage.toLocale().toLanguageTag()
+    if (service is SystemSpeechAsrService && !isLanguageReady(engineType, service, localeTag)) {
+      return null
+    }
     val systemConfig =
       AsrSessionSettings(
           modelId = AsrModelIdentifier.SYSTEM_DEFAULT,
-          languageCode = learnLanguage.toLocale().toLanguageTag(),
+          languageCode = localeTag,
           showInterimResults = true,
         )
         .preparationConfig()

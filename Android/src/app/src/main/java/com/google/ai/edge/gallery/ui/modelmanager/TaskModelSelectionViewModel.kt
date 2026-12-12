@@ -20,6 +20,8 @@ import android.util.Log
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.ai.edge.gallery.R
+import com.google.ai.edge.gallery.data.BackendSpec
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.ModelDownloadStatus
 import com.google.ai.edge.gallery.data.ModelDownloadStatusType
@@ -27,21 +29,33 @@ import com.google.ai.edge.gallery.data.ModelSelectionConfig
 import com.google.ai.edge.gallery.data.ModelSelectionSection
 import com.google.ai.edge.gallery.data.ModelSelectionTarget
 import com.google.ai.edge.gallery.data.ModelType
+import com.google.ai.edge.gallery.data.ModelUnavailability
 import com.google.ai.edge.gallery.data.ModelUnavailabilityReason
+import com.google.ai.edge.gallery.data.RuntimeType
 import com.google.ai.edge.gallery.data.SpeechEngineError
 import com.google.ai.edge.gallery.data.SpeechEngineErrorCause
 import com.google.ai.edge.gallery.data.SpeechEngineKind
 import com.google.ai.edge.gallery.data.SpeechLanguageOverlap
+import com.google.ai.edge.gallery.data.SpeechLanguageOverlapIssue
 import com.google.ai.edge.gallery.data.Task
+import com.google.ai.edge.gallery.data.TtsProfile
+import com.google.ai.edge.gallery.data.supplementary.SpeechServicesVersion
 import com.google.ai.edge.gallery.services.asr.AsrEngineType
+import com.google.ai.edge.gallery.services.asr.AsrModelIdentifier
 import com.google.ai.edge.gallery.services.asr.AsrModelRegistry
+import com.google.ai.edge.gallery.services.asr.AsrServiceStatus
+import com.google.ai.edge.gallery.services.asr.SystemSpeechAsrService
+import com.google.ai.edge.gallery.services.asr.SystemSpeechLanguageSupport
+import com.google.ai.edge.gallery.services.tts.SystemTtsOfflineLocales
 import com.google.ai.edge.gallery.services.tts.TtsModelIdentifier
 import com.google.ai.edge.gallery.services.tts.TtsModelRegistry
 import com.google.ai.edge.gallery.services.tts.isPseudoLocale
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -63,12 +77,50 @@ private const val KEY_SUMMARY_EXPANDED = "summary_expanded"
 private const val STOP_TIMEOUT_MILLIS = 5_000L
 
 /**
+ * Snapshot of built-in Android on-device ASR and TTS availability and installed languages used to
+ * synthesize built-in OS speech cards and evaluate readiness gating on the model selection screen.
+ */
+data class SystemSpeechSelectionState(
+  val includeBuiltInCandidates: Boolean = false,
+  val asrDisplayName: String = "",
+  val asrInfo: String = "",
+  val isAsrAvailable: Boolean = true,
+  /** `null` until on-device Android Speech Recognition support has been queried. */
+  val asrLanguageSupport: SystemSpeechLanguageSupport? = null,
+  val asrLanguagePackStatus: Map<String, ModelDownloadStatus> = emptyMap(),
+  val ttsDisplayName: String = "",
+  val ttsInfo: String = "",
+  val isTtsAvailable: Boolean = true,
+  /** `null` until built-in Android TTS installed offline voices have been resolved. */
+  val ttsInstalledOfflineLanguages: SystemTtsOfflineLocales? = null,
+)
+
+private val DEFAULT_SYSTEM_SPEECH_SELECTION_STATE: StateFlow<SystemSpeechSelectionState> =
+  MutableStateFlow(SystemSpeechSelectionState())
+
+/**
  * What the model selection screen needs from the app-wide model manager. [asModelSelectionHost]
  * adapts [ModelManagerViewModel]; tests use fakes.
  */
 interface ModelSelectionHost {
   /** The model manager state: tasks, supplementary models and download statuses. */
   val uiState: StateFlow<ModelManagerUiState>
+
+  /** Live built-in Android OS speech availability and installed on-device languages. */
+  val systemSpeechState: Flow<SystemSpeechSelectionState>
+    get() = DEFAULT_SYSTEM_SPEECH_SELECTION_STATE
+
+  /** Synchronous snapshot of [systemSpeechState] for immediate checks without subscribing. */
+  fun currentSystemSpeechState(): SystemSpeechSelectionState =
+    DEFAULT_SYSTEM_SPEECH_SELECTION_STATE.value
+
+  /** Refreshes built-in Android OS ASR and TTS installed languages (e.g. on screen resume). */
+  fun refreshSystemSpeechState() {}
+
+  /**
+   * Triggers an API 33+ on-device language pack download for built-in Android Speech Recognition.
+   */
+  fun downloadSystemAsrLanguagePack(languageCode: String) {}
 
   /** Starts downloading [model]. See [ModelManagerViewModel.downloadModel]. */
   fun downloadModel(task: Task?, model: Model)
@@ -139,6 +191,67 @@ private class ModelManagerSelectionHost(private val viewModel: ModelManagerViewM
   override val uiState: StateFlow<ModelManagerUiState>
     get() = viewModel.uiState
 
+  private val builtInAsrDisplayName =
+    viewModel.context.getString(R.string.asr_android_speech_builtin_name)
+  private val builtInAsrInfo = viewModel.context.getString(R.string.model_selection_system_asr_info)
+  private val builtInTtsDisplayName =
+    viewModel.context.getString(R.string.tts_android_system_builtin_name)
+  private val builtInTtsInfo = viewModel.context.getString(R.string.model_selection_system_tts_info)
+
+  override fun currentSystemSpeechState(): SystemSpeechSelectionState {
+    val cachedAsrSupport =
+      viewModel.systemAsrLanguageSupport.value
+        ?: (viewModel.asrServiceProvider.serviceOrNull(AsrEngineType.SYSTEM_DEFAULT)
+            as? SystemSpeechAsrService)
+          ?.languageSupport
+          ?.value
+    val platformTts =
+      viewModel.ttsSettingsRepository
+        .serviceProviderOrNull()
+        ?.serviceOrNull(TtsModelIdentifier.ANDROID_NATIVE)
+    val cachedTtsLocales =
+      viewModel.systemTtsInstalledOfflineLocales.value
+        ?: platformTts
+          ?.takeIf { it.hasResolvedOfflineCapabilities() }
+          ?.let { SystemTtsOfflineLocales(it.installedOfflineLanguageTags()) }
+    val isTtsAvailable =
+      platformTts?.isSystemServiceAvailable ?: viewModel.isSystemTtsAvailable.value
+    return SystemSpeechSelectionState(
+      includeBuiltInCandidates = true,
+      asrDisplayName = builtInAsrDisplayName,
+      asrInfo = builtInAsrInfo,
+      isAsrAvailable =
+        AsrEngineType.SYSTEM_DEFAULT in viewModel.supportedAsrEngines.value &&
+          cachedAsrSupport?.isServiceAvailable != false,
+      asrLanguageSupport = cachedAsrSupport,
+      asrLanguagePackStatus = viewModel.systemAsrLanguagePackStatus.value,
+      ttsDisplayName = builtInTtsDisplayName,
+      ttsInfo = builtInTtsInfo,
+      isTtsAvailable = isTtsAvailable,
+      ttsInstalledOfflineLanguages = cachedTtsLocales,
+    )
+  }
+
+  override val systemSpeechState: Flow<SystemSpeechSelectionState> =
+    combine(
+      viewModel.supportedAsrEngines,
+      viewModel.systemAsrLanguageSupport,
+      viewModel.systemAsrLanguagePackStatus,
+      viewModel.systemTtsInstalledOfflineLocales,
+      viewModel.isSystemTtsAvailable,
+    ) { _, _, _, _, _ ->
+      currentSystemSpeechState()
+    }
+
+  override fun refreshSystemSpeechState() {
+    viewModel.checkAsrEngineSupport()
+    viewModel.refreshSystemSpeechSupport(forceRefresh = true)
+  }
+
+  override fun downloadSystemAsrLanguagePack(languageCode: String) {
+    viewModel.downloadSystemAsrLanguagePack(languageCode)
+  }
+
   override fun downloadModel(task: Task?, model: Model) {
     viewModel.downloadModel(task = task, model = model)
   }
@@ -147,17 +260,39 @@ private class ModelManagerSelectionHost(private val viewModel: ModelManagerViewM
     viewModel.cancelDownloadModel(model = model)
   }
 
-  override suspend fun refreshModelStatus(model: Model): ModelDownloadStatus? =
-    viewModel.refreshModelStatus(model)
+  override suspend fun refreshModelStatus(model: Model): ModelDownloadStatus? {
+    if (isBuiltInSystemAsr(model)) {
+      val serviceStatus =
+        viewModel.asrServiceProvider.serviceOrNull(AsrEngineType.SYSTEM_DEFAULT)?.checkStatus()
+      return if (serviceStatus is AsrServiceStatus.Unavailable) {
+        systemSpeechUnavailableStatus()
+      } else {
+        ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED)
+      }
+    }
+    if (isBuiltInSystemTts(model)) {
+      return if (viewModel.isSystemTtsAvailable.value) {
+        ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED)
+      } else {
+        systemSpeechUnavailableStatus()
+      }
+    }
+    return viewModel.refreshModelStatus(model)
+  }
 
   override fun isSavedSelection(target: ModelSelectionTarget, model: Model): Boolean {
     if (target == ModelSelectionTarget.ASR_MODEL) {
-      return isSavedAsrModel(model = model, savedModelId = viewModel.selectedAsrModelId.value)
+      return isSavedAsrModel(
+        model = model,
+        savedModelId = viewModel.selectedAsrModelId.value,
+        allowSystemDefault = viewModel.asrSettingsRepository.hasUserExplicitAsrSelection(),
+      )
     }
     if (target == ModelSelectionTarget.TTS_MODEL) {
       return isSavedTtsModel(
         model = model,
         savedEngineId = viewModel.ttsSettingsUiState.value.selectedModelId,
+        allowSystemDefault = viewModel.ttsSettingsRepository.hasUserExplicitTtsSelection(),
       )
     }
     return false
@@ -165,10 +300,18 @@ private class ModelManagerSelectionHost(private val viewModel: ModelManagerViewM
 
   override fun saveSelection(target: ModelSelectionTarget, model: Model) {
     if (target == ModelSelectionTarget.ASR_MODEL) {
-      viewModel.saveAsrModel(model)
+      if (isBuiltInSystemAsr(model)) {
+        viewModel.saveAsrEngineType(AsrEngineType.SYSTEM_DEFAULT)
+      } else {
+        viewModel.saveAsrModel(model)
+      }
     }
     if (target == ModelSelectionTarget.TTS_MODEL) {
-      viewModel.selectTtsEngine(engineId = ttsEngineIdOf(model), model = model)
+      if (isBuiltInSystemTts(model)) {
+        viewModel.selectTtsEngine(engineId = TtsModelIdentifier.ANDROID_NATIVE, model = null)
+      } else {
+        viewModel.selectTtsEngine(engineId = ttsEngineIdOf(model), model = model)
+      }
     }
   }
 
@@ -194,15 +337,97 @@ private class ModelManagerSelectionHost(private val viewModel: ModelManagerViewM
   override fun noConnectionMessage(): String? = viewModel.noConnectionMessage()
 }
 
+/** Synthetic candidate name for built-in Android Speech Recognition. */
+internal const val BUILTIN_SYSTEM_ASR_MODEL_NAME = AsrModelIdentifier.SYSTEM_DEFAULT
+
+/** Synthetic candidate name for built-in Android System TTS. */
+internal const val BUILTIN_SYSTEM_TTS_MODEL_NAME = TtsModelIdentifier.ANDROID_NATIVE
+
+internal fun isBuiltInSystemAsr(model: Model): Boolean =
+  model.modelType == ModelType.ASR && AsrModelIdentifier.isSystemEngine(model.modelId)
+
+internal fun isBuiltInSystemTts(model: Model): Boolean =
+  model.modelType == ModelType.TTS && TtsModelIdentifier.isSystemEngine(ttsEngineIdOf(model))
+
+internal fun createBuiltInSystemAsrModel(displayName: String, info: String): Model =
+  Model(
+    name = BUILTIN_SYSTEM_ASR_MODEL_NAME,
+    displayName = displayName,
+    modelId = AsrModelIdentifier.SYSTEM_DEFAULT,
+    info = info,
+    declaredModelType = ModelType.ASR,
+    backendSpec = BackendSpec(runtimeType = RuntimeType.ANDROID_SYSTEM),
+  )
+
+internal fun createBuiltInSystemTtsModel(
+  displayName: String,
+  info: String,
+  installedOfflineLanguages: List<String> = emptyList(),
+): Model =
+  Model(
+    name = BUILTIN_SYSTEM_TTS_MODEL_NAME,
+    displayName = displayName,
+    modelId = TtsModelIdentifier.ANDROID_NATIVE,
+    info = info,
+    declaredModelType = ModelType.TTS,
+    backendSpec = BackendSpec(runtimeType = RuntimeType.ANDROID_SYSTEM),
+    ttsProfile =
+      TtsProfile(
+        engineModelId = TtsModelIdentifier.ANDROID_NATIVE,
+        languages = installedOfflineLanguages,
+      ),
+  )
+
+private fun systemSpeechUnavailableStatus(): ModelDownloadStatus =
+  ModelDownloadStatus(
+    status = ModelDownloadStatusType.UNAVAILABLE,
+    unavailability =
+      ModelUnavailability(
+        reason = ModelUnavailabilityReason.SPEECH_SERVICES_OUTDATED_OR_MISSING,
+        guideUrl = SpeechServicesVersion.PLAY_STORE_URL,
+      ),
+  )
+
+internal fun effectiveDownloadStatus(
+  model: Model,
+  statuses: Map<String, ModelDownloadStatus>,
+  systemSpeechState: SystemSpeechSelectionState,
+): ModelDownloadStatus? =
+  when {
+    isBuiltInSystemAsr(model) ->
+      if (
+        systemSpeechState.isAsrAvailable &&
+          systemSpeechState.asrLanguageSupport?.isServiceAvailable != false
+      ) {
+        ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED)
+      } else {
+        systemSpeechUnavailableStatus()
+      }
+    isBuiltInSystemTts(model) ->
+      if (systemSpeechState.isTtsAvailable) {
+        ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED)
+      } else {
+        systemSpeechUnavailableStatus()
+      }
+    else -> statuses[model.name]
+  }
+
 /**
- * Whether [model] is the ASR model saved as [savedModelId]. The System recognizer never matches, as
- * it means that no model is selected.
+ * Whether [model] is the ASR model saved as [savedModelId]. Built-in Android Speech Recognition
+ * only matches when [allowSystemDefault] is `true` (the user explicitly picked it).
  */
-internal fun isSavedAsrModel(model: Model, savedModelId: String): Boolean {
-  if (
-    savedModelId.isEmpty() ||
-      AsrModelRegistry.engineTypeForModelId(savedModelId) == AsrEngineType.SYSTEM_DEFAULT
-  ) {
+internal fun isSavedAsrModel(
+  model: Model,
+  savedModelId: String,
+  allowSystemDefault: Boolean = false,
+): Boolean {
+  if (savedModelId.isEmpty()) {
+    return false
+  }
+  if (AsrModelRegistry.engineTypeForModelId(savedModelId) == AsrEngineType.SYSTEM_DEFAULT) {
+    return allowSystemDefault && isBuiltInSystemAsr(model)
+  }
+  if (isBuiltInSystemAsr(model)) {
     return false
   }
   val engineType = AsrModelRegistry.engineTypeForModelId(model.modelId)
@@ -220,13 +445,22 @@ internal fun ttsEngineIdOf(model: Model): String =
   model.ttsProfile?.engineModelId?.ifEmpty { null } ?: model.name
 
 /**
- * Whether [model] is the TTS model saved as [savedEngineId]. The Android System voice never
- * matches, as it means that no model is selected.
+ * Whether [model] is the TTS model saved as [savedEngineId]. Built-in Android System TTS only
+ * matches when [allowSystemDefault] is `true` (the user explicitly picked it).
  */
-internal fun isSavedTtsModel(model: Model, savedEngineId: String): Boolean =
-  model.modelType == ModelType.TTS &&
-    !TtsModelIdentifier.isSystemEngine(savedEngineId) &&
-    savedEngineId == ttsEngineIdOf(model)
+internal fun isSavedTtsModel(
+  model: Model,
+  savedEngineId: String,
+  allowSystemDefault: Boolean = false,
+): Boolean {
+  if (model.modelType != ModelType.TTS || savedEngineId.isEmpty()) {
+    return false
+  }
+  if (TtsModelIdentifier.isSystemEngine(savedEngineId)) {
+    return allowSystemDefault && isBuiltInSystemTts(model)
+  }
+  return !isBuiltInSystemTts(model) && savedEngineId == ttsEngineIdOf(model)
+}
 
 /**
  * Returns the supported BCP-47 language tags for a speech candidate [model] in [target], excluding
@@ -235,11 +469,28 @@ internal fun isSavedTtsModel(model: Model, savedEngineId: String): Boolean =
 internal fun supportedLanguagesForCandidate(
   target: ModelSelectionTarget,
   model: Model,
+  systemSpeechState: SystemSpeechSelectionState = SystemSpeechSelectionState(),
 ): List<String> {
   if (target == ModelSelectionTarget.ASR_MODEL) {
+    if (isBuiltInSystemAsr(model)) {
+      val support = systemSpeechState.asrLanguageSupport ?: return emptyList()
+      val tags =
+        if (support.supportsOnDeviceDownloads && support.allOnDeviceLanguages.isNotEmpty()) {
+          support.allOnDeviceLanguages
+        } else {
+          support.installedOnDeviceLanguages
+        }
+      return tags.filterNot(String::isPseudoLocale)
+    }
     return AsrModelRegistry.supportedLanguages(model).filterNot(String::isPseudoLocale)
   }
   if (target == ModelSelectionTarget.TTS_MODEL) {
+    if (isBuiltInSystemTts(model)) {
+      return systemSpeechState.ttsInstalledOfflineLanguages
+        ?.installedLanguageTags
+        .orEmpty()
+        .filterNot(String::isPseudoLocale)
+    }
     return TtsModelRegistry.supportedLanguages(model).filterNot(String::isPseudoLocale)
   }
   return emptyList()
@@ -250,13 +501,54 @@ fun candidatesFor(
   section: ModelSelectionSection,
   task: Task,
   modelManagerUiState: ModelManagerUiState,
+  config: ModelSelectionConfig? = null,
+  systemSpeechState: SystemSpeechSelectionState = SystemSpeechSelectionState(),
 ): List<Model> =
   when (section.target) {
     ModelSelectionTarget.MAIN_MODEL ->
       task.models.filter { !it.downloadInfo.imported && section.modelFilter(it) }
-    ModelSelectionTarget.ASR_MODEL,
-    ModelSelectionTarget.TTS_MODEL ->
-      modelManagerUiState.supplementaryModels.filter(section.modelFilter)
+    ModelSelectionTarget.ASR_MODEL -> {
+      val allowlistModels = modelManagerUiState.supplementaryModels.filter(section.modelFilter)
+      if (config?.hideSystemSpeechDefaults != true && systemSpeechState.includeBuiltInCandidates) {
+        val builtIn =
+          createBuiltInSystemAsrModel(
+            displayName = systemSpeechState.asrDisplayName,
+            info = systemSpeechState.asrInfo,
+          )
+        if (
+          section.modelFilter(builtIn) &&
+            allowlistModels.none { isBuiltInSystemAsr(it) || it.name == builtIn.name }
+        ) {
+          listOf(builtIn) + allowlistModels
+        } else {
+          allowlistModels
+        }
+      } else {
+        allowlistModels
+      }
+    }
+    ModelSelectionTarget.TTS_MODEL -> {
+      val allowlistModels = modelManagerUiState.supplementaryModels.filter(section.modelFilter)
+      if (config?.hideSystemSpeechDefaults != true && systemSpeechState.includeBuiltInCandidates) {
+        val builtIn =
+          createBuiltInSystemTtsModel(
+            displayName = systemSpeechState.ttsDisplayName,
+            info = systemSpeechState.ttsInfo,
+            installedOfflineLanguages =
+              systemSpeechState.ttsInstalledOfflineLanguages?.installedLanguageTags.orEmpty(),
+          )
+        if (
+          section.modelFilter(builtIn) &&
+            allowlistModels.none { isBuiltInSystemTts(it) || it.name == builtIn.name }
+        ) {
+          listOf(builtIn) + allowlistModels
+        } else {
+          allowlistModels
+        }
+      } else {
+        allowlistModels
+      }
+    }
   }
 
 /**
@@ -287,22 +579,46 @@ fun ModelSelectionHost.isSavedModelSelectionComplete(
   mainModel: Model,
 ): Boolean {
   val modelManagerUiState = uiState.value
+  val currentSystemSpeech = currentSystemSpeechState()
   fun isDownloaded(model: Model) =
-    modelManagerUiState.modelDownloadStatus[model.name]?.status == ModelDownloadStatusType.SUCCEEDED
-  return config.sections.all { section ->
-    val candidates = candidatesFor(section, task, modelManagerUiState)
-    when (section.target) {
-      ModelSelectionTarget.MAIN_MODEL ->
-        candidates.any { it.name == mainModel.name } &&
-          isDownloaded(mainModel) &&
-          !isMemoryLow(mainModel)
-      ModelSelectionTarget.ASR_MODEL,
-      ModelSelectionTarget.TTS_MODEL ->
-        candidates.any {
-          isSavedSelection(section.target, it) && isDownloaded(it) && !isMemoryLow(it)
+    effectiveDownloadStatus(model, modelManagerUiState.modelDownloadStatus, currentSystemSpeech)
+      ?.status == ModelDownloadStatusType.SUCCEEDED
+  var selectedAsr: Model? = null
+  var selectedTts: Model? = null
+  val sectionsComplete =
+    config.sections.all { section ->
+      val candidates =
+        candidatesFor(section, task, modelManagerUiState, config, currentSystemSpeech)
+      when (section.target) {
+        ModelSelectionTarget.MAIN_MODEL ->
+          candidates.any { it.name == mainModel.name } &&
+            isDownloaded(mainModel) &&
+            !isMemoryLow(mainModel)
+        ModelSelectionTarget.ASR_MODEL -> {
+          val match = candidates.firstOrNull {
+            isSavedSelection(section.target, it) && isDownloaded(it) && !isMemoryLow(it)
+          }
+          selectedAsr = match
+          match != null
         }
+        ModelSelectionTarget.TTS_MODEL -> {
+          val match = candidates.firstOrNull {
+            isSavedSelection(section.target, it) && isDownloaded(it) && !isMemoryLow(it)
+          }
+          selectedTts = match
+          match != null
+        }
+      }
     }
-  }
+  if (!sectionsComplete) return false
+  val overlap =
+    evaluateSpeechLanguageOverlap(
+      selectedAsr = selectedAsr,
+      selectedTts = selectedTts,
+      config = config,
+      systemSpeechState = currentSystemSpeech,
+    )
+  return overlap?.isBlocking != true
 }
 
 /**
@@ -350,6 +666,8 @@ data class ModelSelectionCandidateUiState(
   val isExpanded: Boolean,
   val isMemoryLow: Boolean = false,
   val supportedLanguages: List<String> = emptyList(),
+  val languagePackStatuses: Map<String, LanguagePackUiStatus> = emptyMap(),
+  val canDownloadLanguagePacks: Boolean = false,
 )
 
 /** A section of the selection screen. */
@@ -522,8 +840,11 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
         if (currentBinding == null) {
           flowOf(TaskModelSelectionUiState())
         } else {
-          combine(currentBinding.host.uiState, state) { modelManagerUiState, selectionState ->
-            buildUiState(currentBinding, modelManagerUiState, selectionState)
+          combine(currentBinding.host.uiState, currentBinding.host.systemSpeechState, state) {
+            modelManagerUiState,
+            systemSpeechState,
+            selectionState ->
+            buildUiState(currentBinding, modelManagerUiState, systemSpeechState, selectionState)
           }
         }
       }
@@ -536,8 +857,7 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
   /**
    * Binds the screen to [task] and its [config]. On first entry it preselects the main model last
    * launched for [task] (or the "Best overall" one if that can no longer be picked) and the speech
-   * models saved in the app settings (never the System defaults), and expands every section and
-   * every model card.
+   * models saved in the app settings, and expands every section.
    */
   fun bind(host: ModelSelectionHost, task: Task, config: ModelSelectionConfig) {
     val current = binding.value
@@ -552,12 +872,29 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
       persist(state.value)
     }
     binding.value = newBinding
+    host.refreshSystemSpeechState()
     observeJob?.cancel()
     observeJob = viewModelScope.launch {
       // The selection state only triggers a check here; continueLaunch reads its live value.
-      combine(host.uiState, state) { modelManagerUiState, _ -> modelManagerUiState }
+      combine(host.uiState, host.systemSpeechState, state) { modelManagerUiState, _, _ ->
+          modelManagerUiState
+        }
         .collect { modelManagerUiState -> continueLaunch(newBinding, modelManagerUiState) }
     }
+  }
+
+  /**
+   * Refreshes built-in Android OS speech installed languages (e.g. after returning from Settings).
+   */
+  fun refreshSystemSpeech() {
+    binding.value?.host?.refreshSystemSpeechState()
+  }
+
+  /**
+   * Triggers an API 33+ on-device language pack download for built-in Android Speech Recognition.
+   */
+  fun downloadSystemAsrLanguagePack(languageCode: String) {
+    binding.value?.host?.downloadSystemAsrLanguagePack(languageCode)
   }
 
   /**
@@ -569,13 +906,26 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
   fun selectModel(sectionId: String, model: Model) {
     val currentBinding = binding.value ?: return
     val modelManagerUiState = currentBinding.host.uiState.value
+    val systemSpeechState = currentBinding.host.currentSystemSpeechState()
     val section = currentBinding.config.sections.firstOrNull { it.id == sectionId } ?: return
-    val candidates = candidatesFor(section, currentBinding.task, modelManagerUiState)
+    val candidates =
+      candidatesFor(
+        section,
+        currentBinding.task,
+        modelManagerUiState,
+        currentBinding.config,
+        systemSpeechState,
+      )
     if (
       candidates.none { it.name == model.name } ||
         !isModelSelectable(
           model = model,
-          status = modelManagerUiState.modelDownloadStatus[model.name],
+          status =
+            effectiveDownloadStatus(
+              model,
+              modelManagerUiState.modelDownloadStatus,
+              systemSpeechState,
+            ),
           isMemoryLow = currentBinding.host.isMemoryLow(model),
         )
     ) {
@@ -685,7 +1035,14 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
    */
   fun onTryItClicked() {
     val currentBinding = binding.value ?: return
-    val uiState = buildUiState(currentBinding, currentBinding.host.uiState.value, state.value)
+    val systemSpeechState = currentBinding.host.currentSystemSpeechState()
+    val uiState =
+      buildUiState(
+        currentBinding,
+        currentBinding.host.uiState.value,
+        systemSpeechState,
+        state.value,
+      )
     if (!uiState.canTryIt) {
       return
     }
@@ -695,7 +1052,9 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
       uiState.sections
         .firstOrNull { it.section.target == ModelSelectionTarget.MAIN_MODEL }
         ?.selectedModel
-    val modelsToDownload = selectedModels.filter { needsDownload(it, statuses[it.name]) }
+    val modelsToDownload = selectedModels.filter {
+      needsDownload(it, effectiveDownloadStatus(it, statuses, systemSpeechState))
+    }
     val request =
       ModelSelectionGateRequest(
         id = nextGateRequestId++,
@@ -957,21 +1316,24 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
     if (selectionState.launchPhase != ModelSelectionLaunchPhase.DOWNLOADING) {
       return
     }
-    val uiState = buildUiState(currentBinding, modelManagerUiState, selectionState)
+    val systemSpeechState = currentBinding.host.currentSystemSpeechState()
+    val uiState =
+      buildUiState(currentBinding, modelManagerUiState, systemSpeechState, selectionState)
     val selected = uiState.sections.map { it.section to it.selectedModel }
     val statuses = modelManagerUiState.modelDownloadStatus
     val hasFailedModel = selected.any { (section, model) ->
       if (model == null) {
         section.requiredCount > 0
       } else {
-        statuses[model.name]?.status == ModelDownloadStatusType.FAILED ||
+        val status = effectiveDownloadStatus(model, statuses, systemSpeechState)
+        status?.status == ModelDownloadStatusType.FAILED ||
           // The download paused, e.g. because the connection broke. The user resumes it.
-          statuses[model.name]?.isPaused(model) == true ||
-          statuses[model.name]?.authError != null
+          status?.isPaused(model) == true ||
+          status?.authError != null
       }
     }
-    if (hasFailedModel) {
-      // A selected model can no longer be used, for example because its download failed.
+    if (hasFailedModel || uiState.speechLanguageOverlap?.isBlocking == true) {
+      // A selected model can no longer be used, or a speech language gate became blocking.
       update(
         selectionState.copy(
           launchPhase = ModelSelectionLaunchPhase.IDLE,
@@ -982,7 +1344,9 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
     }
     if (
       selected.any { (_, model) ->
-        model != null && statuses[model.name]?.status != ModelDownloadStatusType.SUCCEEDED
+        model != null &&
+          effectiveDownloadStatus(model, statuses, systemSpeechState)?.status !=
+            ModelDownloadStatusType.SUCCEEDED
       }
     ) {
       return
@@ -1040,6 +1404,7 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
   private fun buildUiState(
     currentBinding: Binding,
     modelManagerUiState: ModelManagerUiState,
+    systemSpeechState: SystemSpeechSelectionState,
     selectionState: SelectionState,
   ): TaskModelSelectionUiState {
     val statuses = modelManagerUiState.modelDownloadStatus
@@ -1050,29 +1415,60 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
       currentBinding.config.sections.map { section ->
         val selectedName = selectionState.selections[section.id]
         val candidates =
-          candidatesFor(section, currentBinding.task, modelManagerUiState).map { model ->
-            val key = CandidateKey(sectionId = section.id, modelName = model.name)
-            val status = statuses[model.name]
-            val memoryLow = currentBinding.host.isMemoryLow(model)
-            val candidate =
-              ModelSelectionCandidateUiState(
-                model = model,
-                downloadStatus = status,
-                isSelected = model.name == selectedName,
-                isSelectable = isModelSelectable(model, status, isMemoryLow = memoryLow),
-                isExpanded = model.name in selectionState.expandedModelNames,
-                isMemoryLow = memoryLow,
-                supportedLanguages = supportedLanguagesForCandidate(section.target, model),
-              )
-            // Reuse the unchanged candidates, so the screen skips their rows when another model's
-            // download progress changes. A candidate is only reused for the same Model instance:
-            // Model equality ignores its runtime state (e.g. its initialized instance), and the
-            // selected Model is the one the task is launched with.
-            val reused =
-              previousCandidates[key]?.takeIf { it.model === model && it == candidate } ?: candidate
-            builtCandidates[key] = reused
-            reused
-          }
+          candidatesFor(
+              section,
+              currentBinding.task,
+              modelManagerUiState,
+              currentBinding.config,
+              systemSpeechState,
+            )
+            .map { model ->
+              val key = CandidateKey(sectionId = section.id, modelName = model.name)
+              val status = effectiveDownloadStatus(model, statuses, systemSpeechState)
+              val memoryLow = currentBinding.host.isMemoryLow(model)
+              val supportedLanguages =
+                supportedLanguagesForCandidate(section.target, model, systemSpeechState)
+              val asrSupport = systemSpeechState.asrLanguageSupport
+              val canDownloadSystemAsrPacks =
+                isBuiltInSystemAsr(model) &&
+                  systemSpeechState.isAsrAvailable &&
+                  asrSupport != null &&
+                  asrSupport.isServiceAvailable &&
+                  asrSupport.supportsOnDeviceDownloads
+              val languagePackStatuses =
+                if (canDownloadSystemAsrPacks) {
+                  supportedLanguages.associateWith { code ->
+                    resolveSystemAsrLanguagePackUiStatus(
+                      code = code,
+                      support = asrSupport,
+                      overrides = systemSpeechState.asrLanguagePackStatus,
+                    )
+                  }
+                } else {
+                  emptyMap()
+                }
+              val candidate =
+                ModelSelectionCandidateUiState(
+                  model = model,
+                  downloadStatus = status,
+                  isSelected = model.name == selectedName,
+                  isSelectable = isModelSelectable(model, status, isMemoryLow = memoryLow),
+                  isExpanded = model.name in selectionState.expandedModelNames,
+                  isMemoryLow = memoryLow,
+                  supportedLanguages = supportedLanguages,
+                  languagePackStatuses = languagePackStatuses,
+                  canDownloadLanguagePacks = canDownloadSystemAsrPacks,
+                )
+              // Reuse the unchanged candidates, so the screen skips their rows when another model's
+              // download progress changes. A candidate is only reused for the same Model instance:
+              // Model equality ignores its runtime state (e.g. its initialized instance), and the
+              // selected Model is the one the task is launched with.
+              val reused =
+                previousCandidates[key]?.takeIf { it.model === model && it == candidate }
+                  ?: candidate
+              builtCandidates[key] = reused
+              reused
+            }
         val sectionState =
           ModelSelectionSectionUiState(
             section = section,
@@ -1085,20 +1481,27 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
       }
     lastCandidates = builtCandidates
     lastSections = sections.associateBy { it.section.id }
+    val selectedAsr =
+      sections.firstOrNull { it.section.target == ModelSelectionTarget.ASR_MODEL }?.selectedModel
+    val selectedTts =
+      sections.firstOrNull { it.section.target == ModelSelectionTarget.TTS_MODEL }?.selectedModel
     val speechLanguageOverlap =
-      currentBinding.config.speechLanguageOverlap?.let {
-        selectedSpeechLanguageOverlap(sections, it)
-      }
+      evaluateSpeechLanguageOverlap(
+        selectedAsr = selectedAsr,
+        selectedTts = selectedTts,
+        config = currentBinding.config,
+        systemSpeechState = systemSpeechState,
+      )
     val isComplete =
       sections.isNotEmpty() && sections.all { it.selectedCount >= it.section.requiredCount }
     return TaskModelSelectionUiState(
       sections = sections,
       isSummaryExpanded = selectionState.isSummaryExpanded,
-      // Selected speech models that share no language can't run the task.
+      // Selected speech models with a blocking language issue can't run the task.
       canTryIt =
         isComplete &&
           selectionState.launchPhase == ModelSelectionLaunchPhase.IDLE &&
-          speechLanguageOverlap?.shared?.isEmpty() != true,
+          speechLanguageOverlap?.isBlocking != true,
       speechLanguageOverlap = speechLanguageOverlap,
       launchPhase = selectionState.launchPhase,
       downloadProgress = downloadProgress(selectionState.startedDownloads, statuses),
@@ -1113,9 +1516,17 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
 
   private fun initialState(newBinding: Binding): SelectionState {
     val modelManagerUiState = newBinding.host.uiState.value
+    val systemSpeechState = newBinding.host.currentSystemSpeechState()
     val selections = mutableMapOf<String, String>()
     for (section in newBinding.config.sections) {
-      val candidates = candidatesFor(section, newBinding.task, modelManagerUiState)
+      val candidates =
+        candidatesFor(
+          section,
+          newBinding.task,
+          modelManagerUiState,
+          newBinding.config,
+          systemSpeechState,
+        )
       val preselected =
         when (section.target) {
           ModelSelectionTarget.MAIN_MODEL -> {
@@ -1141,7 +1552,12 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
           ModelSelectionTarget.ASR_MODEL,
           ModelSelectionTarget.TTS_MODEL ->
             candidates.firstOrNull {
-              val status = modelManagerUiState.modelDownloadStatus[it.name]
+              val status =
+                effectiveDownloadStatus(
+                  it,
+                  modelManagerUiState.modelDownloadStatus,
+                  systemSpeechState,
+                )
               newBinding.host.isSavedSelection(section.target, it) &&
                 status?.status == ModelDownloadStatusType.SUCCEEDED &&
                 isModelSelectable(
@@ -1210,7 +1626,15 @@ constructor(private val savedStateHandle: SavedStateHandle) : ViewModel() {
   ): Model? =
     currentBinding.config.sections
       .asSequence()
-      .flatMap { candidatesFor(it, currentBinding.task, modelManagerUiState) }
+      .flatMap {
+        candidatesFor(
+          it,
+          currentBinding.task,
+          modelManagerUiState,
+          currentBinding.config,
+          currentBinding.host.currentSystemSpeechState(),
+        )
+      }
       .firstOrNull { it.name == name }
 }
 
@@ -1261,19 +1685,74 @@ private fun downloadProgress(
 }
 
 /**
- * How the languages of the selected speech recognition and text-to-speech models overlap, or `null`
- * until both are selected.
+ * Evaluates compatibility and built-in OS speech installed-language gates for [selectedAsr] and
+ * [selectedTts] under [config].
  */
-private fun selectedSpeechLanguageOverlap(
-  sections: List<ModelSelectionSectionUiState>,
-  overlapOf: (List<String>, List<String>) -> SpeechLanguageOverlap,
+internal fun evaluateSpeechLanguageOverlap(
+  selectedAsr: Model?,
+  selectedTts: Model?,
+  config: ModelSelectionConfig,
+  systemSpeechState: SystemSpeechSelectionState,
 ): SpeechLanguageOverlap? {
-  fun selectedLanguages(target: ModelSelectionTarget): List<String>? {
-    val section = sections.firstOrNull { it.section.target == target } ?: return null
-    val selected = section.selectedModel ?: return null
-    return section.candidates.firstOrNull { it.model.name == selected.name }?.supportedLanguages
+  val minSystemLanguages = config.minSystemSpeechLanguages
+  val asrSupport = systemSpeechState.asrLanguageSupport
+  val ttsInstalledOffline = systemSpeechState.ttsInstalledOfflineLanguages
+  if (minSystemLanguages > 0) {
+    if (selectedAsr != null && isBuiltInSystemAsr(selectedAsr)) {
+      // Only enforce the installed-language gate when Android 13+ checkRecognitionSupport() can
+      // enumerate and download on-device packs; on API 31-32 only the single default locale is
+      // known and in-app downloads are unavailable.
+      if (asrSupport != null && asrSupport.supportsOnDeviceDownloads) {
+        val installedCount =
+          countInstalledTaskLanguages(asrSupport.installedOnDeviceLanguages, config)
+        if (installedCount < minSystemLanguages) {
+          return SpeechLanguageOverlap(
+            shared = emptyList(),
+            issue = SpeechLanguageOverlapIssue.SYSTEM_ASR_INSUFFICIENT_LANGUAGES,
+          )
+        }
+      }
+    }
+    if (selectedTts != null && isBuiltInSystemTts(selectedTts)) {
+      if (ttsInstalledOffline != null) {
+        val installedCount =
+          countInstalledTaskLanguages(ttsInstalledOffline.installedLanguageTags, config)
+        if (installedCount < minSystemLanguages) {
+          return SpeechLanguageOverlap(
+            shared = emptyList(),
+            issue = SpeechLanguageOverlapIssue.SYSTEM_TTS_INSUFFICIENT_LANGUAGES,
+          )
+        }
+      }
+    }
   }
-  val asrLanguages = selectedLanguages(ModelSelectionTarget.ASR_MODEL) ?: return null
-  val ttsLanguages = selectedLanguages(ModelSelectionTarget.TTS_MODEL) ?: return null
+  val overlapOf = config.speechLanguageOverlap ?: return null
+  if (selectedAsr == null || selectedTts == null) return null
+  val asrLanguages =
+    if (isBuiltInSystemAsr(selectedAsr)) {
+      if (asrSupport == null || !asrSupport.supportsOnDeviceDownloads) return null
+      asrSupport.installedOnDeviceLanguages.filterNot(String::isPseudoLocale)
+    } else {
+      supportedLanguagesForCandidate(ModelSelectionTarget.ASR_MODEL, selectedAsr, systemSpeechState)
+    }
+  val ttsLanguages =
+    if (isBuiltInSystemTts(selectedTts)) {
+      if (ttsInstalledOffline == null) return null
+      ttsInstalledOffline.installedLanguageTags.filterNot(String::isPseudoLocale)
+    } else {
+      supportedLanguagesForCandidate(ModelSelectionTarget.TTS_MODEL, selectedTts, systemSpeechState)
+    }
   return overlapOf(asrLanguages, ttsLanguages)
+}
+
+private fun countInstalledTaskLanguages(
+  localeTags: Collection<String>,
+  config: ModelSelectionConfig,
+): Int {
+  val cleaned = localeTags.filter { it.isNotBlank() && !it.isPseudoLocale() }
+  val counter = config.installedTaskLanguageCount
+  if (counter != null) {
+    return counter(cleaned)
+  }
+  return cleaned.map { it.replace('_', '-').lowercase(Locale.ROOT) }.distinct().size
 }

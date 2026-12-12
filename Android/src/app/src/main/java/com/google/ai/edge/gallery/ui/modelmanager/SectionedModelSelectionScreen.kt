@@ -54,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -70,6 +71,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -83,16 +85,21 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.ai.edge.gallery.GalleryTopAppBar
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.data.AppBarAction
 import com.google.ai.edge.gallery.data.AppBarActionType
 import com.google.ai.edge.gallery.data.Model
+import com.google.ai.edge.gallery.data.ModelDownloadStatusType
 import com.google.ai.edge.gallery.data.ModelSelectionConfig
 import com.google.ai.edge.gallery.data.ModelSelectionTarget
 import com.google.ai.edge.gallery.data.SpeechLanguageOverlap
+import com.google.ai.edge.gallery.data.SpeechLanguageOverlapIssue
 import com.google.ai.edge.gallery.data.Task
+import com.google.ai.edge.gallery.ui.common.AndroidTtsInstallLauncher
 import com.google.ai.edge.gallery.ui.common.ErrorDialog
 import com.google.ai.edge.gallery.ui.common.InfoTooltipIconButton
 import com.google.ai.edge.gallery.ui.common.MobileDataDownloadDialog
@@ -134,6 +141,7 @@ fun SectionedModelSelectionScreen(
 ) {
   val host = remember(modelManagerViewModel) { modelManagerViewModel.asModelSelectionHost() }
   LaunchedEffect(host, task, config) { viewModel.bind(host = host, task = task, config = config) }
+  LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refreshSystemSpeech() }
   // Declared after the bind effect, so the sections exist when it runs.
   LaunchedEffect(expandTarget) {
     val target = expandTarget ?: return@LaunchedEffect
@@ -220,6 +228,7 @@ fun SectionedModelSelectionScreen(
     onTryIt = viewModel::onTryItClicked,
     onCancelLaunch = viewModel::cancelLaunch,
     onScrolled = viewModel::onScrolled,
+    onDownloadSystemAsrLanguagePack = viewModel::downloadSystemAsrLanguagePack,
     modelManagerViewModel = modelManagerViewModel,
     modifier = modifier,
   )
@@ -270,8 +279,10 @@ fun SectionedModelSelectionContent(
   onCancelLaunch: () -> Unit,
   onScrolled: () -> Unit,
   modifier: Modifier = Modifier,
+  onDownloadSystemAsrLanguagePack: (String) -> Unit = {},
   modelManagerViewModel: ModelManagerViewModel? = null,
 ) {
+  val context = LocalContext.current
   val headerAnimation = rememberTaskHeaderAnimation(enableAnimation = enableAnimation)
   val listProgress = headerAnimation.modelListProgress
   val listState = rememberLazyListState()
@@ -369,6 +380,22 @@ fun SectionedModelSelectionContent(
                   onSelected = { onSelectModel(sectionId, candidate.model) },
                   onExpandedChange = { onModelExpandedChange(candidate.model.name, it) },
                   supportedLanguages = candidate.supportedLanguages,
+                  languagePackStatuses = candidate.languagePackStatuses,
+                  onDownloadLanguagePack =
+                    if (candidate.canDownloadLanguagePacks) {
+                      onDownloadSystemAsrLanguagePack
+                    } else {
+                      null
+                    },
+                  onOpenInstallVoiceData =
+                    if (
+                      isBuiltInSystemTts(candidate.model) &&
+                        candidate.downloadStatus?.status == ModelDownloadStatusType.SUCCEEDED
+                    ) {
+                      { AndroidTtsInstallLauncher.launch(context) }
+                    } else {
+                      null
+                    },
                   modifier = itemModifier,
                   isMemoryLow = candidate.isMemoryLow,
                   onMemoryLowClick = {
@@ -651,32 +678,53 @@ private fun SummarySectionRow(sectionState: ModelSelectionSectionUiState) {
 /**
  * Banner above Try it about the languages of the selected speech models: an info banner listing the
  * shared languages when the models share at least one language, or an error banner when they share
- * no language (Try it is then disabled).
+ * no language or a selected built-in Android OS speech engine has too few installed languages (Try
+ * it is then disabled).
  */
 @Composable
 private fun SpeechLanguageOverlapBanner(
   overlap: SpeechLanguageOverlap,
   modifier: Modifier = Modifier,
 ) {
-  val noOverlap = overlap.shared.isEmpty()
+  val context = LocalContext.current
+  val isBlocking = overlap.isBlocking
+  val issue = overlap.issue
   val text =
-    if (noOverlap) {
-      AnnotatedString(stringResource(R.string.model_selection_no_shared_languages_banner))
-    } else {
-      val languageNames = languageNamesText(overlap.shared)
-      val rawText =
-        pluralStringResource(
-          R.plurals.model_selection_shared_languages_banner,
-          overlap.shared.size,
-          overlap.shared.size,
-          languageNames,
+    when (issue) {
+      SpeechLanguageOverlapIssue.SYSTEM_ASR_INSUFFICIENT_LANGUAGES ->
+        AnnotatedString(
+          stringResource(R.string.model_selection_system_asr_insufficient_languages_banner)
         )
-      remember(rawText, languageNames) {
-        buildAnnotatedString {
-          append(rawText)
-          val start = rawText.indexOf(languageNames)
-          if (start >= 0 && languageNames.isNotEmpty()) {
-            addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, start + languageNames.length)
+      SpeechLanguageOverlapIssue.SYSTEM_TTS_INSUFFICIENT_LANGUAGES ->
+        AnnotatedString(
+          stringResource(R.string.model_selection_system_tts_insufficient_languages_banner)
+        )
+      SpeechLanguageOverlapIssue.NO_SHARED_LANGUAGES ->
+        AnnotatedString(stringResource(R.string.model_selection_no_shared_languages_banner))
+      null -> {
+        if (overlap.shared.isEmpty()) {
+          AnnotatedString(stringResource(R.string.model_selection_no_shared_languages_banner))
+        } else {
+          val languageNames = languageNamesText(overlap.shared)
+          val rawText =
+            pluralStringResource(
+              R.plurals.model_selection_shared_languages_banner,
+              overlap.shared.size,
+              overlap.shared.size,
+              languageNames,
+            )
+          remember(rawText, languageNames) {
+            buildAnnotatedString {
+              append(rawText)
+              val start = rawText.indexOf(languageNames)
+              if (start >= 0 && languageNames.isNotEmpty()) {
+                addStyle(
+                  SpanStyle(fontWeight = FontWeight.Bold),
+                  start,
+                  start + languageNames.length,
+                )
+              }
+            }
           }
         }
       }
@@ -684,25 +732,32 @@ private fun SpeechLanguageOverlapBanner(
   Surface(
     shape = RoundedCornerShape(12.dp),
     color =
-      if (noOverlap) MaterialTheme.colorScheme.errorContainer
+      if (isBlocking) MaterialTheme.colorScheme.errorContainer
       else MaterialTheme.colorScheme.primaryContainer,
     contentColor =
-      if (noOverlap) MaterialTheme.colorScheme.onErrorContainer
+      if (isBlocking) MaterialTheme.colorScheme.onErrorContainer
       else MaterialTheme.colorScheme.onPrimaryContainer,
     modifier = modifier.fillMaxWidth(),
   ) {
-    Row(
-      verticalAlignment = Alignment.Top,
+    Column(
       modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      Icon(
-        if (noOverlap) Icons.Outlined.ErrorOutline else Icons.Outlined.Info,
-        // The banner text says what it's about.
-        contentDescription = null,
-        modifier = Modifier.size(20.dp),
-      )
-      Spacer(modifier = Modifier.width(10.dp))
-      Text(text, style = MaterialTheme.typography.bodySmall)
+      Row(verticalAlignment = Alignment.Top) {
+        Icon(
+          if (isBlocking) Icons.Outlined.ErrorOutline else Icons.Outlined.Info,
+          // The banner text says what it's about.
+          contentDescription = null,
+          modifier = Modifier.size(20.dp),
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Text(text, style = MaterialTheme.typography.bodySmall)
+      }
+      if (issue == SpeechLanguageOverlapIssue.SYSTEM_TTS_INSUFFICIENT_LANGUAGES) {
+        OutlinedButton(onClick = { AndroidTtsInstallLauncher.launch(context) }) {
+          Text(text = stringResource(R.string.model_selection_open_tts_settings))
+        }
+      }
     }
   }
 }

@@ -240,12 +240,28 @@ fun StudyScreen(
     LaunchedEffect(Unit) { activeGame = null }
     return
   }
+  val openAsrSettingsFromGame: (() -> Unit)? = onOpenAsrSettings?.let { open ->
+    {
+      closeActivity()
+      open()
+    }
+  }
   if (activeGame == StudyActivity.VOCAB_POPPER && popperViewModel != null) {
-    VocabPopperScreen(viewModel = popperViewModel, onExit = closeActivity, modifier = modifier)
+    VocabPopperScreen(
+      viewModel = popperViewModel,
+      onExit = closeActivity,
+      onOpenAsrSettings = openAsrSettingsFromGame,
+      modifier = modifier,
+    )
     return
   }
   if (activeGame == StudyActivity.VOCAB_RUNNER && runnerViewModel != null) {
-    VocabRunnerScreen(viewModel = runnerViewModel, onExit = closeActivity, modifier = modifier)
+    VocabRunnerScreen(
+      viewModel = runnerViewModel,
+      onExit = closeActivity,
+      onOpenAsrSettings = openAsrSettingsFromGame,
+      modifier = modifier,
+    )
     return
   }
 

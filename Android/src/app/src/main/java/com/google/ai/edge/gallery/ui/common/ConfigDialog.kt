@@ -19,6 +19,10 @@ package com.google.ai.edge.gallery.ui.common
 // import androidx.compose.ui.tooling.preview.Preview
 // import com.google.ai.edge.gallery.ui.preview.MODEL_TEST1
 // import com.google.ai.edge.gallery.ui.theme.GalleryTheme
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.speech.tts.TextToSpeech
 import android.util.Log
 import androidx.annotation.StringRes
 import androidx.annotation.VisibleForTesting
@@ -59,6 +63,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -107,6 +112,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
@@ -128,6 +134,8 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.data.BooleanSwitchConfig
 import com.google.ai.edge.gallery.data.BottomSheetSelectorConfig
@@ -141,6 +149,7 @@ import com.google.ai.edge.gallery.data.NumberSliderConfig
 import com.google.ai.edge.gallery.data.SegmentedButtonConfig
 import com.google.ai.edge.gallery.data.TextInputConfig
 import com.google.ai.edge.gallery.data.ValueType
+import com.google.ai.edge.gallery.data.supplementary.SpeechServicesVersion
 import com.google.ai.edge.gallery.ui.modelmanager.ConfigAsrSectionUiState
 import com.google.ai.edge.gallery.ui.modelmanager.ConfigAudioLanguageDropdownUiState
 import com.google.ai.edge.gallery.ui.modelmanager.ConfigAudioModelDropdownItemUiState
@@ -938,12 +947,45 @@ fun BottomSheetSelectorRow(
   }
 }
 
+/**
+ * Launches Speech Services by Google's (`com.google.android.tts`) Text-to-Speech voice data
+ * installer activity safely.
+ *
+ * Scoped explicitly to [SpeechServicesVersion.PACKAGE_NAME] so Android never launches a third-party
+ * or OEM TTS installer, and guarded with `resolveActivity` + `runCatching` so devices without
+ * Speech Services by Google never crash.
+ */
+object AndroidTtsInstallLauncher {
+  // AndroidManifest.xml declares `<queries>` for ACTION_INSTALL_TTS_DATA and
+  // `com.google.android.tts`, which is invisible to per-library Android Lint analysis.
+  @SuppressLint("QueryPermissionsNeeded")
+  fun launch(context: Context) {
+    runCatching {
+        val intent =
+          Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
+            setPackage(SpeechServicesVersion.PACKAGE_NAME)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+        if (intent.resolveActivity(context.packageManager) != null) {
+          context.startActivity(intent)
+        } else {
+          Log.w(
+            TAG,
+            "No voice data installer activity found in ${SpeechServicesVersion.PACKAGE_NAME}",
+          )
+        }
+      }
+      .onFailure { Log.w(TAG, "Unable to open Android TTS voice data installer", it) }
+  }
+}
+
 @Composable
 internal fun AudioSettingsPanel(
   uiState: ConfigAudioTabUiState,
   actions: ConfigAudioTabActions,
   modifier: Modifier = Modifier,
 ) {
+  LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { actions.onRefreshSystemSpeechSupport() }
   Column(
     modifier = modifier.verticalScroll(rememberScrollState()),
     verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -1021,7 +1063,9 @@ private fun AsrAudioSection(uiState: ConfigAsrSectionUiState, actions: ConfigAud
       dropdown = languageDropdown,
       onSelectLanguage = actions.onSelectAsrLanguage,
       onDownloadLanguagePack = actions.onDownloadLanguagePack,
+      onDownloadSystemAsrLanguagePack = actions.onDownloadSystemAsrLanguagePack,
       onDropdownExpanded = actions.onLanguageDropdownExpanded,
+      onRefreshSystemSpeechSupport = actions.onRefreshSystemSpeechSupport,
     )
   }
 
@@ -1111,8 +1155,19 @@ private fun TtsAudioSection(uiState: ConfigTtsSectionUiState, actions: ConfigAud
       dropdown = languageDropdown,
       onSelectLanguage = actions.onSelectTtsLanguage,
       onDownloadLanguagePack = actions.onDownloadLanguagePack,
+      onDownloadSystemAsrLanguagePack = actions.onDownloadSystemAsrLanguagePack,
       onDropdownExpanded = actions.onLanguageDropdownExpanded,
+      onRefreshSystemSpeechSupport = actions.onRefreshSystemSpeechSupport,
     )
+  }
+
+  if (uiState.showMissingOfflineVoiceBanner) {
+    MissingOfflineVoiceBanner(languageCode = uiState.missingOfflineVoiceLanguageCode)
+  } else if (uiState.showInstallOfflineVoicesAction) {
+    val context = LocalContext.current
+    OutlinedButton(onClick = { AndroidTtsInstallLauncher.launch(context) }) {
+      Text(text = stringResource(R.string.tts_config_install_voice_button))
+    }
   }
 
   // 4. TTS voice dropdown.
@@ -1254,20 +1309,77 @@ private fun modelItemStatusSubtitle(status: ConfigAudioModelItemStatus): String?
   }
 
 @Composable
+private fun MissingOfflineVoiceBanner(languageCode: String?) {
+  val context = LocalContext.current
+  val languageDisplayName =
+    remember(languageCode) {
+      languageCode?.takeIf { it.isNotBlank() }?.let(::formatLanguageDisplayName)
+    }
+  val message =
+    if (languageDisplayName != null) {
+      stringResource(R.string.tts_config_missing_offline_voice_banner, languageDisplayName)
+    } else {
+      stringResource(R.string.tts_config_missing_offline_voice_banner_generic)
+    }
+  Column(
+    modifier =
+      Modifier.fillMaxWidth()
+        .clip(RoundedCornerShape(12.dp))
+        .background(MaterialTheme.colorScheme.errorContainer)
+        .padding(12.dp),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
+      Icon(
+        imageVector = Icons.Rounded.Warning,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onErrorContainer,
+        modifier = Modifier.size(18.dp),
+      )
+      Text(
+        text = message,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onErrorContainer,
+      )
+    }
+    OutlinedButton(onClick = { AndroidTtsInstallLauncher.launch(context) }) {
+      Text(text = stringResource(R.string.tts_config_install_voice_button))
+    }
+  }
+}
+
+@Composable
 private fun AudioLanguageDropdownSection(
   dropdown: ConfigAudioLanguageDropdownUiState,
   onSelectLanguage: (String) -> Unit,
   onDownloadLanguagePack: (model: Model, languageCode: String) -> Unit,
+  onDownloadSystemAsrLanguagePack: (languageCode: String) -> Unit = {},
   onDropdownExpanded: (Model) -> Unit,
+  onRefreshSystemSpeechSupport: () -> Unit = {},
 ) {
   if (!dropdown.isSelectionEnabled) {
     val model = dropdown.model
     LanguagePacksPanel(
       modelName = model?.name ?: SYSTEM_ASR_LANGUAGES_KEY,
       languages = dropdown.toSupportedLanguagesUiState(),
-      onExpanded = { model?.let(onDropdownExpanded) },
-      onDownloadLanguage = { code -> model?.let { onDownloadLanguagePack(it, code) } },
-      onRetryLanguage = { model?.let(onDropdownExpanded) },
+      onExpanded = {
+        model?.let(onDropdownExpanded)
+        if (dropdown.isSystemAsr || dropdown.isSystemTts) {
+          onRefreshSystemSpeechSupport()
+        }
+      },
+      onDownloadLanguage = { code ->
+        when {
+          model != null -> onDownloadLanguagePack(model, code)
+          dropdown.isSystemAsr -> onDownloadSystemAsrLanguagePack(code)
+        }
+      },
+      onRetryLanguage = {
+        model?.let(onDropdownExpanded)
+        if (dropdown.isSystemAsr || dropdown.isSystemTts) {
+          onRefreshSystemSpeechSupport()
+        }
+      },
       onSelectLanguage = onSelectLanguage,
       description = dropdown.description?.let { resolveAudioText(it) },
       showTopDivider = false,
@@ -1307,6 +1419,9 @@ private fun AudioLanguageDropdownSection(
             val willExpand = !expanded
             if (willExpand) {
               dropdown.model?.let(onDropdownExpanded)
+              if (dropdown.isSystemAsr || dropdown.isSystemTts) {
+                onRefreshSystemSpeechSupport()
+              }
             }
             expanded = willExpand
           }
@@ -1339,10 +1454,16 @@ private fun AudioLanguageDropdownSection(
             remember(item.languageCode) { formatLanguageDisplayName(item.languageCode) }
           val isCurrent = item.isSelected
           val statusLine =
-            if (dropdown.supportsPerLanguageDownload) {
-              languageItemStatusSubtitle(item.packStatus)
-            } else {
-              null
+            when {
+              item.isOfflineVoiceMissing ->
+                stringResource(R.string.tts_config_offline_voice_missing_status)
+              dropdown.showOfflineVoiceAvailability -> stringResource(R.string.model_status_ready)
+              dropdown.supportsPerLanguageDownload ->
+                languageItemStatusSubtitle(
+                  status = item.packStatus,
+                  showInstalledText = dropdown.isSystemAsr,
+                )
+              else -> null
             }
           DropdownMenuItem(
             modifier =
@@ -1374,6 +1495,7 @@ private fun AudioLanguageDropdownSection(
                       when {
                         item.packStatus == LanguagePackUiStatus.Failed ->
                           MaterialTheme.colorScheme.error
+                        item.isOfflineVoiceMissing -> MaterialTheme.colorScheme.error
                         isCurrent -> MaterialTheme.colorScheme.onSecondaryContainer
                         item.isSelectable -> MaterialTheme.colorScheme.onSurfaceVariant
                         else -> disabledContentColor
@@ -1385,14 +1507,20 @@ private fun AudioLanguageDropdownSection(
               }
             },
             trailingIcon = {
-              LanguagePackStatusControl(
-                status = item.packStatus,
-                languageDisplayName = languageName,
-                onDownload = {
-                  dropdown.model?.let { model -> onDownloadLanguagePack(model, item.languageCode) }
-                },
-                showInstalledBadge = true,
-              )
+              if (!item.isOfflineVoiceMissing) {
+                LanguagePackStatusControl(
+                  status = item.packStatus,
+                  languageDisplayName = languageName,
+                  onDownload = {
+                    val model = dropdown.model
+                    when {
+                      model != null -> onDownloadLanguagePack(model, item.languageCode)
+                      dropdown.isSystemAsr -> onDownloadSystemAsrLanguagePack(item.languageCode)
+                    }
+                  },
+                  showInstalledBadge = true,
+                )
+              }
             },
             enabled = item.isSelectable,
             onClick = {
@@ -1408,7 +1536,10 @@ private fun AudioLanguageDropdownSection(
 }
 
 @Composable
-private fun languageItemStatusSubtitle(status: LanguagePackUiStatus): String? =
+private fun languageItemStatusSubtitle(
+  status: LanguagePackUiStatus,
+  showInstalledText: Boolean = false,
+): String? =
   languagePackStatusText(status)
     ?: when (status) {
       LanguagePackUiStatus.Downloadable -> stringResource(R.string.model_status_not_downloaded)
@@ -1417,8 +1548,9 @@ private fun languageItemStatusSubtitle(status: LanguagePackUiStatus): String? =
       LanguagePackUiStatus.Unavailable ->
         stringResource(R.string.supplementary_language_not_offered)
       LanguagePackUiStatus.Checking -> stringResource(R.string.supplementary_status_checking)
-      LanguagePackUiStatus.Failed,
-      LanguagePackUiStatus.Installed -> null
+      LanguagePackUiStatus.Installed ->
+        if (showInstalledText) stringResource(R.string.tts_language_pack_installed) else null
+      LanguagePackUiStatus.Failed -> null
     }
 
 @Composable

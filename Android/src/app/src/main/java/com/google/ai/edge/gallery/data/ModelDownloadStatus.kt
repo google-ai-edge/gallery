@@ -69,6 +69,11 @@ data class ModelDownloadStatus(
   val authError: DownloadAuthError? = null,
   /** Set when the last download failed for a reason the UI treats specially, such as stalling. */
   val failureReason: ModelDownloadFailureReason? = null,
+  /**
+   * Optional 0..100 download progress percentage when the backing service reports percentage
+   * progress without byte counts (for example Android API 34+ on-device ASR pack downloads).
+   */
+  val progressPercent: Int? = null,
 ) {
   /**
    * Whether the download of [model] is paused: it stopped with partial files on disk and is managed

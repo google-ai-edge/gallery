@@ -78,24 +78,38 @@ data class TeacherLanguageOptions(val native: List<Language>, val learn: List<La
       TeacherLanguageOptions(native = ALL_SUPPORTED_LANGUAGES, learn = ALL_SUPPORTED_LANGUAGES)
 
     /**
-     * Builds the options from the BCP-47 tags each model supports. An empty tag list means the
-     * model doesn't restrict its languages, as the system engines do. Tags are compared by
-     * language, so `cmn-Hans-CN` (ASR) and `zh-CN` (TTS) are both Chinese.
+     * Builds the options from the BCP-47 tags each model supports. Tags are compared by language,
+     * so `cmn-Hans-CN` (ASR) and `zh-CN` (TTS) are both Chinese.
+     *
+     * When [asrUnrestrictedWhenEmpty] or [ttsUnrestrictedWhenEmpty] is `false` (for example for
+     * built-in Android OS speech engines whose installed offline languages have been resolved), an
+     * empty tag list means 0 supported languages rather than unrestricted support.
      */
     fun fromLocaleTags(
       asrLocaleTags: Collection<String>,
       ttsLocaleTags: Collection<String>,
+      asrUnrestrictedWhenEmpty: Boolean = true,
+      ttsUnrestrictedWhenEmpty: Boolean = true,
     ): TeacherLanguageOptions {
-      val ttsLanguages = languagesFor(ttsLocaleTags)
-      val asrLanguages = languagesFor(asrLocaleTags).toSet()
+      val ttsLanguages =
+        languagesFor(ttsLocaleTags, unrestrictedWhenEmpty = ttsUnrestrictedWhenEmpty)
+      val asrLanguages =
+        languagesFor(asrLocaleTags, unrestrictedWhenEmpty = asrUnrestrictedWhenEmpty).toSet()
       return TeacherLanguageOptions(
         native = ttsLanguages.filter { it in asrLanguages },
         learn = ttsLanguages,
       )
     }
 
-    private fun languagesFor(localeTags: Collection<String>): List<Language> =
-      if (localeTags.isEmpty()) ALL_SUPPORTED_LANGUAGES else mapEngineLocalesToLanguages(localeTags)
+    private fun languagesFor(
+      localeTags: Collection<String>,
+      unrestrictedWhenEmpty: Boolean,
+    ): List<Language> =
+      when {
+        localeTags.isNotEmpty() -> mapEngineLocalesToLanguages(localeTags)
+        unrestrictedWhenEmpty -> ALL_SUPPORTED_LANGUAGES
+        else -> emptyList()
+      }
   }
 }
 
@@ -141,7 +155,12 @@ internal fun unsupportedNativeLanguages(
 
 /**
  * Whether the selected text-to-speech model ([SelectedSpeechEngineLocales.ttsLocaleTags]) supports
- * [language]. A model that doesn't restrict its languages supports them all.
+ * [language]. When [SelectedSpeechEngineLocales.isTtsLanguageSetKnown] is `true`, an empty tag list
+ * means 0 installed voices (`false`); otherwise an empty list means unrestricted (`true`).
  */
 fun SelectedSpeechEngineLocales.voiceSupports(language: Language): Boolean =
-  ttsLocaleTags.isEmpty() || language in mapEngineLocalesToLanguages(ttsLocaleTags)
+  if (ttsLocaleTags.isEmpty()) {
+    !isTtsLanguageSetKnown
+  } else {
+    language in mapEngineLocalesToLanguages(ttsLocaleTags)
+  }

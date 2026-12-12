@@ -41,6 +41,7 @@ sealed interface LanguagePackUiStatus {
     val receivedBytes: Long,
     val totalBytes: Long,
     val stalled: Boolean = false,
+    val progressPercent: Int? = null,
   ) : LanguagePackUiStatus
 
   /** The last download or status query failed; the user can retry the download. */
@@ -65,6 +66,7 @@ fun ModelDownloadStatus?.toLanguagePackUiStatus(): LanguagePackUiStatus {
       LanguagePackUiStatus.Downloading(
         receivedBytes = downloadStatus.receivedBytes,
         totalBytes = downloadStatus.totalBytes,
+        progressPercent = downloadStatus.progressPercent,
       )
     ModelDownloadStatusType.FAILED ->
     when (downloadStatus.failureReason) {

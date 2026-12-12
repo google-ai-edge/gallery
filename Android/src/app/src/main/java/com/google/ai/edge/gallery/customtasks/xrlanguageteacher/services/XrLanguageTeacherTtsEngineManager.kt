@@ -51,12 +51,24 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
+ * Returns whether the concrete installed offline locale set is already known for TTS [modelId] (so
+ * an empty list means 0 installed voices rather than unrestricted support).
+ */
+internal fun XrLanguageTeacherViewModel.isSupportedLocaleSetKnownForTtsModel(
+  modelId: String
+): Boolean {
+  if (!TtsModelIdentifier.isSystemEngine(modelId)) return false
+  val service = ttsServiceProvider.serviceOrNull(forModelId = modelId)
+  return service?.hasResolvedOfflineCapabilities() == true
+}
+
+/**
  * Returns the BCP-47 tags of the languages the TTS model [modelId] speaks, or an empty list when it
- * doesn't restrict its languages or they aren't known yet.
+ * doesn't restrict its languages, they aren't known yet, or built-in Android TTS has 0 installed
+ * offline voices (see [isSupportedLocaleSetKnownForTtsModel]).
  *
- * Allowlist models report the languages of their allowlist entry. Other engines, such as the system
- * engine (which lists the voices installed on the device once it has initialized), and allowlist
- * models before the allowlist registers them, report what the engine lists.
+ * Allowlist models report the languages of their allowlist entry. Built-in Android TTS reports
+ * strictly installed offline voices (excluding network-only `availableLanguages`).
  */
 internal fun XrLanguageTeacherViewModel.getSupportedLocaleTagsForTtsModel(
   modelId: String
@@ -64,12 +76,11 @@ internal fun XrLanguageTeacherViewModel.getSupportedLocaleTagsForTtsModel(
   speechSelectionUseCase.ttsModelFor(modelId)?.let { model ->
     return speechSelectionUseCase.supportedLanguageCodes(model)
   }
-  return ttsServiceProvider
-    .serviceOrNull(forModelId = modelId)
-    ?.availableModels
-    ?.find { it.modelId == modelId }
-    ?.supportedLanguages
-    .orEmpty()
+  val service = ttsServiceProvider.serviceOrNull(forModelId = modelId)
+  if (TtsModelIdentifier.isSystemEngine(modelId)) {
+    return service?.installedOfflineLanguageTags().orEmpty()
+  }
+  return service?.availableModels?.find { it.modelId == modelId }?.supportedLanguages.orEmpty()
 }
 
 /** The HUD [SpeechEngine] for the TTS engine [modelId], or `null` if it has none. */
@@ -193,6 +204,8 @@ internal suspend fun XrLanguageTeacherViewModel.prepareSelectedTtsEngine():
     val model = if (isSystemEngine) null else speechSelectionUseCase.ttsModelFor(modelId)
     val modelCause =
       when {
+        isSystemEngine && !service.isSystemServiceAvailable ->
+          SpeechEngineErrorCause.SPEECH_SERVICES_OUTDATED
         isSystemEngine -> null
         model != null -> speechSelectionUseCase.resolveState(model).toSpeechEngineErrorCause()
         speechSelectionUseCase.hasRegisteredModels(SpeechModality.TTS) ->
@@ -203,7 +216,17 @@ internal suspend fun XrLanguageTeacherViewModel.prepareSelectedTtsEngine():
       Log.w(TAG, "The TTS engine '$modelId' can't start: $modelCause")
       return modelCause
     }
-    val supportedTags = getSupportedLocaleTagsForTtsModel(modelId)
+    val supportedTags =
+      if (isSystemEngine) {
+        withContext(ioDispatcher) { service.queryInstalledOfflineLanguageTags() }
+      } else {
+        getSupportedLocaleTagsForTtsModel(modelId)
+      }
+    val systemOfflineLanguagesKnown = isSystemEngine && service.hasResolvedOfflineCapabilities()
+    if (systemOfflineLanguagesKnown && supportedTags.isEmpty()) {
+      Log.w(TAG, "The TTS engine '$modelId' has no installed offline voices")
+      return SpeechEngineErrorCause.LANGUAGE_NOT_INSTALLED
+    }
     val resolvedHostTag = resolveEngineLocaleTagForLanguage(hostLang, supportedTags)
     val resolvedTargetTag = resolveEngineLocaleTagForLanguage(targetLang, supportedTags)
     if (resolvedHostTag == null || resolvedTargetTag == null) {

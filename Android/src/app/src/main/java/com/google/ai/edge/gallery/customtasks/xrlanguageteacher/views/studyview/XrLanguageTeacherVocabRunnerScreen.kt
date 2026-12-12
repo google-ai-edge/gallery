@@ -126,6 +126,7 @@ fun VocabRunnerScreen(
   viewModel: XrLanguageTeacherVocabRunnerViewModel,
   onExit: () -> Unit,
   modifier: Modifier = Modifier,
+  onOpenAsrSettings: (() -> Unit)? = null,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val arenaState = viewModel.arenaState.collectAsStateWithLifecycle()
@@ -147,6 +148,7 @@ fun VocabRunnerScreen(
     onToggleMute = viewModel::toggleMute,
     onPlayAgain = viewModel::playAgain,
     onExit = onExit,
+    onOpenAsrSettings = onOpenAsrSettings,
     modifier = modifier,
   )
 }
@@ -165,6 +167,7 @@ fun VocabRunnerContent(
   onExit: () -> Unit,
   modifier: Modifier = Modifier,
   onSelectChoice: (String) -> Unit = {},
+  onOpenAsrSettings: (() -> Unit)? = null,
 ) {
   if (uiState.phase == XrLanguageTeacherVocabRunnerPhase.FINISHED) {
     val headlineRes =
@@ -286,6 +289,9 @@ fun VocabRunnerContent(
             stringResource(R.string.xrteacher_vocab_runner_mic_permission_needed),
           celebrationText = celebrationText,
           heardWords = heardWords,
+          learnLanguage = uiState.learnLanguage,
+          isSystemAsrSelected = uiState.isSystemAsrSelected,
+          onOpenAsrSettings = onOpenAsrSettings,
         )
       }
     }

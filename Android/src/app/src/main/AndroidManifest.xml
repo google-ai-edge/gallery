@@ -207,6 +207,9 @@
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
+        <intent>
+            <action android:name="android.speech.tts.engine.INSTALL_TTS_DATA" />
+        </intent>
         <package android:name="com.google.android.tts" />
         <package android:name="com.google.android.glasses.core" />
     </queries>

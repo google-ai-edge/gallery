@@ -95,6 +95,8 @@ import com.google.ai.edge.gallery.services.asr.AsrEngineType
 import com.google.ai.edge.gallery.services.asr.AsrServiceProvider
 import com.google.ai.edge.gallery.services.asr.AsrSettingsRepository
 import com.google.ai.edge.gallery.services.asr.SystemSpeechAsrService
+import com.google.ai.edge.gallery.services.asr.SystemSpeechLanguageSupport
+import com.google.ai.edge.gallery.services.tts.SystemTtsOfflineLocales
 import com.google.ai.edge.gallery.services.tts.TtsSettingsRepository
 import com.google.ai.edge.gallery.services.tts.TtsSettingsUiState
 import com.google.ai.edge.gallery.ui.common.isMemoryLow
@@ -108,6 +110,7 @@ import java.util.Locale
 import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import kotlin.collections.sortedWith
 import kotlin.time.Duration.Companion.seconds
@@ -1977,6 +1980,29 @@ constructor(
 
   /** Whether partial recognition hypotheses are emitted during live dictation. */
   val showInterimResults: StateFlow<Boolean> = asrSettingsRepository.showInterimResults
+
+  internal val _systemAsrLanguageSupport = MutableStateFlow<SystemSpeechLanguageSupport?>(null)
+  /** Latest API 33+ on-device language pack snapshot for Android Speech Recognition. */
+  val systemAsrLanguageSupport: StateFlow<SystemSpeechLanguageSupport?> =
+    _systemAsrLanguageSupport.asStateFlow()
+
+  internal val _systemAsrLanguagePackStatus =
+    MutableStateFlow<Map<String, ModelDownloadStatus>>(emptyMap())
+  /** Per-language download status for built-in Android Speech Recognition on API 33+. */
+  val systemAsrLanguagePackStatus: StateFlow<Map<String, ModelDownloadStatus>> =
+    _systemAsrLanguagePackStatus.asStateFlow()
+
+  internal val systemAsrLanguageDownloadJobs = ConcurrentHashMap<String, Job>()
+  internal val systemSpeechRefreshJob = AtomicReference<Job?>(null)
+
+  internal val _systemTtsInstalledOfflineLocales = MutableStateFlow<SystemTtsOfflineLocales?>(null)
+  /** Strictly installed offline BCP-47 locales for built-in Android TTS, or `null` if unknown. */
+  val systemTtsInstalledOfflineLocales: StateFlow<SystemTtsOfflineLocales?> =
+    _systemTtsInstalledOfflineLocales.asStateFlow()
+
+  internal val _isSystemTtsAvailable = MutableStateFlow(true)
+  /** Whether Speech Services by Google (`com.google.android.tts`) is available for Android TTS. */
+  val isSystemTtsAvailable: StateFlow<Boolean> = _isSystemTtsAvailable.asStateFlow()
 
   fun addImportedLlmModel(info: ImportedModel, origin: ImportOrigin? = null) {
     Log.d(TAG, "adding imported llm model: $info")

@@ -37,21 +37,26 @@ const val XLT_ASR_MODEL_SECTION_ID = "asr"
 const val XLT_TTS_MODEL_SECTION_ID = "tts"
 
 /**
- * Whether [model] is a speech recognition model XR Language Teacher can use. The System speech
- * recognizer and single-language models are never offered.
+ * Whether [model] is a speech recognition model XR Language Teacher can use. Built-in Android
+ * Speech Recognition is offered alongside multilingual supplementary models; single-language models
+ * are never offered.
  */
 internal fun isXrLanguageTeacherAsrModel(model: Model): Boolean {
-  if (model.modelType != ModelType.ASR || AsrModelIdentifier.isSystemEngine(model.modelId)) {
+  if (model.modelType != ModelType.ASR) {
     return false
+  }
+  if (AsrModelIdentifier.isSystemEngine(model.modelId)) {
+    return true
   }
   val languages = AsrModelRegistry.supportedLanguages(model)
   return languages.isEmpty() || languages.size > 1
 }
 
 /**
- * Whether [model] is a text-to-speech model XR Language Teacher can use. The Android System voice
- * is never offered, and a TTS model must support more than one language so that there is at least
- * one native language and one target language to learn.
+ * Whether [model] is a text-to-speech model XR Language Teacher can use. Built-in Android System
+ * TTS is offered alongside multilingual supplementary models so the user can choose on-device OS
+ * voices when at least two XR Language Teacher languages are installed; single-language models are
+ * never offered.
  */
 internal fun isXrLanguageTeacherTtsModel(model: Model): Boolean {
   if (model.modelType != ModelType.TTS) {
@@ -59,7 +64,7 @@ internal fun isXrLanguageTeacherTtsModel(model: Model): Boolean {
   }
   val engineId = model.ttsProfile?.engineModelId?.ifEmpty { null } ?: model.name
   if (TtsModelIdentifier.isSystemEngine(engineId)) {
-    return false
+    return true
   }
   val languages = model.ttsProfile?.languages.orEmpty()
   return languages.isEmpty() || languages.size > 1
@@ -107,9 +112,20 @@ val XR_LANGUAGE_TEACHER_MODEL_SELECTION_CONFIG =
           modelFilter = ::isXrLanguageTeacherTtsModel,
         ),
       ),
-    hideSystemSpeechDefaults = true,
+    hideSystemSpeechDefaults = false,
     speechLanguageOverlap = ::xrLanguageTeacherSpeechLanguageOverlap,
+    minSystemSpeechLanguages = 2,
+    installedTaskLanguageCount = ::xrLanguageTeacherInstalledLanguageCount,
   )
+
+/**
+ * Counts how many distinct XR Language Teacher languages are represented by [localeTags].
+ *
+ * Regional variants of the same language (e.g. `en-US` and `en-GB`) count once so a built-in OS
+ * speech engine with only English variants cannot pass the 2-language gate.
+ */
+internal fun xrLanguageTeacherInstalledLanguageCount(localeTags: Collection<String>): Int =
+  mapEngineLocalesToLanguages(localeTags).size
 
 /**
  * Which of the teacher's languages work as the native language with the speech recognition and

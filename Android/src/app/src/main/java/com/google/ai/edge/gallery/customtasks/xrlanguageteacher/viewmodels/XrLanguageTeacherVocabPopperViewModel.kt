@@ -76,6 +76,10 @@ data class XrLanguageTeacherVocabPopperUiState(
   val celebrationPoints: Int? = null,
   /** Streak multiplier applied to [celebrationPoints] when [celebrationWord] is active. */
   val celebrationMultiplier: Int = 1,
+  /** Language being practiced in this round, used for upfront speech readiness messaging. */
+  val learnLanguage: Language = Language.LANGUAGE_UNSPECIFIED,
+  /** Whether built-in Android Speech Recognition is currently selected as the ASR engine. */
+  val isSystemAsrSelected: Boolean = false,
 )
 
 /** The arena state of a `Vocab Popper` round, published once per frame and read while drawing. */
@@ -173,7 +177,12 @@ class XrLanguageTeacherVocabPopperViewModel(
     _uiState.value =
       chromeStateFor(
           newEngine.state,
-          base = XrLanguageTeacherVocabPopperUiState(micState = initialMicState),
+          base =
+            XrLanguageTeacherVocabPopperUiState(
+              micState = initialMicState,
+              learnLanguage = learnLanguage,
+              isSystemAsrSelected = dependencies.isSystemAsrSelected(),
+            ),
         )
         .copy(isMuted = soundEffects.isMuted)
     _arenaState.update {
