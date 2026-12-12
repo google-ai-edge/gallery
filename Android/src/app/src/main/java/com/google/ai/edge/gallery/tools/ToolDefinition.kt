@@ -56,12 +56,25 @@ data class ToolExecutionContext(
     isBuiltIn: Boolean,
     scriptName: String,
     data: String,
+    requireSecret: Boolean = false,
   ): Boolean =
     sensitiveDataGuard.requestSkillRun(
       skillName = skillName,
       isBuiltIn = isBuiltIn,
       scriptName = scriptName,
       data = data,
+      actionChannel = actionChannel,
+      requireSecret = requireSecret,
+    )
+
+  /**
+   * Returns whether a side-effecting action [actionName] may execute with [parameters], asking the
+   * user on [actionChannel] per call. See [SensitiveDataGuard.requestActionExecution].
+   */
+  suspend fun requestActionExecution(actionName: String, parameters: String): Boolean =
+    sensitiveDataGuard.requestActionExecution(
+      actionName = actionName,
+      parameters = parameters,
       actionChannel = actionChannel,
     )
 

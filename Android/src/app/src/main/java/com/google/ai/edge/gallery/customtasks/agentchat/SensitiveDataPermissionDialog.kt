@@ -48,6 +48,7 @@ private data class SensitiveDataPromptText(
   val title: String,
   val message: String,
   val details: List<PromptDetail>,
+  val allowForConversation: Boolean = true,
 )
 
 /**
@@ -83,11 +84,13 @@ fun SensitiveDataPermissionDialog(
         ) {
           Text(stringResource(R.string.sensitive_data_allow_once))
         }
-        OutlinedButton(
-          onClick = { onResult(SensitiveDataDecision.ALLOW_FOR_CONVERSATION) },
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Text(stringResource(R.string.sensitive_data_allow_for_chat))
+        if (text.allowForConversation) {
+          OutlinedButton(
+            onClick = { onResult(SensitiveDataDecision.ALLOW_FOR_CONVERSATION) },
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(stringResource(R.string.sensitive_data_allow_for_chat))
+          }
         }
         OutlinedButton(
           onClick = { onResult(SensitiveDataDecision.DENY) },
@@ -151,6 +154,35 @@ private fun sensitiveDataPromptText(request: SensitiveDataRequest): SensitiveDat
               value = request.data,
             ),
           ),
+      )
+    is SensitiveDataRequest.RunSkill ->
+      SensitiveDataPromptText(
+        title = stringResource(R.string.sensitive_data_run_skill_title),
+        message = stringResource(R.string.sensitive_data_run_skill_message, request.skillName),
+        details =
+          listOf(
+            PromptDetail(
+              label = stringResource(R.string.sensitive_data_skill_script_label),
+              value = request.scriptName,
+            ),
+            PromptDetail(
+              label = stringResource(R.string.sensitive_data_skill_data_label),
+              value = request.data,
+            ),
+          ),
+      )
+    is SensitiveDataRequest.RunAction ->
+      SensitiveDataPromptText(
+        title = stringResource(R.string.sensitive_data_run_action_title),
+        message = stringResource(R.string.sensitive_data_run_action_message, request.actionName),
+        details =
+          listOf(
+            PromptDetail(
+              label = stringResource(R.string.sensitive_data_action_parameters_label),
+              value = request.parameters,
+            )
+          ),
+        allowForConversation = false,
       )
   }
 
