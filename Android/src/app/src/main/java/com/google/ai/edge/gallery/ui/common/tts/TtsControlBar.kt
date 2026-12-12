@@ -87,7 +87,7 @@ private const val DISABLED_CONTENT_ALPHA = 0.38f
  * Control bar for text-to-speech playback and navigation, backed by [controller].
  *
  * "Jump to spoken" re-enables auto-scroll, which brings the sentence being spoken back into view.
- * While the saved TTS model can't be used, a notice says that the system voice reads aloud instead.
+ * While the saved TTS model can't be used, a notice indicates that the model is unavailable.
  */
 @Composable
 fun TtsControlBar(controller: TtsPlaybackController, modifier: Modifier = Modifier) {
@@ -113,11 +113,7 @@ fun TtsControlBar(controller: TtsPlaybackController, modifier: Modifier = Modifi
     onDismissClick = { controller.dismiss() },
     notice =
       selectionNotice?.let {
-        stringResource(
-          R.string.model_status_unavailable_using,
-          it.modelName,
-          stringResource(R.string.tts_android_system_builtin_name),
-        )
+        stringResource(R.string.model_status_unavailable_named, it.modelName)
       },
     modifier = modifier,
   )
@@ -129,7 +125,7 @@ fun TtsControlBar(controller: TtsPlaybackController, modifier: Modifier = Modifi
  * @param playbackSpeed the current speed multiplier, or `null` to hide the speed selector when the
  *   selected engine does not support changing speed.
  * @param notice a notice shown above the controls, for example that the saved voice can't be used
- *   and the system voice speaks instead, or `null` for none.
+ *   right now, or `null` for none.
  */
 @Composable
 fun TtsControlBar(

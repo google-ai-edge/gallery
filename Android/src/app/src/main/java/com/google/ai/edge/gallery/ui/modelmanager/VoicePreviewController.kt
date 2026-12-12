@@ -85,6 +85,10 @@ internal class VoicePreviewController(
     when {
       playPreview -> {
         val effectiveSelection = speechSelectionUseCase.effectiveTtsSelection()
+        if (effectiveSelection.notice != null) {
+          stopVoicePreview()
+          return
+        }
         val engineId =
           effectiveSelection.engineId.ifEmpty {
             ttsSettingsRepository.selectedTtsModelID.value.ifEmpty {
@@ -152,6 +156,10 @@ internal class VoicePreviewController(
    */
   fun toggleConfigVoicePreview(voiceId: String) {
     val effectiveSelection = speechSelectionUseCase.effectiveTtsSelection()
+    if (effectiveSelection.notice != null) {
+      stopVoicePreview()
+      return
+    }
     val engineId =
       effectiveSelection.engineId.ifEmpty {
         ttsSettingsRepository.selectedTtsModelID.value.ifEmpty { TtsModelIdentifier.ANDROID_NATIVE }

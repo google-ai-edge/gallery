@@ -729,11 +729,7 @@ private fun buildTtsStatusRow(
     return ConfigAudioStatusRowUiState(
       tone = ConfigAudioStatusTone.ERROR,
       text =
-        ConfigAudioText.Formatted(
-          R.string.model_status_unavailable_using,
-          ConfigAudioText.Literal(unavailableModelName),
-          ConfigAudioText.Resource(R.string.tts_android_system_builtin_name),
-        ),
+        ConfigAudioText.Formatted(R.string.model_status_unavailable_named, unavailableModelName),
     )
   }
 
@@ -769,6 +765,16 @@ private fun buildTtsStatusRow(
       return ConfigAudioStatusRowUiState(
         tone = ConfigAudioStatusTone.ERROR,
         text = ConfigAudioText.Resource(R.string.supplementary_status_needs_language),
+      )
+    is SpeechModelState.NeedsUpdate,
+    is SpeechModelState.NeedsOptIn,
+    is SpeechModelState.Unavailable,
+    is SpeechModelState.CheckFailed,
+    is SpeechModelState.EngineError,
+    is SpeechModelState.Hidden ->
+      return ConfigAudioStatusRowUiState(
+        tone = ConfigAudioStatusTone.ERROR,
+        text = ConfigAudioText.Resource(R.string.model_unavailable_status),
       )
     is SpeechModelState.Ready ->
       return ConfigAudioStatusRowUiState(
