@@ -18,7 +18,9 @@ package com.google.ai.edge.gallery.services.asr
 
 import android.content.Context
 import android.os.Environment
+import com.google.ai.edge.gallery.common.getModelStorageDir
 import com.google.ai.edge.gallery.data.Accelerator
+import com.google.ai.edge.gallery.data.IMPORTS_DIR
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.ModelType
 import com.google.ai.edge.gallery.data.RuntimeType
@@ -121,6 +123,11 @@ object AsrModelRegistry {
 
     val externalDir = context?.getExternalFilesDir(null)
     val filesDir = context?.filesDir
+    val activeStorageDir = context?.let { getModelStorageDir(it) }
+    val preferFilesDir = activeStorageDir != null && activeStorageDir == filesDir
+    val primaryAppDir = if (preferFilesDir) filesDir else externalDir
+    val secondaryAppDir =
+      (if (preferFilesDir) externalDir else filesDir)?.takeIf { it != primaryAppDir }
     // Environment.getExternalStorageDirectory is deprecated in API 29+, retained as fallback for
     // rooted test devices
     @Suppress("DEPRECATION")
@@ -130,11 +137,12 @@ object AsrModelRegistry {
         .getOrNull() ?: sdcardDir?.let { File(it, "Download") }
     val candidateDirs =
       listOfNotNull(
-        externalDir?.let { File(it, "speech_processor") },
-        externalDir,
-        externalDir?.let { File(it, "__imports") },
-        filesDir?.let { File(it, "speech_processor") },
-        filesDir,
+        primaryAppDir?.let { File(it, "speech_processor") },
+        primaryAppDir,
+        primaryAppDir?.let { File(it, IMPORTS_DIR) },
+        secondaryAppDir?.let { File(it, "speech_processor") },
+        secondaryAppDir,
+        secondaryAppDir?.let { File(it, IMPORTS_DIR) },
         downloadsDir?.let { File(it, "speech_processor") },
         downloadsDir,
         sdcardDir?.let { File(it, "speech_processor") },

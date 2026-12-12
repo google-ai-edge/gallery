@@ -28,6 +28,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.ai.edge.gallery.AppLifecycleProvider
 import com.google.ai.edge.gallery.BuildConfig
 import com.google.ai.edge.gallery.R
+import com.google.ai.edge.gallery.common.JsonObjAndTextContent
 import com.google.ai.edge.gallery.common.ProjectConfig
 import com.google.ai.edge.gallery.common.SystemPromptHelper
 import com.google.ai.edge.gallery.common.getJsonResponse
@@ -61,6 +62,7 @@ import com.google.ai.edge.gallery.data.ModelDownloadStatus
 import com.google.ai.edge.gallery.data.ModelDownloadStatusType
 import com.google.ai.edge.gallery.data.ModelDownloader
 import com.google.ai.edge.gallery.data.ModelSelectionTarget
+import com.google.ai.edge.gallery.data.ModelStorageMigrator
 import com.google.ai.edge.gallery.data.ModelUtils
 import com.google.ai.edge.gallery.data.NetworkStateProvider
 import com.google.ai.edge.gallery.data.NumberSliderConfig
@@ -124,6 +126,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import net.openid.appauth.AuthorizationException
@@ -492,9 +496,24 @@ constructor(
 
   private val modelsDir = getModelStorageDir(context)
   private val storageManager = DownloadStorageManager(context, modelsDir)
+  private val storageMigrator =
+    ModelStorageMigrator(
+      context = context,
+      ioDispatcherProvider = { allowlistLoadingDispatcher },
+      modelsDir = modelsDir,
+    )
+  private val allowlistLoadMutex = Mutex()
+  private val allowlistLoadJobLock = Any()
+  private var loadModelAllowlistJob: Job? = null
 
   /** Local test allowlist; see [MODEL_ALLOWLIST_TEST_FILE_PATH]. Overridden in tests. */
   @VisibleForTesting internal var localTestAllowlistFile = File(MODEL_ALLOWLIST_TEST_FILE_PATH)
+
+  /** Fetches the model allowlist from a URL. Overridden in tests. */
+  @VisibleForTesting
+  internal var allowlistFetcher: (String) -> JsonObjAndTextContent<ModelAllowlist>? = { url ->
+    getJsonResponse<ModelAllowlist>(url = url)
+  }
 
   /** Dispatcher that [loadModelAllowlist] runs on. Overridden in tests to load synchronously. */
   @VisibleForTesting internal var allowlistLoadingDispatcher: CoroutineDispatcher = Dispatchers.IO
@@ -2432,179 +2451,255 @@ constructor(
   }
 
   fun loadModelAllowlist() {
-    _uiState.update { it.copy(loadingModelAllowlist = true, loadingModelAllowlistError = "") }
+    synchronized(allowlistLoadJobLock) {
+      if (loadModelAllowlistJob?.isActive == true) {
+        Log.d(TAG, "loadModelAllowlist: Load already in progress; keeping active job.")
+        return
+      }
+      _uiState.update { it.copy(loadingModelAllowlist = true, loadingModelAllowlistError = "") }
 
-    viewModelScope.launch(allowlistLoadingDispatcher) {
-      try {
-        // Clear existing allowlist models.
-        _allowlistModels.clear()
-        _supplementaryModels.clear()
+      loadModelAllowlistJob =
+        viewModelScope.launch(allowlistLoadingDispatcher) {
+          allowlistLoadMutex.withLock {
+            coroutineContext.ensureActive()
+            try {
+              // Clear existing allowlist models.
+              _allowlistModels.clear()
+              _supplementaryModels.clear()
 
-        // Load model allowlist json.
-        // Try to read the local test allowlist first.
-        Log.d(TAG, "Loading test model allowlist from ${localTestAllowlistFile.absolutePath}.")
-        var modelAllowlist = readModelAllowlistFromDisk(file = localTestAllowlistFile)
-        val loadedFromTestAllowlist = modelAllowlist != null
-        if (loadedFromTestAllowlist) {
-          Log.w(TAG, "Using local test model allowlist: ${localTestAllowlistFile.absolutePath}")
-        }
+              // Migrate cached model allowlist from legacy external storage before loading, so
+              // offline
+              // startup after a storage-directory switch (e.g. Pixel 10/11 CP4A builds) still finds
+              // it.
+              storageMigrator.migrateAllowlistFile(MODEL_ALLOWLIST_FILENAME)
 
-        if (modelAllowlist == null) {
-          // Load from github.
-          var version = BuildConfig.VERSION_NAME.replace(".", "_")
-          val url = getAllowlistUrl(version)
-          Log.d(TAG, "Loading model allowlist from internet. Url: $url")
-          val data = getJsonResponse<ModelAllowlist>(url = url)
-          modelAllowlist = data?.jsonObj
-
-          if (modelAllowlist == null) {
-            Log.w(TAG, "Failed to load model allowlist from internet. Trying to load it from disk")
-            modelAllowlist = readModelAllowlistFromDisk()
-          } else {
-            Log.d(TAG, "Done: loading model allowlist from internet")
-            saveModelAllowlistToDisk(modelAllowlistContent = data?.textContent ?: "{}")
-          }
-        }
-
-        if (modelAllowlist == null) {
-          _uiState.update { it.copy(loadingModelAllowlistError = "Failed to load model list") }
-          return@launch
-        }
-
-        Log.d(TAG, "Allowlist: $modelAllowlist")
-
-        val deviceRequirements = DeviceRequirementRegistry.from(modelAllowlist)
-        val device = deviceProvider()
-
-        // Convert models in the allowlist.
-        Log.d(
-          TAG,
-          "loadModelAllowlist: Converting models. Total models: ${modelAllowlist.models.size}",
-        )
-        val curTasks = getActiveCustomTasks().map { it.task }
-        val nameToModel = mutableMapOf<String, Model>()
-        val effectiveSoc = resolveEffectiveSoc(context = context, fallbackSoc = SOC)
-        for (allowedModel in modelAllowlist.models) {
-          if (allowedModel.disabled == true) {
-            continue
-          }
-
-          // Hide models whose device-requirement set doesn't include this device.
-          val requiredSet = allowedModel.requiredDeviceRequirementSet
-          if (requiredSet != null && !deviceRequirements.isSatisfied(requiredSet, device)) {
-            Log.d(
-              TAG,
-              "Ignoring model '${allowedModel.name}' because device '${device.model}' (SOC" +
-                " '${device.soc}') is not in device-requirement set '$requiredSet'",
-            )
-            continue
-          }
-
-          // Ignore the allowedModel if its accelerator is only npu and this device's soc is not in
-          // its socToModelFiles.
-          val accelerators = allowedModel.defaultConfig?.accelerators ?: ""
-          val acceleratorList = accelerators.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-          if (acceleratorList.size == 1 && acceleratorList[0] == "npu") {
-            val socToModelFiles = allowedModel.socToModelFiles
-            if (socToModelFiles != null && effectiveSoc !in socToModelFiles) {
+              // Load model allowlist json.
+              // Try to read the local test allowlist first.
               Log.d(
                 TAG,
-                "Ignoring model '${allowedModel.name}' because it's NPU-only and not supported on SOC: $effectiveSoc",
+                "Loading test model allowlist from ${localTestAllowlistFile.absolutePath}.",
               )
-              continue
-            }
-          }
-
-          val model = allowedModel.toModel(soc = effectiveSoc) ?: continue
-
-          if (model.isSupplementary) {
-            if (!shouldIncludeSupplementaryAllowlistModel(model)) {
-              continue
-            }
-            // Whether the device can use the model is decided by its gate in the supplementary
-            // speech model repository, which hides it or shows why it can't be used.
-            _allowlistModels.add(model)
-            _supplementaryModels.add(model)
-            // Supplementary models are not bound to tasks, so skip the task registration below.
-            continue
-          }
-
-          _allowlistModels.add(model)
-          nameToModel.put(model.name, model)
-          for (taskType in allowedModel.taskTypes.orEmpty()) {
-            if (taskType == BuiltInTaskId.LLM_TEST) continue
-            val isAiCoreAgentSkillsEnabled =
-                false
-            if (
-              taskType == BuiltInTaskId.LLM_AGENT_CHAT &&
-                model.isAiCore &&
-                !isAiCoreAgentSkillsEnabled
-            ) {
-              continue
-            }
-            val task = curTasks.find { it.id == taskType }
-            task?.models?.add(model)
-
-            if (task?.id == BuiltInTaskId.LLM_TINY_GARDEN) {
-              val newConfigs = model.configs.toMutableList()
-              newConfigs.add(RESET_CONVERSATION_TURN_COUNT_CONFIG)
-              model.configs = newConfigs
-            }
-          }
-        }
-        registerAllowlistSpeechModels(_supplementaryModels)
-
-        // Find models from allowlist if a task's `modelNames` field is not empty.
-        Log.d(TAG, "loadModelAllowlist: Processing task modelNames")
-        for (task in curTasks) {
-          if (task.modelNames.isNotEmpty()) {
-            for (modelName in task.modelNames) {
-              val model = nameToModel[modelName]
-              if (model == null) {
-                Log.w(TAG, "Model '$modelName' in task '${task.label}' not found in allowlist.")
-                continue
+              var modelAllowlist = readModelAllowlistFromDisk(file = localTestAllowlistFile)
+              val loadedFromTestAllowlist = modelAllowlist != null
+              if (loadedFromTestAllowlist) {
+                Log.w(
+                  TAG,
+                  "Using local test model allowlist: ${localTestAllowlistFile.absolutePath}",
+                )
               }
-              Log.d(TAG, "Adding model '$modelName' to task '${task.label}' from modelNames.")
-              if (model !in task.models) {
-                task.models.add(model)
+
+              if (modelAllowlist == null) {
+                // Load from github.
+                var version = BuildConfig.VERSION_NAME.replace(".", "_")
+                val url = getAllowlistUrl(version)
+                Log.d(TAG, "Loading model allowlist from internet. Url: $url")
+                val data = allowlistFetcher(url)
+                modelAllowlist = data?.jsonObj
+
+                if (modelAllowlist == null) {
+                  Log.w(
+                    TAG,
+                    "Failed to load model allowlist from internet. Trying to load it from disk",
+                  )
+                  modelAllowlist = readModelAllowlistFromDisk()
+                } else {
+                  Log.d(TAG, "Done: loading model allowlist from internet")
+                  saveModelAllowlistToDisk(modelAllowlistContent = data?.textContent ?: "{}")
+                }
               }
+
+              if (modelAllowlist == null) {
+                val activeDownloadModelNames = getActiveDownloadModelNamesForMigration()
+                storageMigrator.migrateModelDirectories(
+                  ModelStorageMigrator.collectManagedModelDirNames(
+                    models = getActiveCustomTasks().flatMap { it.task.models },
+                    activeDownloadModelNames = activeDownloadModelNames,
+                  )
+                )
+                _uiState.update {
+                  it.copy(loadingModelAllowlistError = "Failed to load model list")
+                }
+                return@launch
+              }
+
+              Log.d(TAG, "Allowlist: $modelAllowlist")
+
+              val deviceRequirements = DeviceRequirementRegistry.from(modelAllowlist)
+              val device = deviceProvider()
+
+              // Convert models in the allowlist.
+              Log.d(
+                TAG,
+                "loadModelAllowlist: Converting models. Total models: ${modelAllowlist.models.size}",
+              )
+              val curTasks = getActiveCustomTasks().map { it.task }
+              val nameToModel = mutableMapOf<String, Model>()
+              val effectiveSoc = resolveEffectiveSoc(context = context, fallbackSoc = SOC)
+              val convertedModels = mutableListOf<Model>()
+              val convertedSupplementaryModels = mutableListOf<Model>()
+              val taskTypesByModel = linkedMapOf<Model, List<String>>()
+              for (allowedModel in modelAllowlist.models) {
+                if (allowedModel.disabled == true) {
+                  continue
+                }
+
+                // Hide models whose device-requirement set doesn't include this device.
+                val requiredSet = allowedModel.requiredDeviceRequirementSet
+                if (requiredSet != null && !deviceRequirements.isSatisfied(requiredSet, device)) {
+                  Log.d(
+                    TAG,
+                    "Ignoring model '${allowedModel.name}' because device '${device.model}' (SOC" +
+                      " '${device.soc}') is not in device-requirement set '$requiredSet'",
+                  )
+                  continue
+                }
+
+                // Ignore the allowedModel if its accelerator is only npu and this device's soc is
+                // not
+                // in
+                // its socToModelFiles.
+                val accelerators = allowedModel.defaultConfig?.accelerators ?: ""
+                val acceleratorList =
+                  accelerators.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                if (acceleratorList.size == 1 && acceleratorList[0] == "npu") {
+                  val socToModelFiles = allowedModel.socToModelFiles
+                  if (socToModelFiles != null && effectiveSoc !in socToModelFiles) {
+                    Log.d(
+                      TAG,
+                      "Ignoring model '${allowedModel.name}' because it's NPU-only and not supported on SOC: $effectiveSoc",
+                    )
+                    continue
+                  }
+                }
+
+                val model = allowedModel.toModel(soc = effectiveSoc) ?: continue
+
+                if (model.isSupplementary) {
+                  if (!shouldIncludeSupplementaryAllowlistModel(model)) {
+                    continue
+                  }
+                  // Whether the device can use the model is decided by its gate in the
+                  // supplementary
+                  // speech model repository, which hides it or shows why it can't be used.
+                  convertedModels.add(model)
+                  convertedSupplementaryModels.add(model)
+                  // Supplementary models are not bound to tasks, so skip the task registration
+                  // below.
+                  continue
+                }
+
+                convertedModels.add(model)
+                taskTypesByModel[model] = allowedModel.taskTypes.orEmpty()
+              }
+
+              // Migrate previously downloaded and imported models from legacy external storage into
+              // modelsDir BEFORE mutating shared task lists, registering speech models, or
+              // computing
+              // download statuses so cancellation mid-migration cannot leave duplicate task models.
+              // Skip directories with active WorkManager downloads so migration cannot race with a
+              // running DownloadWorker's .gallerytmp file.
+              val activeDownloadModelNames = getActiveDownloadModelNamesForMigration()
+              storageMigrator.migrateModelDirectories(
+                ModelStorageMigrator.collectManagedModelDirNames(
+                  models = convertedModels + curTasks.flatMap { it.models },
+                  activeDownloadModelNames = activeDownloadModelNames,
+                )
+              )
+
+              _allowlistModels.addAll(convertedModels)
+              _supplementaryModels.addAll(convertedSupplementaryModels)
+              for ((model, taskTypes) in taskTypesByModel) {
+                nameToModel.put(model.name, model)
+                for (taskType in taskTypes) {
+                  if (taskType == BuiltInTaskId.LLM_TEST) continue
+                  val isAiCoreAgentSkillsEnabled =
+                      false
+                  if (
+                    taskType == BuiltInTaskId.LLM_AGENT_CHAT &&
+                      model.isAiCore &&
+                      !isAiCoreAgentSkillsEnabled
+                  ) {
+                    continue
+                  }
+                  val task = curTasks.find { it.id == taskType }
+                  if (task != null && task.models.none { it.name == model.name }) {
+                    task.models.add(model)
+                  }
+
+                  if (task?.id == BuiltInTaskId.LLM_TINY_GARDEN) {
+                    val newConfigs = model.configs.toMutableList()
+                    newConfigs.add(RESET_CONVERSATION_TURN_COUNT_CONFIG)
+                    model.configs = newConfigs
+                  }
+                }
+              }
+              registerAllowlistSpeechModels(_supplementaryModels)
+
+              // Find models from allowlist if a task's `modelNames` field is not empty.
+              Log.d(TAG, "loadModelAllowlist: Processing task modelNames")
+              for (task in curTasks) {
+                if (task.modelNames.isNotEmpty()) {
+                  for (modelName in task.modelNames) {
+                    val model = nameToModel[modelName]
+                    if (model == null) {
+                      Log.w(
+                        TAG,
+                        "Model '$modelName' in task '${task.label}' not found in allowlist.",
+                      )
+                      continue
+                    }
+                    Log.d(TAG, "Adding model '$modelName' to task '${task.label}' from modelNames.")
+                    if (model !in task.models) {
+                      task.models.add(model)
+                    }
+                  }
+                }
+              }
+
+              // Process all tasks.
+              Log.d(TAG, "loadModelAllowlist: Processing tasks")
+              processTasks()
+
+              val savedLastMainModels = readSavedLastMainModels()
+
+              // Update UI state.
+              Log.d(TAG, "loadModelAllowlist: Updating UI state")
+              _uiState.update {
+                createUiState(
+                    savedLastMainModels = savedLastMainModels,
+                  )
+                  .copy(
+                    loadingModelAllowlist = false,
+                    tasks = curTasks,
+                    tasksByCategory = groupTasksByCategory(),
+                    showLocalTestAllowlistDialog = loadedFromTestAllowlist,
+                  )
+              }
+
+              // Process pending downloads.
+              Log.d(TAG, "loadModelAllowlist: Processing pending downloads")
+              processPendingDownloads()
+
+              // Start auto-downloads for models configured with autoDownloadsOnStartup.
+              Log.d(TAG, "loadModelAllowlist: Starting auto-download models")
+              startAutoDownloadModels()
+              refreshSupplementaryStatuses()
+              Log.d(TAG, "loadModelAllowlist: Done")
+            } catch (e: CancellationException) {
+              throw e
+            } catch (e: Exception) {
+              Log.e(TAG, "Failed to load model allowlist", e)
             }
           }
         }
-
-        // Process all tasks.
-        Log.d(TAG, "loadModelAllowlist: Processing tasks")
-        processTasks()
-
-        val savedLastMainModels = readSavedLastMainModels()
-
-        // Update UI state.
-        Log.d(TAG, "loadModelAllowlist: Updating UI state")
-        _uiState.update {
-          createUiState(
-              savedLastMainModels = savedLastMainModels,
-            )
-            .copy(
-              loadingModelAllowlist = false,
-              tasks = curTasks,
-              tasksByCategory = groupTasksByCategory(),
-              showLocalTestAllowlistDialog = loadedFromTestAllowlist,
-            )
-        }
-
-        // Process pending downloads.
-        Log.d(TAG, "loadModelAllowlist: Processing pending downloads")
-        processPendingDownloads()
-
-        // Start auto-downloads for models configured with autoDownloadsOnStartup.
-        Log.d(TAG, "loadModelAllowlist: Starting auto-download models")
-        startAutoDownloadModels()
-        refreshSupplementaryStatuses()
-        Log.d(TAG, "loadModelAllowlist: Done")
-      } catch (e: Exception) {
-        Log.e(TAG, "Failed to load model allowlist", e)
-      }
     }
+  }
+
+  private fun getActiveDownloadModelNamesForMigration(): Set<String> {
+    if (!storageMigrator.needsMigration()) {
+      return emptySet()
+    }
+    return downloadRepository.getActivePendingDownloadsBlocking().map { it.modelName }.toSet()
   }
 
   fun clearLoadModelAllowlistError() {

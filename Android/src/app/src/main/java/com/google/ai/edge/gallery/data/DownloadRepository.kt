@@ -80,6 +80,12 @@ interface DownloadRepository {
   fun getPendingDownloads(onResult: (List<PendingDownload>) -> Unit)
 
   /**
+   * Synchronously returns the downloads that WorkManager currently has queued or running, or an
+   * empty list if WorkManager can't be queried. Call off the main thread.
+   */
+  fun getActivePendingDownloadsBlocking(): List<PendingDownload> = emptyList()
+
+  /**
    * Reports the progress of [pendingDownload] to [onStatusUpdated] without restarting it. Call on
    * the main thread.
    *
@@ -476,6 +482,27 @@ class DefaultDownloadRepository(
     }
     workManager.cancelAllWorkByTag(modelNameTag(workName))
   }
+
+  override fun getActivePendingDownloadsBlocking(): List<PendingDownload> =
+    try {
+      workManager
+        .getWorkInfos(
+          WorkQuery.fromStates(
+            WorkInfo.State.ENQUEUED,
+            WorkInfo.State.RUNNING,
+            WorkInfo.State.BLOCKED,
+          )
+        )
+        .get()
+        .mapNotNull { PendingDownload.fromTags(it.id, it.tags) }
+    } catch (e: InterruptedException) {
+      Thread.currentThread().interrupt()
+      Log.e(TAG, "Interrupted while querying active pending downloads", e)
+      emptyList()
+    } catch (e: Exception) {
+      Log.e(TAG, "Failed to query active pending downloads", e)
+      emptyList()
+    }
 
   override fun getPendingDownloads(onResult: (List<PendingDownload>) -> Unit) {
     val future =
