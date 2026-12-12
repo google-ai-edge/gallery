@@ -35,6 +35,7 @@ import com.google.ai.edge.gallery.data.supplementary.SupplementarySpeechModelRep
 import com.google.ai.edge.gallery.services.asr.AsrDefaults
 import com.google.ai.edge.gallery.services.asr.AsrEngineType
 import com.google.ai.edge.gallery.services.asr.AsrModelRegistry
+import com.google.ai.edge.gallery.services.asr.AsrServiceError
 import com.google.ai.edge.gallery.services.asr.AsrServiceProvider
 import com.google.ai.edge.gallery.services.asr.AsrServiceStatus
 import com.google.ai.edge.gallery.services.asr.AsrSettingsRepository
@@ -274,19 +275,29 @@ fun ModelManagerViewModel.setShowInterimResults(show: Boolean) {
   asrSettingsRepository.setShowInterimResults(show)
 }
 
+private val UNAVAILABLE_ASR_STATUS: StateFlow<AsrServiceStatus> =
+  MutableStateFlow(AsrServiceStatus.Unavailable)
+
 /** Re-checks which [AsrEngineType] backends can be selected now ([supportedAsrEngines]). */
 fun ModelManagerViewModel.checkAsrEngineSupport() {
   viewModelScope.launch(ioDispatcher) {
     _supportedAsrEngines.value = speechSelectionUseCase.selectableAsrEngineTypes()
     // Refreshes activeAsrEngineType.
-    val unused = asrServiceProvider.resolveActiveService()
+    try {
+      val unused = asrServiceProvider.resolveActiveService()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: AsrServiceError) {
+      Log.w(TAG, "Selected ASR engine is unavailable", e)
+    }
   }
 }
 
 /** Returns the reactive [AsrServiceStatus] flow for [engineType]. */
 fun ModelManagerViewModel.getAsrServiceStatus(
   engineType: AsrEngineType
-): StateFlow<AsrServiceStatus> = asrServiceProvider.service(engineType).status
+): StateFlow<AsrServiceStatus> =
+  asrServiceProvider.serviceOrNull(engineType)?.status ?: UNAVAILABLE_ASR_STATUS
 
 /**
  * Returns the download status of the ASR supplementary model served by [engineType], or `null` if

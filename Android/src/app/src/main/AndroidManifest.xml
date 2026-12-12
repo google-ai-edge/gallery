@@ -199,8 +199,11 @@
         <uses-native-library android:name="libedgetpu_client.google.so" android:required="false"/>
     </application>
 
-    <!-- Text-to-speech engines and the XR glasses service used by speech and XR Language Teacher. -->
+    <!-- Speech recognition and text-to-speech engines and the XR glasses service used by speech and XR Language Teacher. -->
     <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>

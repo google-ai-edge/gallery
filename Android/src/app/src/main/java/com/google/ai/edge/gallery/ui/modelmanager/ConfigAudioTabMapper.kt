@@ -189,7 +189,6 @@ private fun buildConfigAsrSection(
     buildAsrStatusRow(
       isSystemDefaultAsr = isSystemDefaultAsr,
       hideSystemSpeechDefaults = hideSystemSpeechDefaults,
-      selectedModelLabel = selectedModelLabel,
       selectedAsrEngineType = selectedAsrEngineType,
       selectedAsrServiceStatus = selectedAsrServiceStatus,
       selectedModelState = selectedModelState,
@@ -322,7 +321,6 @@ private fun buildAsrModelDropdownItems(
 private fun buildAsrStatusRow(
   isSystemDefaultAsr: Boolean,
   hideSystemSpeechDefaults: Boolean,
-  selectedModelLabel: ConfigAudioText,
   selectedAsrEngineType: AsrEngineType,
   selectedAsrServiceStatus: AsrServiceStatus,
   selectedModelState: SpeechModelState?,
@@ -334,6 +332,16 @@ private fun buildAsrStatusRow(
   if (isSystemDefaultAsr) {
     if (hideSystemSpeechDefaults) {
       return null
+    }
+    if (
+      selectedAsrServiceStatus is AsrServiceStatus.Failed ||
+        selectedAsrServiceStatus is AsrServiceStatus.Unavailable ||
+        selectedAsrEngineType !in supportedAsrEngines
+    ) {
+      return ConfigAudioStatusRowUiState(
+        tone = ConfigAudioStatusTone.ERROR,
+        text = ConfigAudioText.Resource(R.string.model_unavailable_status),
+      )
     }
     return ConfigAudioStatusRowUiState(
       tone = ConfigAudioStatusTone.READY,
@@ -390,12 +398,7 @@ private fun buildAsrStatusRow(
       is SpeechModelState.Hidden ->
         return ConfigAudioStatusRowUiState(
           tone = ConfigAudioStatusTone.ERROR,
-          text =
-            ConfigAudioText.Formatted(
-              R.string.model_status_unavailable_using,
-              selectedModelLabel,
-              ConfigAudioText.Resource(R.string.asr_engine_system_default),
-            ),
+          text = ConfigAudioText.Resource(R.string.model_unavailable_status),
         )
       is SpeechModelState.Downloadable ->
         return if (asrDownloadStatus?.status == ModelDownloadStatusType.FAILED) {
@@ -427,12 +430,7 @@ private fun buildAsrStatusRow(
   ) {
     return ConfigAudioStatusRowUiState(
       tone = ConfigAudioStatusTone.ERROR,
-      text =
-        ConfigAudioText.Formatted(
-          R.string.model_status_unavailable_using,
-          selectedModelLabel,
-          ConfigAudioText.Resource(R.string.asr_engine_system_default),
-        ),
+      text = ConfigAudioText.Resource(R.string.model_unavailable_status),
     )
   }
 

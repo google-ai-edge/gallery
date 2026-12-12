@@ -36,10 +36,9 @@ private const val TAG = "AGAsrServiceProvider"
 /**
  * Router for the [AsrService] engines registered with [AsrEngineKey].
  *
- * Resolves and prepares the [AsrService] for a given [AsrEngineType] or [AsrSessionSettings],
- * walking the [AsrEngineType.fallback] chain when a preferred engine is not ready. Engine types
- * without a registered engine (for example ones stripped from a build) route to the
- * [AsrEngineType.SYSTEM_DEFAULT] engine, which must always be registered.
+ * Resolves and prepares the [AsrService] for a given [AsrEngineType] or [AsrSessionSettings]
+ * without silently falling back to another engine when the requested engine is unregistered,
+ * unavailable, or fails to prepare.
  *
  * Concrete [AsrService] instances are created lazily via [Provider] on first lookup so unselected
  * engines do not eagerly initialize platform or SDK clients at startup.
@@ -72,9 +71,7 @@ constructor(
   /**
    * Engine that last served the user's selection in [AsrSettingsRepository], as resolved by
    * [resolveActiveService] or [prepareActiveService] without an explicit engine or settings, or
-   * `null` before the first resolution. Differs from [AsrSettingsRepository.selectedEngineType]
-   * when the selected engine is not registered, not ready, or failed to prepare and a fallback
-   * engine is used instead.
+   * `null` before the first resolution or after a failed resolution/preparation.
    */
   val activeEngineType: StateFlow<AsrEngineType?> = _activeEngineType.asStateFlow()
 
@@ -95,22 +92,7 @@ constructor(
     }
   }
 
-  /**
-   * Returns the [AsrService] registered for [forEngine], or the [AsrEngineType.SYSTEM_DEFAULT]
-   * engine if none is registered.
-   */
-  fun service(forEngine: AsrEngineType): AsrService =
-    getOrCreateEngine(forEngine)
-      ?: systemEngine.also {
-        Log.w(TAG, "No ASR engine registered for $forEngine; using ${AsrEngineType.SYSTEM_DEFAULT}")
-      }
-
-  /**
-   * Returns the [AsrService] registered for [forEngine], or `null` if none is registered.
-   *
-   * Unlike [service], this never falls back to the [AsrEngineType.SYSTEM_DEFAULT] engine, for
-   * callers that must report an unusable engine instead of silently using another one.
-   */
+  /** Returns the [AsrService] registered for [forEngine], or `null` if none is registered. */
   fun serviceOrNull(forEngine: AsrEngineType): AsrService? = getOrCreateEngine(forEngine)
 
   /**
@@ -123,9 +105,6 @@ constructor(
   /**
    * Prepares the [AsrService] registered for [engineType] with [config] and returns it, or returns
    * `null` if no engine is registered for [engineType].
-   *
-   * Unlike [prepareActiveService], this never walks the [AsrEngineType.fallback] chain or falls
-   * back to the [AsrEngineType.SYSTEM_DEFAULT] engine.
    *
    * @throws AsrServiceError if preparing the engine fails.
    */
@@ -142,56 +121,46 @@ constructor(
    * Resolves the active [AsrService] for [preferredEngine], or for the user's persisted preference
    * in [AsrSettingsRepository] when `null`.
    *
-   * The first engine in the [AsrEngineType.fallback] chain is used if the selection is explicit or
-   * the engine is ready; later engines are used only if they are ready. The last engine in the
-   * chain is used unconditionally.
+   * Never falls back silently to another engine; throws [AsrServiceError.HardwareNotSupported] if
+   * the selected engine is not registered.
    */
   suspend fun resolveActiveService(preferredEngine: AsrEngineType? = null): AsrService =
     mutex.withLock {
-      resolveActiveServiceLocked(preferredEngine).also {
-        if (preferredEngine == null) _activeEngineType.value = it.engineType
+      try {
+        resolveActiveServiceLocked(preferredEngine).also {
+          if (preferredEngine == null) _activeEngineType.value = it.engineType
+        }
+      } catch (e: AsrServiceError) {
+        if (preferredEngine == null) _activeEngineType.value = null
+        throw e
       }
     }
 
-  private suspend fun resolveActiveServiceLocked(preferredEngine: AsrEngineType?): AsrService {
-    val isExplicitSelection =
-      preferredEngine != null || asrSettingsRepository.hasUserExplicitAsrSelection()
-    var engineType: AsrEngineType =
+  private fun resolveActiveServiceLocked(preferredEngine: AsrEngineType?): AsrService {
+    val engineType: AsrEngineType =
       preferredEngine ?: asrSettingsRepository.selectedEngineType.value
-    var isFirstCandidate = true
-    while (true) {
-      val fallback = engineType.fallback ?: return service(engineType)
-      val engine = getOrCreateEngine(engineType)
-      if (engine == null) {
-        Log.w(TAG, "No ASR engine registered for $engineType; trying $fallback")
-      } else {
-        val status = engine.checkStatus()
-        if (
-          (isFirstCandidate && isExplicitSelection) ||
-            status is AsrServiceStatus.Ready ||
-            status is AsrServiceStatus.Downloaded
-        ) {
-          return engine
-        }
-        Log.i(TAG, "$engineType ASR not ready ($status), trying $fallback")
+    return getOrCreateEngine(engineType)
+      ?: throw AsrServiceError.HardwareNotSupported().also {
+        Log.w(TAG, "No ASR engine registered for $engineType")
       }
-      engineType = fallback
-      isFirstCandidate = false
-    }
   }
 
   /**
    * Resolves and prepares the active [AsrService] using [settings] (or the current settings from
    * [AsrSettingsRepository] when `null`).
    *
-   * If preparing a non-system engine throws an [AsrServiceError] and the user has not explicitly
-   * selected that engine, falls back to the [AsrEngineType.SYSTEM_DEFAULT] engine so the caller
-   * still receives a usable recognizer.
+   * Propagates any [AsrServiceError] thrown during resolution or preparation without falling back
+   * to another engine.
    */
   suspend fun prepareActiveService(settings: AsrSessionSettings? = null): AsrService =
     mutex.withLock {
-      prepareActiveServiceLocked(settings).also {
-        if (settings == null) _activeEngineType.value = it.engineType
+      try {
+        prepareActiveServiceLocked(settings).also {
+          if (settings == null) _activeEngineType.value = it.engineType
+        }
+      } catch (e: AsrServiceError) {
+        if (settings == null) _activeEngineType.value = null
+        throw e
       }
     }
 
@@ -216,28 +185,8 @@ constructor(
       settings
         ?: asrSettingsRepository.currentSessionSettings(engineTypeOverride = candidate.engineType)
     val prepConfig = effectiveSettings.preparationConfig()
-    return try {
-      candidate.prepare(prepConfig)
-      candidate
-    } catch (e: AsrServiceError) {
-      val isExplicitSelection =
-        settings != null || asrSettingsRepository.hasUserExplicitAsrSelection()
-      if (candidate === systemEngine || isExplicitSelection) {
-        throw e
-      }
-      Log.w(
-        TAG,
-        "Failed to prepare ${candidate.engineType} (${e.message}); falling back to System Speech",
-      )
-      try {
-        systemEngine.prepare(prepConfig)
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        Log.w(TAG, "Failed to prepare System Speech", e)
-      }
-      systemEngine
-    }
+    candidate.prepare(prepConfig)
+    return candidate
   }
 
   /**

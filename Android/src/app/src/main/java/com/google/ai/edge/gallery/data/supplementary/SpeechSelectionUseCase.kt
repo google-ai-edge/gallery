@@ -557,11 +557,16 @@ constructor(
     )
 
   /**
-   * The ASR engines that can be picked now: the system recognizer, each engine whose allowlist
-   * model is selectable, and the speech processor while a sideloaded model makes it usable.
+   * The ASR engines that can be picked now: the system recognizer when available, each engine whose
+   * allowlist model is selectable, and the speech processor while a sideloaded model makes it
+   * usable.
    */
   suspend fun selectableAsrEngineTypes(): Set<AsrEngineType> = buildSet {
-    add(AsrEngineType.SYSTEM_DEFAULT)
+    asrServiceProvider.serviceOrNull(AsrEngineType.SYSTEM_DEFAULT)?.let { systemService ->
+      if (isStandaloneEngineUsable(systemService)) {
+        add(AsrEngineType.SYSTEM_DEFAULT)
+      }
+    }
     for (model in repository.models.value) {
       if (model.modelType != ModelType.ASR) {
         continue
@@ -606,7 +611,7 @@ constructor(
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      Log.w(TAG, "Failed to check the speech processor", e)
+      Log.w(TAG, "Failed to check ASR engine ${service.engineType}", e)
       false
     }
   }

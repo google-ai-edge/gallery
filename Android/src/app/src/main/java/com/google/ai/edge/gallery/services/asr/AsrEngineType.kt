@@ -25,18 +25,5 @@ enum class AsrEngineType {
   /** MLKit GenAI Speech Recognition in Advanced (AICore) mode. */
   MLKIT_ADVANCED,
   /** On-device MediaPipe AudioTranscriber / LiteRT speech processor. */
-  SPEECH_PROCESSOR;
-
-  /**
-   * Engine to try when this engine is unavailable on the device, or `null` if this engine is the
-   * last resort.
-   */
-  val fallback: AsrEngineType?
-    get() =
-      when (this) {
-        SPEECH_PROCESSOR -> MLKIT_ADVANCED
-        MLKIT_ADVANCED -> MLKIT_BASIC
-        MLKIT_BASIC -> SYSTEM_DEFAULT
-        SYSTEM_DEFAULT -> null
-      }
+  SPEECH_PROCESSOR,
 }

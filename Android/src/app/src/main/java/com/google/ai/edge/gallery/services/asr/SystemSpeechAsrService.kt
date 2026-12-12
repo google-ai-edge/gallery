@@ -18,6 +18,7 @@ package com.google.ai.edge.gallery.services.asr
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -108,6 +109,10 @@ class SystemSpeechAsrService(
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val sessionMode: SystemSpeechSessionMode =
     SystemSpeechSessionMode.CONTINUOUS_SEGMENTED_MIN_LENGTH,
+  private val recognitionServiceResolver: (Context) -> ComponentName? =
+    GoogleRecognitionServiceResolver::resolve,
+  private val speechRecognizerFactory: (Context, ComponentName) -> SpeechRecognizer =
+    SpeechRecognizer::createSpeechRecognizer,
 ) : AsrService {
 
   override val engineType: AsrEngineType = AsrEngineType.SYSTEM_DEFAULT
@@ -134,6 +139,10 @@ class SystemSpeechAsrService(
   @Volatile private var isStopping: Boolean = false
   @Volatile private var isCancelled: Boolean = false
 
+  @Volatile private var _unavailabilityReason: AsrUnavailabilityReason? = null
+  override val unavailabilityReason: AsrUnavailabilityReason?
+    get() = _unavailabilityReason
+
   private val _status = MutableStateFlow<AsrServiceStatus>(AsrServiceStatus.Unknown)
   override val status: StateFlow<AsrServiceStatus> = _status.asStateFlow()
 
@@ -146,8 +155,15 @@ class SystemSpeechAsrService(
 
   override suspend fun checkStatus(): AsrServiceStatus =
     withContext(mainDispatcher) {
-      val available = SpeechRecognizer.isRecognitionAvailable(context)
-      val newStatus = if (available) AsrServiceStatus.Ready else AsrServiceStatus.Unavailable
+      val component = recognitionServiceResolver(context)
+      val newStatus =
+        if (component != null) {
+          _unavailabilityReason = null
+          AsrServiceStatus.Ready
+        } else {
+          _unavailabilityReason = AsrUnavailabilityReason.SPEECH_SERVICES_OUTDATED_OR_MISSING
+          AsrServiceStatus.Unavailable
+        }
       _status.value = newStatus
       newStatus
     }
@@ -168,6 +184,11 @@ class SystemSpeechAsrService(
       putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
       putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, options.showInterimResults)
       putExtra(RecognizerIntent.EXTRA_LANGUAGE, preparedConfig.languageCode)
+      // Pinned to Speech Services by Google (com.google.android.tts), which treats
+      // EXTRA_PREFER_OFFLINE = true as strictly on-device SODA rather than a hint. We do not use
+      // SpeechRecognizer.createOnDeviceSpeechRecognizer() because it binds to the OEM-configured
+      // default service and cannot be pinned to com.google.android.tts.
+      putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
 
       when {
         usesSegmentedSession && audioSourcePfd != null -> {
@@ -380,6 +401,15 @@ class SystemSpeechAsrService(
     }
     activeFinishSession = ::finishSession
 
+    fun failSessionSpeechServicesMissing() {
+      _unavailabilityReason = AsrUnavailabilityReason.SPEECH_SERVICES_OUTDATED_OR_MISSING
+      _currentAmplitude.value = 0f
+      closeAudioStreamImmediately()
+      _status.value = AsrServiceStatus.Unavailable
+      sessionFinished.complete(Unit)
+      close(AsrServiceError.HardwareNotSupported())
+    }
+
     val needsAudioStream =
       usesSegmentedSession &&
         (options.externalAudioSource != null ||
@@ -490,8 +520,13 @@ class SystemSpeechAsrService(
                     finishSession()
                     return@launch
                   }
+                  val retryComponent = recognitionServiceResolver(context)
+                  if (retryComponent == null) {
+                    failSessionSpeechServicesMissing()
+                    return@launch
+                  }
                   runCatching {
-                      SpeechRecognizer.createSpeechRecognizer(context).also { fresh ->
+                      speechRecognizerFactory(context, retryComponent).also { fresh ->
                         fresh.setRecognitionListener(listener)
                         sessionRecognizer = fresh
                         speechRecognizer = fresh
@@ -606,9 +641,16 @@ class SystemSpeechAsrService(
           }
 
         val recognizer =
-          (existingRecognizer ?: SpeechRecognizer.createSpeechRecognizer(context)).apply {
-            setRecognitionListener(recognitionListener)
-          }
+          (existingRecognizer
+              ?: run {
+                val component = recognitionServiceResolver(context)
+                if (component == null) {
+                  failSessionSpeechServicesMissing()
+                  return@withContext
+                }
+                speechRecognizerFactory(context, component)
+              })
+            .apply { setRecognitionListener(recognitionListener) }
         sessionRecognizer = recognizer
         speechRecognizer = recognizer
 

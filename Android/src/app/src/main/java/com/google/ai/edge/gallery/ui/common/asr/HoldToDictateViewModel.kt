@@ -22,11 +22,13 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.ai.edge.gallery.services.asr.AsrAmplitudeNormalizer
 import com.google.ai.edge.gallery.services.asr.AsrService
 import com.google.ai.edge.gallery.services.asr.AsrServiceProvider
+import com.google.ai.edge.gallery.services.asr.GoogleRecognitionServiceResolver
 import com.google.ai.edge.gallery.services.asr.runDictationSession
 import com.google.ai.edge.gallery.ui.common.tts.TtsPlaybackController
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -62,8 +64,8 @@ constructor(
     MutableStateFlow(HoldToDictateUiState())
   val uiState: StateFlow<HoldToDictateUiState> = _uiState.asStateFlow()
 
-  private val speechRecognizer: SpeechRecognizer
-  private val recognizerIntent: Intent
+  private val speechRecognizer: SpeechRecognizer?
+  @VisibleForTesting internal val recognizerIntent: Intent
   private var onRecognitionDone: ((String) -> Unit)? = null
   private var onAmplitudeChanged: ((Int) -> Unit)? = null
 
@@ -72,10 +74,16 @@ constructor(
   private var stopRequested: Boolean = false
 
   init {
-    // Initialize SpeechRecognizer
+    // Initialize SpeechRecognizer pinned to Speech Services by Google (com.google.android.tts).
+    val recognitionComponent = GoogleRecognitionServiceResolver.resolve(context)
     speechRecognizer =
-      SpeechRecognizer.createSpeechRecognizer(context).apply {
-        setRecognitionListener(this@HoldToDictateViewModel)
+      if (recognitionComponent != null) {
+        SpeechRecognizer.createSpeechRecognizer(context, recognitionComponent).apply {
+          setRecognitionListener(this@HoldToDictateViewModel)
+        }
+      } else {
+        Log.w(TAG, "Google RecognitionService unavailable; legacy SpeechRecognizer disabled")
+        null
       }
 
     // Initialize Intent (used for language/model settings)
@@ -85,6 +93,7 @@ constructor(
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
       }
 
     asrServiceProvider.preloadActiveService(viewModelScope)
@@ -98,7 +107,7 @@ constructor(
   }
 
   override fun onCleared() {
-    speechRecognizer.destroy()
+    speechRecognizer?.destroy()
   }
 
   fun startSpeechRecognition(onDone: (String) -> Unit, onAmplitudeChanged: (Int) -> Unit) {
@@ -126,7 +135,7 @@ constructor(
     asrRecordingJob?.cancel()
     asrRecordingJob = null
     activeAsrService = null
-    speechRecognizer.cancel()
+    speechRecognizer?.cancel()
     setRecognizedText(text = "")
     setRecognizing(recognizing = false)
   }

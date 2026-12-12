@@ -23,8 +23,7 @@ import dagger.MapKey
  *
  * Engines are collected into a `Map<AsrEngineType, AsrService>`, so adding an engine does not
  * change its consumers. To add an engine:
- * 1. Add a value to [AsrEngineType], including its [AsrEngineType.fallback], and fix every
- *    exhaustive `when` the compiler flags.
+ * 1. Add a value to [AsrEngineType], and fix every exhaustive `when` the compiler flags.
  * 2. Implement [AsrService].
  * 3. Contribute it from a Hilt module with `@Provides @Singleton @IntoMap @AsrEngineKey(...)`.
  */

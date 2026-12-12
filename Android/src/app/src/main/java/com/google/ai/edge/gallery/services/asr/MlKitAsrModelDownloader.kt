@@ -95,7 +95,12 @@ class MlKitAsrModelDownloader(
           status = ModelDownloadStatusType.UNAVAILABLE,
           unavailability = ModelUnavailability(reason = ModelUnavailabilityReason.UNSUPPORTED_MODEL),
         )
-    val asrService = asrServiceProvider.service(engineType)
+    val asrService =
+      asrServiceProvider.serviceOrNull(engineType)
+        ?: return ModelDownloadStatus(
+          status = ModelDownloadStatusType.UNAVAILABLE,
+          unavailability = ModelUnavailability(reason = ModelUnavailabilityReason.UNSUPPORTED_MODEL),
+        )
     return when (val asrStatus = asrService.checkStatus()) {
       is AsrServiceStatus.Ready,
       is AsrServiceStatus.Downloaded ->
@@ -147,7 +152,9 @@ class MlKitAsrModelDownloader(
     val engineType =
       engineTypeFor(model)
         ?: return ModelDownloadStatus(status = ModelDownloadStatusType.UNAVAILABLE)
-    val service = asrServiceProvider.service(engineType)
+    val service =
+      asrServiceProvider.serviceOrNull(engineType)
+        ?: return ModelDownloadStatus(status = ModelDownloadStatusType.UNAVAILABLE)
     return try {
       when (val asrStatus = service.checkLanguageStatus(languageCode)) {
         is AsrServiceStatus.Ready,
@@ -190,7 +197,11 @@ class MlKitAsrModelDownloader(
     if (activeDownloadJobs[jobKey]?.isActive == true) {
       return
     }
-    val service = asrServiceProvider.service(engineType)
+    val service = asrServiceProvider.serviceOrNull(engineType)
+    if (service == null) {
+      onStatusUpdated(ModelDownloadStatus(status = ModelDownloadStatusType.FAILED))
+      return
+    }
     val job =
       downloaderScope.launch(start = CoroutineStart.LAZY) {
         val currentJob = coroutineContext[Job]
@@ -238,7 +249,11 @@ class MlKitAsrModelDownloader(
       // The engine keeps downloading once started, so let the running job keep reporting.
       return
     }
-    val service = asrServiceProvider.service(engineType)
+    val service = asrServiceProvider.serviceOrNull(engineType)
+    if (service == null) {
+      onStatusUpdated(model, ModelDownloadStatus(status = ModelDownloadStatusType.FAILED))
+      return
+    }
     val job =
       downloaderScope.launch(start = CoroutineStart.LAZY) {
         val currentJob = coroutineContext[Job]
