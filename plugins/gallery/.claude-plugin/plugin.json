@@ -1,0 +1,22 @@
+{
+  "name": "gallery",
+  "version": "1.0.0",
+  "description": "Skills for building the Gallery Android app, authoring on-device Agent Skills, wiring MCP servers into Agent Chat, extending Mobile Actions, and capturing Android bug reports.",
+  "author": {
+    "name": "Google AI Edge",
+    "url": "https://github.com/google-ai-edge"
+  },
+  "homepage": "https://github.com/google-ai-edge/gallery",
+  "repository": "https://github.com/google-ai-edge/gallery",
+  "license": "Apache-2.0",
+  "keywords": [
+    "gallery",
+    "google-ai-edge",
+    "litert",
+    "on-device",
+    "agent-skills",
+    "mcp",
+    "android",
+    "mobile-actions"
+  ]
+}
