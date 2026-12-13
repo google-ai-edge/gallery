@@ -19,35 +19,28 @@ import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.google.ai.edge.gallery.BuildConfig
 import com.google.ai.edge.gallery.data.DataStoreRepository
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.di.DefaultDispatcher
 import com.google.ai.edge.gallery.proto.BenchmarkResult
-import com.google.ai.edge.gallery.proto.LlmBenchmarkBasicInfo
-import com.google.ai.edge.gallery.proto.LlmBenchmarkResult
-import com.google.ai.edge.gallery.proto.LlmBenchmarkStats
-import com.google.ai.edge.gallery.proto.ValueSeries
 import com.google.ai.edge.gallery.runtime.runtimeHelper
-import com.google.ai.edge.litertlm.Backend
-import com.google.ai.edge.litertlm.ExperimentalApi
-import com.google.ai.edge.litertlm.benchmark
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlin.coroutines.resume
-import kotlin.math.ceil
-import kotlin.math.floor
 import kotlin.random.Random
 import kotlin.time.DurationUnit
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
 
 private const val TAG = "AGBenchmarkVM"
@@ -83,8 +76,8 @@ data class BenchmarkUiState(
  * Holds the state of the LLM benchmark screen and runs benchmarks.
  *
  * Hilt constructs it through the secondary constructor; the primary constructor lets tests supply a
- * [benchmarkDispatcher] (which the benchmark, including AICore inference, runs on) and a
- * [timeSource] for latency measurements.
+ * [benchmarkDispatcher] (which the benchmark, including AICore inference, runs on), a [timeSource]
+ * for latency measurements, and a [runLlmBenchmark] override for LiteRT-LM execution.
  */
 @HiltViewModel
 open class BenchmarkViewModel(
@@ -92,6 +85,27 @@ open class BenchmarkViewModel(
   open val dataStoreRepository: DataStoreRepository,
   private val benchmarkDispatcher: CoroutineDispatcher,
   private val timeSource: TimeSource,
+  private val runLlmBenchmark:
+    (
+      context: Context,
+      model: Model,
+      accelerator: String,
+      prefillTokens: Int,
+      decodeTokens: Int,
+      runCount: Int,
+      onRunDone: (Int) -> Unit,
+    ) -> BenchmarkResult =
+    { context, model, accelerator, prefillTokens, decodeTokens, runCount, onRunDone ->
+      LlmBenchmarkRunner.run(
+        context = context,
+        model = model,
+        accelerator = accelerator,
+        prefillTokens = prefillTokens,
+        decodeTokens = decodeTokens,
+        runCount = runCount,
+        onRunDone = { index, _ -> onRunDone(index) },
+      )
+    },
 ) : ViewModel() {
   @Inject
   constructor(
@@ -105,8 +119,8 @@ open class BenchmarkViewModel(
     timeSource = TimeSource.Monotonic,
   )
 
-  protected val _uiState = MutableStateFlow(BenchmarkUiState())
-  open val uiState = _uiState.asStateFlow()
+  protected val _uiState: MutableStateFlow<BenchmarkUiState> = MutableStateFlow(BenchmarkUiState())
+  open val uiState: StateFlow<BenchmarkUiState> = _uiState.asStateFlow()
 
   init {
     // Load results from storage.
@@ -116,7 +130,6 @@ open class BenchmarkViewModel(
     collapseAll()
   }
 
-  @OptIn(ExperimentalApi::class)
   fun runBenchmark(
     model: Model,
     accelerator: String,
@@ -140,101 +153,34 @@ open class BenchmarkViewModel(
         )
       Log.d(TAG, "Running benchmark: ${parts.joinToString("\n")}")
 
-      // TODO: handle error.
-      val startMs = System.currentTimeMillis()
-      val prefillSpeeds = mutableListOf<Double>()
-      val decodeSpeeds = mutableListOf<Double>()
-      val timesToFirstToken = mutableListOf<Double>()
-      var firstInitTime = 0.0
-      val nonFirstInitTimes = mutableListOf<Double>()
-      var endMs = 0L
-        run {
-        // Create a temporary cache dir to run benchmark in.
-        val timestamp = System.currentTimeMillis()
-        var needCleanUpCacheDir = true
-        val benchmarkCacheDir = File(appContext.cacheDir, "benchmark_$timestamp")
-        var cacheDirPath = benchmarkCacheDir.absolutePath
-        if (!benchmarkCacheDir.mkdirs()) {
-          Log.e(
-            TAG,
-            "Failed to create benchmark cache directory: ${benchmarkCacheDir.absolutePath}",
-          )
-          cacheDirPath = appContext.cacheDir.absolutePath
-          needCleanUpCacheDir = false
-        }
-        Log.d(TAG, "Using benchmark cache dir: $cacheDirPath")
-        val backend: Backend =
-          when (accelerator.lowercase()) {
-            "gpu" -> Backend.GPU()
-            "npu",
-            "tpu" -> Backend.NPU(nativeLibraryDir = appContext.applicationInfo.nativeLibraryDir)
-            else -> Backend.CPU()
+      try {
+        val result =
+            run {
+            runInterruptible {
+              runLlmBenchmark(
+                appContext,
+                model,
+                accelerator,
+                prefillTokens,
+                decodeTokens,
+                runCount,
+              ) { index ->
+                setRunProgress(completedRunCount = index + 1)
+              }
+            }
           }
-        val modelPath = model.getPath(context = appContext)
-        for (i in 0 until runCount) {
-          Log.d(TAG, "Start running #$i...")
-          val benchmarkInfo =
-            benchmark(
-              modelPath = modelPath,
-              backend = backend,
-              prefillTokens = prefillTokens,
-              decodeTokens = decodeTokens,
-              cacheDir = cacheDirPath,
-            )
-          Log.d(TAG, "Done #$i")
 
-          val initTimeMs = benchmarkInfo.initTimeInSecond * 1000.0
-          if (i == 0) {
-            firstInitTime = initTimeMs
-          } else {
-            nonFirstInitTimes.add(initTimeMs)
-          }
-          prefillSpeeds.add(benchmarkInfo.lastPrefillTokensPerSecond)
-          decodeSpeeds.add(benchmarkInfo.lastDecodeTokensPerSecond)
-          timesToFirstToken.add(benchmarkInfo.timeToFirstTokenInSecond)
-
-          // Mark finish for this run.
-          setRunProgress(completedRunCount = i + 1)
-        }
-        endMs = System.currentTimeMillis()
-        if (needCleanUpCacheDir) {
-          benchmarkCacheDir.deleteRecursively()
-          Log.d(TAG, "Cleaned up benchmark cache dir: ${benchmarkCacheDir.absolutePath}")
-        }
+        ensureActive()
+        val newId = addBenchmarkResult(result = result)
+        collapseAll()
+        setExpanded(id = newId, expanded = true)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to run benchmark", e)
+      } finally {
+        setRunning(running = false)
       }
-
-      // Create and add benchmark result.
-      val basicInfo =
-        LlmBenchmarkBasicInfo.newBuilder()
-          .setStartMs(startMs)
-          .setEndMs(endMs)
-          .setModelName(model.name)
-          .setAccelerator(accelerator)
-          .setPrefillTokens(prefillTokens)
-          .setDecodeTokens(decodeTokens)
-          .setNumberOfRuns(runCount)
-          .setAppVersion(BuildConfig.VERSION_NAME)
-          .build()
-      val stats =
-        LlmBenchmarkStats.newBuilder()
-          .setPrefillSpeed(calculateValueSeries(prefillSpeeds))
-          .setDecodeSpeed(calculateValueSeries(decodeSpeeds))
-          .setTimeToFirstToken(calculateValueSeries(timesToFirstToken))
-          .setFirstInitTimeMs(firstInitTime)
-          .setNonFirstInitTimeMs(calculateValueSeries(nonFirstInitTimes))
-          .build()
-
-      val result =
-        BenchmarkResult.newBuilder()
-          .setLlmResult(
-            LlmBenchmarkResult.newBuilder().setBaiscInfo(basicInfo).setStats(stats).build()
-          )
-          .build()
-      val newId = addBenchmarkResult(result = result)
-      collapseAll()
-      setExpanded(id = newId, expanded = true)
-
-      setRunning(running = false)
     }
   }
 
@@ -392,45 +338,5 @@ open class BenchmarkViewModel(
       }
     }
     _uiState.update { _uiState.value.copy(results = newResults) }
-  }
-
-  private fun calculateValueSeries(values: List<Double>): ValueSeries {
-    if (values.isEmpty()) {
-      return ValueSeries.getDefaultInstance()
-    }
-
-    val sortedValues = values.sorted()
-    val size = sortedValues.size
-
-    val min = sortedValues.first()
-    val max = sortedValues.last()
-    val avg = values.average()
-
-    // Helper function to get the value at a specific percentile (0.0 to 1.0)
-    fun getPercentile(p: Double): Double {
-      if (size == 1) return sortedValues[0]
-      val index = p * (size - 1)
-      val lower = floor(index).toInt()
-      val upper = ceil(index).toInt()
-      if (lower == upper) {
-        return sortedValues[lower]
-      }
-      val weight = index - lower
-      return sortedValues[lower] * (1 - weight) + sortedValues[upper] * weight
-    }
-
-    val median = getPercentile(0.5)
-    val pct25 = getPercentile(0.25)
-    val pct75 = getPercentile(0.75)
-
-    return ValueSeries.newBuilder()
-      .addAllValue(values)
-      .setMin(min)
-      .setMax(max)
-      .setAvg(avg)
-      .setMedium(median) // Proto field is named 'medium'
-      .setPct25(pct25)
-      .setPct75(pct75)
-      .build()
   }
 }
