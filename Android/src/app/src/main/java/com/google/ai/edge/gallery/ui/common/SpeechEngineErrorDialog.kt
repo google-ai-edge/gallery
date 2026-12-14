@@ -25,6 +25,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.window.DialogProperties
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.data.SpeechEngineError
 import com.google.ai.edge.gallery.data.SpeechEngineErrorAction
@@ -66,6 +67,7 @@ fun SpeechEngineErrorDialog(
   AlertDialog(
     onDismissRequest = onDismiss,
     modifier = modifier,
+    properties = DialogProperties(dismissOnClickOutside = false),
     title = { Text(stringResource(speechEngineErrorTitleRes(error.kind))) },
     text = { Text(stringResource(speechEngineErrorMessageRes(error.cause))) },
     confirmButton = {

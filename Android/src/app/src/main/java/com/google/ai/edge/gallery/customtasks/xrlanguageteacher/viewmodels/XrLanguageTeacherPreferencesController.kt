@@ -22,6 +22,7 @@ import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.Character
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.SelectedSpeechEngineLocales
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.SpeechEngineReadiness
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.TeacherLanguageOptions
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.TeacherLanguagePackUiState
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.TeacherLanguageResolution
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.TeacherOverlayState
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.TeacherPreferencesDraft
@@ -41,12 +42,14 @@ import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.release
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.resolveSelectedAsrService
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.stopTtsPlayback
 import com.google.ai.edge.gallery.data.Model
+import com.google.ai.edge.gallery.data.SpeechEngineErrorCause
 import com.google.ai.edge.gallery.data.SpeechEngineKind
 import com.google.ai.edge.gallery.data.supplementary.SpeechModality
 import com.google.ai.edge.gallery.proto.Language
 import com.google.ai.edge.gallery.services.asr.AsrEngineType
 import com.google.ai.edge.gallery.services.asr.AsrServiceStatus
 import com.google.ai.edge.gallery.services.asr.SystemSpeechAsrService
+import com.google.ai.edge.gallery.ui.modelmanager.LanguagePackUiStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.SharingStarted
@@ -421,6 +424,58 @@ fun XrLanguageTeacherViewModel.applyTeacherPreferences(
       learnLang = preferences.learnLanguage,
       persona = preferences.persona,
     )
+  }
+}
+
+/**
+ * Retries speech engines that failed with [SpeechEngineErrorCause.LANGUAGE_NOT_INSTALLED] when
+ * Teacher settings is dismissed after the user downloaded the missing pack(s) for the active
+ * languages in [languagePacks].
+ *
+ * Only retries an engine that installs language packs separately (so the user could have downloaded
+ * its missing pack inside the dialog) and whose currently active languages have explicit
+ * [LanguagePackUiStatus.Installed] entries in [languagePacks]. Missing entries, uninstalled packs,
+ * or failures with another cause are left alone so dismissing the dialog does not re-pop the error
+ * dialog.
+ */
+fun XrLanguageTeacherViewModel.retryInstalledSpeechEnginesOnPreferencesDismiss(
+  languagePacks: TeacherLanguagePackUiState
+) {
+  val state = _uiState.value
+  val activeMain = mainLanguage.value
+  val activeLearn = learnLanguage.value
+  val isAsrMainInstalled =
+    (languagePacks.asrNativeStatuses[activeMain] ?: languagePacks.nativeStatuses[activeMain]) ==
+      LanguagePackUiStatus.Installed
+  val isTtsMainInstalled =
+    (languagePacks.ttsNativeStatuses[activeMain] ?: languagePacks.nativeStatuses[activeMain]) ==
+      LanguagePackUiStatus.Installed
+  val isLearnInstalled = languagePacks.learnStatuses[activeLearn] == LanguagePackUiStatus.Installed
+  val asrInstallsPacks =
+    speechSelectionUseCase
+      .asrModelFor(selectedAsrEngineType, selectedAsrModelID.value)
+      ?.let(speechSelectionUseCase::installsLanguagePacksSeparately) == true
+  val ttsInstallsPacks =
+    speechSelectionUseCase
+      .ttsModelFor(selectedTtsModelID.value)
+      ?.let(speechSelectionUseCase::installsLanguagePacksSeparately) == true
+
+  if (
+    asrInstallsPacks &&
+      state.asrReadiness == SpeechEngineReadiness.ERROR &&
+      state.asrErrorCause == SpeechEngineErrorCause.LANGUAGE_NOT_INSTALLED &&
+      isAsrMainInstalled
+  ) {
+    retrySpeechEngine(SpeechEngineKind.SPEECH_RECOGNITION)
+  }
+  if (
+    ttsInstallsPacks &&
+      state.ttsReadiness == SpeechEngineReadiness.ERROR &&
+      state.ttsErrorCause == SpeechEngineErrorCause.LANGUAGE_NOT_INSTALLED &&
+      isTtsMainInstalled &&
+      isLearnInstalled
+  ) {
+    retrySpeechEngine(SpeechEngineKind.VOICE)
   }
 }
 

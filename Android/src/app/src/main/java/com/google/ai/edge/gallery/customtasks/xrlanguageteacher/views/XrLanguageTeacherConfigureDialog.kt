@@ -163,17 +163,21 @@ fun ConfigureTeacherPreferencesDialog(
           ) {
             Text(text = stringResource(R.string.xrteacher_cancel), fontWeight = FontWeight.Medium)
           }
+          val areSelectedLanguagesInstalled =
+            languagePacks.isSelectable(TeacherLanguageRole.NATIVE, draft.mainLanguage) &&
+              languagePacks.isSelectable(TeacherLanguageRole.LEARN, draft.learnLanguage)
           Button(
             onClick = {
               onStopPersonaPreview()
               onApply(draft)
             },
-            // Needs a native language (impossible while the speech models share none), and a new
-            // pick for any language that stopped working.
+            // Needs a native language (impossible while the speech models share none), a new pick
+            // for any language that stopped working, and installed packs for both languages.
             enabled =
               availableNativeLanguages.isNotEmpty() &&
                 isNativeLanguagePicked &&
-                isLearnLanguagePicked,
+                isLearnLanguagePicked &&
+                areSelectedLanguagesInstalled,
             shape = RoundedCornerShape(24.dp),
           ) {
             Icon(

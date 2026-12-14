@@ -33,7 +33,9 @@ import com.google.mlkit.genai.texttospeech.VoiceInfo
 import java.io.Closeable
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -487,11 +489,19 @@ class MlKitTtsEngine(
         FeatureStatus.DOWNLOADABLE,
         FeatureStatus.DOWNLOADING -> {
           _status.value = TtsServiceStatus.Downloading
+          val downloadCompleted = AtomicBoolean(false)
+          val latestTotalBytes = AtomicLong(initialTotalBytes)
           synthClient
             .download(selected)
-            .toDownloadProgress(initialTotalBytes)
+            .toDownloadProgress(
+              expectedTotalBytes = initialTotalBytes,
+              onCompleted = { downloadCompleted.set(true) },
+            )
             .failWhenStalled(normLocale)
             .collect { progress ->
+              if (progress.totalBytes > 0L) {
+                latestTotalBytes.set(progress.totalBytes)
+              }
               emit(
                 TtsDownloadProgress(
                   downloadedBytes = progress.downloadedBytes,
@@ -499,6 +509,16 @@ class MlKitTtsEngine(
                 )
               )
             }
+          if (!downloadCompleted.get()) {
+            verifyVoiceDownloadCompleted(synthClient, selected, normLocale)
+            val completedTotalBytes = latestTotalBytes.get()
+            emit(
+              TtsDownloadProgress(
+                downloadedBytes = completedTotalBytes,
+                totalBytes = completedTotalBytes,
+              )
+            )
+          }
         }
         FeatureStatus.AVAILABLE -> {
           emit(
@@ -614,8 +634,12 @@ class MlKitTtsEngine(
         FeatureStatus.DOWNLOADABLE,
         FeatureStatus.DOWNLOADING -> {
           _status.value = TtsServiceStatus.Downloading
+          val downloadCompleted = AtomicBoolean(false)
           try {
-            selection.synthClient.download(selection.selected).toDownloadProgress().collect {}
+            selection.synthClient
+              .download(selection.selected)
+              .toDownloadProgress(onCompleted = { downloadCompleted.set(true) })
+              .collect {}
           } catch (e: CancellationException) {
             if (activeLanguageDownloads.get() == 0) {
               _status.value =
@@ -628,6 +652,18 @@ class MlKitTtsEngine(
                 "Failed to download ML Kit voice model for locale ${normLocale.toLanguageTag()}",
                 e,
               )
+          }
+          if (!downloadCompleted.get()) {
+            try {
+              verifyVoiceDownloadCompleted(selection.synthClient, selection.selected, normLocale)
+            } catch (e: CancellationException) {
+              if (activeLanguageDownloads.get() == 0) {
+                _status.value =
+                  if (warmedLocales.isNotEmpty()) TtsServiceStatus.Ready
+                  else TtsServiceStatus.Downloaded
+              }
+              throw e
+            }
           }
         }
         FeatureStatus.AVAILABLE -> {}
@@ -756,6 +792,42 @@ class MlKitTtsEngine(
     supportedVoices = emptyList()
     // The voice model is still on device; only the client was released. See TtsServiceStatus.
     _status.value = TtsServiceStatus.Downloaded
+  }
+
+  /**
+   * Verifies that [voice] actually reached [FeatureStatus.AVAILABLE] when the download stream ended
+   * without emitting [DownloadStatus.DownloadCompleted]. Throws [TtsServiceError.EngineUnavailable]
+   * otherwise so callers never treat an incomplete stream close as a succeeded download.
+   */
+  private suspend fun verifyVoiceDownloadCompleted(
+    synthClient: MlKitSpeechSynthesizer,
+    voice: VoiceInfo,
+    normLocale: Locale,
+  ) {
+    val postStatus =
+      try {
+        synthClient.checkStatus(voice)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to verify ML Kit TTS voice status after download for $normLocale", e)
+        FeatureStatus.UNAVAILABLE
+      }
+    if (postStatus == FeatureStatus.AVAILABLE) {
+      return
+    }
+    if (postStatus == FeatureStatus.DOWNLOADING) {
+      throw TtsServiceError.DownloadStalled(normLocale.toLanguageTag())
+    }
+    Log.w(
+      TAG,
+      "ML Kit TTS download stream for $normLocale ended without completion" +
+        " (postStatus=$postStatus)",
+    )
+    throw TtsServiceError.EngineUnavailable(
+      "ML Kit TTS voice download for ${normLocale.toLanguageTag()} did not complete" +
+        " (status=$postStatus)"
+    )
   }
 
   private fun closeAllClients() {

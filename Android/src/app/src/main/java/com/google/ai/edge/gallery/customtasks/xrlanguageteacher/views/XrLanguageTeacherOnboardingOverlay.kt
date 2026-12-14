@@ -71,6 +71,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -223,6 +224,9 @@ fun XrLanguageTeacherOnboardingOverlay(
               Text(text = stringResource(R.string.previous), fontWeight = FontWeight.Medium)
             }
           }
+          val areSelectedLanguagesInstalled =
+            languagePacks.isSelectable(TeacherLanguageRole.NATIVE, draft.mainLanguage) &&
+              languagePacks.isSelectable(TeacherLanguageRole.LEARN, draft.learnLanguage)
           Button(
             onClick = {
               if (isLastPage) {
@@ -232,10 +236,13 @@ fun XrLanguageTeacherOnboardingOverlay(
                 coroutineScope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1) }
               }
             },
-            // The setup needs a native language (impossible while the speech models share none) and
-            // a language to learn.
+            // The setup needs a native language (impossible while the speech models share none), a
+            // language to learn, and installed packs for both languages.
             enabled =
-              !isLastPage || (availableNativeLanguages.isNotEmpty() && isLearnLanguagePicked),
+              !isLastPage ||
+                (availableNativeLanguages.isNotEmpty() &&
+                  isLearnLanguagePicked &&
+                  areSelectedLanguagesInstalled),
             shape = RoundedCornerShape(24.dp),
           ) {
             Icon(
@@ -379,15 +386,21 @@ private fun OnboardingAnimation(
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val resources = LocalResources.current
   val animation by
-    produceState<AnimatedImageDrawable?>(initialValue = null, animationAssetPath, animationRes) {
+    produceState<AnimatedImageDrawable?>(
+      initialValue = null,
+      animationAssetPath,
+      animationRes,
+      resources,
+    ) {
       value =
         withContext(Dispatchers.IO) {
           val source =
             if (animationAssetPath.isNotEmpty()) {
               ImageDecoder.createSource(context.assets, animationAssetPath)
             } else {
-              ImageDecoder.createSource(context.resources, animationRes)
+              ImageDecoder.createSource(resources, animationRes)
             }
           runCatching { ImageDecoder.decodeDrawable(source) as? AnimatedImageDrawable }.getOrNull()
         }

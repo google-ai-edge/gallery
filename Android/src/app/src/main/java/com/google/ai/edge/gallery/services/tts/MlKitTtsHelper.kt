@@ -633,7 +633,8 @@ internal suspend fun playRemainingPcmWithAudioTrack(
   }
 
 internal fun Flow<DownloadStatus>.toDownloadProgress(
-  expectedTotalBytes: Long = 0L
+  expectedTotalBytes: Long = 0L,
+  onCompleted: () -> Unit = {},
 ): Flow<TtsDownloadProgress> {
   var totalBytes = expectedTotalBytes.coerceAtLeast(0L)
   return transform { downloadStatus ->
@@ -652,6 +653,7 @@ internal fun Flow<DownloadStatus>.toDownloadProgress(
         emit(TtsDownloadProgress(downloadedBytes = downloaded, totalBytes = totalBytes))
       }
       is DownloadStatus.DownloadCompleted -> {
+        onCompleted()
         emit(TtsDownloadProgress(downloadedBytes = totalBytes, totalBytes = totalBytes))
       }
       is DownloadStatus.DownloadFailed -> {

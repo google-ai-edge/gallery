@@ -86,6 +86,10 @@ enum class TeacherLanguageRole {
 data class TeacherLanguagePackUiState(
   val nativeStatuses: Map<Language, LanguagePackUiStatus> = emptyMap(),
   val learnStatuses: Map<Language, LanguagePackUiStatus> = emptyMap(),
+  /** Per-engine native pack status for ASR alone (when ASR installs packs separately). */
+  val asrNativeStatuses: Map<Language, LanguagePackUiStatus> = emptyMap(),
+  /** Per-engine native pack status for TTS alone (when TTS installs packs separately). */
+  val ttsNativeStatuses: Map<Language, LanguagePackUiStatus> = emptyMap(),
 ) {
   /** Returns the language pack status of [language] in [role]. */
   fun statusOf(role: TeacherLanguageRole, language: Language): LanguagePackUiStatus {
@@ -205,10 +209,14 @@ fun buildTeacherLanguagePackUiState(
   engines: TeacherLanguagePackEngines,
   statuses: Map<String, Map<String, ModelDownloadStatus>>,
 ): TeacherLanguagePackUiState {
-  fun statusesFor(languages: List<Language>, role: TeacherLanguageRole) =
+  fun statusesFor(
+    languages: List<Language>,
+    role: TeacherLanguageRole,
+    roleEngines: TeacherLanguagePackEngines = engines,
+  ) =
     languages
       .mapNotNull { language ->
-        val requirements = languagePackRequirements(language, role, engines)
+        val requirements = languagePackRequirements(language, role, roleEngines)
         if (requirements is LanguagePackRequirements.Supported && requirements.packs.isEmpty()) {
           null
         } else {
@@ -219,6 +227,18 @@ fun buildTeacherLanguagePackUiState(
   return TeacherLanguagePackUiState(
     nativeStatuses = statusesFor(nativeLanguages, TeacherLanguageRole.NATIVE),
     learnStatuses = statusesFor(learnLanguages, TeacherLanguageRole.LEARN),
+    asrNativeStatuses =
+      statusesFor(
+        nativeLanguages,
+        TeacherLanguageRole.NATIVE,
+        roleEngines = engines.copy(tts = null),
+      ),
+    ttsNativeStatuses =
+      statusesFor(
+        nativeLanguages,
+        TeacherLanguageRole.NATIVE,
+        roleEngines = engines.copy(asr = null),
+      ),
   )
 }
 
