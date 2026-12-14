@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
 import com.google.ai.edge.gallery.ui.theme.customColors
+import com.halilibo.richtext.commonmark.CommonMarkdownParseOptions
 import com.halilibo.richtext.commonmark.Markdown
 import com.halilibo.richtext.markdown.AstBlockNodeComposer
 import com.halilibo.richtext.markdown.node.AstBlockNodeType
@@ -42,6 +43,7 @@ import com.halilibo.richtext.markdown.node.AstEmphasis
 import com.halilibo.richtext.markdown.node.AstFencedCodeBlock
 import com.halilibo.richtext.markdown.node.AstHardLineBreak
 import com.halilibo.richtext.markdown.node.AstHeading
+import com.halilibo.richtext.markdown.node.AstHtmlBlock
 import com.halilibo.richtext.markdown.node.AstHtmlInline
 import com.halilibo.richtext.markdown.node.AstImage
 import com.halilibo.richtext.markdown.node.AstIndentedCodeBlock
@@ -100,7 +102,12 @@ fun markdownBodyTextStyle(
   )
 }
 
-/** Composable function to display Markdown-formatted text. */
+/**
+ * Composable function to display Markdown-formatted text.
+ *
+ * Set [allowUrls] to false for untrusted text: links aren't clickable, images aren't loaded, and
+ * HTML is shown as plain text.
+ */
 @Composable
 fun MarkdownText(
   text: String,
@@ -109,9 +116,14 @@ fun MarkdownText(
   textColor: Color = MaterialTheme.colorScheme.onSurface,
   linkColor: Color = MaterialTheme.customColors.linkColor,
   inlineTokens: Map<String, MarkdownInlineToken> = emptyMap(),
+  allowUrls: Boolean = true,
 ) {
   val astBlockNodeComposer =
-    remember(inlineTokens) { inlineTokenAstBlockNodeComposer(inlineTokens = inlineTokens) }
+    remember(inlineTokens, allowUrls) {
+      markdownAstBlockNodeComposer(inlineTokens = inlineTokens, allowUrls = allowUrls)
+    }
+  val parseOptions =
+    if (allowUrls) CommonMarkdownParseOptions.Default else NO_AUTOLINK_PARSE_OPTIONS
   CompositionLocalProvider {
     ProvideTextStyle(
       value = markdownBodyTextStyle(smallFontSize = smallFontSize, textColor = textColor)
@@ -133,16 +145,23 @@ fun MarkdownText(
               RichTextStringStyle(linkStyle = TextLinkStyles(style = SpanStyle(color = linkColor))),
           ),
       ) {
-        Markdown(content = text, astBlockNodeComposer = astBlockNodeComposer)
+        Markdown(
+          content = text,
+          markdownParseOptions = parseOptions,
+          astBlockNodeComposer = astBlockNodeComposer,
+        )
       }
     }
   }
 }
 
-private fun inlineTokenAstBlockNodeComposer(
-  inlineTokens: Map<String, MarkdownInlineToken>
+private val NO_AUTOLINK_PARSE_OPTIONS = CommonMarkdownParseOptions(autolink = false)
+
+private fun markdownAstBlockNodeComposer(
+  inlineTokens: Map<String, MarkdownInlineToken>,
+  allowUrls: Boolean,
 ): AstBlockNodeComposer? {
-  if (inlineTokens.isEmpty()) {
+  if (allowUrls && inlineTokens.isEmpty()) {
     return null
   }
   return object : AstBlockNodeComposer {
@@ -151,7 +170,8 @@ private fun inlineTokenAstBlockNodeComposer(
         astBlockNodeType == AstParagraph ||
         astBlockNodeType is AstIndentedCodeBlock ||
         astBlockNodeType is AstFencedCodeBlock ||
-        astBlockNodeType == AstTableRoot
+        astBlockNodeType == AstTableRoot ||
+        (!allowUrls && astBlockNodeType is AstHtmlBlock)
 
     @Composable
     override fun RichTextScope.Compose(
@@ -163,8 +183,8 @@ private fun inlineTokenAstBlockNodeComposer(
           Heading(level = type.level) {
             Text(
               text =
-                remember(astNode, inlineTokens) {
-                  buildRichTextWithInlineTokens(astNode, inlineTokens)
+                remember(astNode, inlineTokens, allowUrls) {
+                  buildRichText(astNode, inlineTokens, allowUrls)
                 },
               modifier = Modifier.semantics { heading() },
             )
@@ -173,8 +193,8 @@ private fun inlineTokenAstBlockNodeComposer(
         AstParagraph -> {
           Text(
             text =
-              remember(astNode, inlineTokens) {
-                buildRichTextWithInlineTokens(astNode, inlineTokens)
+              remember(astNode, inlineTokens, allowUrls) {
+                buildRichText(astNode, inlineTokens, allowUrls)
               }
           )
         }
@@ -185,7 +205,17 @@ private fun inlineTokenAstBlockNodeComposer(
           CodeBlock(text = restoreInlineTokenLiterals(type.literal, inlineTokens).trim())
         }
         AstTableRoot -> {
-          RenderTableWithInlineTokens(node = astNode, inlineTokens = inlineTokens)
+          RenderTable(node = astNode, inlineTokens = inlineTokens, allowUrls = allowUrls)
+        }
+        is AstHtmlBlock -> {
+          Text(
+            text =
+              remember(astNode, inlineTokens) {
+                richTextString {
+                  append(restoreInlineTokenLiterals(type.literal, inlineTokens).trimEnd())
+                }
+              }
+          )
         }
         else -> visitChildren(astNode)
       }
@@ -197,9 +227,10 @@ private fun astChildrenSequence(node: AstNode): Sequence<AstNode> =
   generateSequence(node.links.firstChild) { it.links.next }
 
 @Composable
-private fun RichTextScope.RenderTableWithInlineTokens(
+private fun RichTextScope.RenderTable(
   node: AstNode,
   inlineTokens: Map<String, MarkdownInlineToken>,
+  allowUrls: Boolean,
 ) {
   val headerRow =
     astChildrenSequence(node)
@@ -220,8 +251,8 @@ private fun RichTextScope.RenderTableWithInlineTokens(
               cell {
                 Text(
                   text =
-                    remember(cellNode, inlineTokens) {
-                      buildRichTextWithInlineTokens(cellNode, inlineTokens)
+                    remember(cellNode, inlineTokens, allowUrls) {
+                      buildRichText(cellNode, inlineTokens, allowUrls)
                     }
                 )
               }
@@ -237,8 +268,8 @@ private fun RichTextScope.RenderTableWithInlineTokens(
               cell {
                 Text(
                   text =
-                    remember(cellNode, inlineTokens) {
-                      buildRichTextWithInlineTokens(cellNode, inlineTokens)
+                    remember(cellNode, inlineTokens, allowUrls) {
+                      buildRichText(cellNode, inlineTokens, allowUrls)
                     }
                 )
               }
@@ -250,21 +281,33 @@ private fun RichTextScope.RenderTableWithInlineTokens(
   )
 }
 
-private fun buildRichTextWithInlineTokens(
+private fun buildRichText(
   root: AstNode,
   inlineTokens: Map<String, MarkdownInlineToken>,
+  allowUrls: Boolean,
 ): RichTextString = richTextString {
-  appendInlineChildren(node = root, builder = this, inlineTokens = inlineTokens)
+  appendInlineChildren(
+    node = root,
+    builder = this,
+    inlineTokens = inlineTokens,
+    allowUrls = allowUrls,
+  )
 }
 
 private fun appendInlineChildren(
   node: AstNode,
   builder: RichTextString.Builder,
   inlineTokens: Map<String, MarkdownInlineToken>,
+  allowUrls: Boolean,
 ) {
   var child = node.links.firstChild
   while (child != null) {
-    appendInlineNode(node = child, builder = builder, inlineTokens = inlineTokens)
+    appendInlineNode(
+      node = child,
+      builder = builder,
+      inlineTokens = inlineTokens,
+      allowUrls = allowUrls,
+    )
     child = child.links.next
   }
 }
@@ -273,6 +316,7 @@ private fun appendInlineNode(
   node: AstNode,
   builder: RichTextString.Builder,
   inlineTokens: Map<String, MarkdownInlineToken>,
+  allowUrls: Boolean,
 ) {
   when (val type = node.type) {
     is AstCode -> {
@@ -282,34 +326,68 @@ private fun appendInlineNode(
     }
     is AstEmphasis -> {
       val index = builder.pushFormat(Format.Italic)
-      appendInlineChildren(node = node, builder = builder, inlineTokens = inlineTokens)
+      appendInlineChildren(
+        node = node,
+        builder = builder,
+        inlineTokens = inlineTokens,
+        allowUrls = allowUrls,
+      )
       builder.pop(index)
     }
     is AstStrongEmphasis -> {
       val index = builder.pushFormat(Format.Bold)
-      appendInlineChildren(node = node, builder = builder, inlineTokens = inlineTokens)
+      appendInlineChildren(
+        node = node,
+        builder = builder,
+        inlineTokens = inlineTokens,
+        allowUrls = allowUrls,
+      )
       builder.pop(index)
     }
     is AstStrikethrough -> {
       val index = builder.pushFormat(Format.Strikethrough)
-      appendInlineChildren(node = node, builder = builder, inlineTokens = inlineTokens)
+      appendInlineChildren(
+        node = node,
+        builder = builder,
+        inlineTokens = inlineTokens,
+        allowUrls = allowUrls,
+      )
       builder.pop(index)
     }
     is AstLink -> {
-      val index =
-        builder.pushFormat(
-          Format.Link(destination = restoreInlineTokenLiterals(type.destination, inlineTokens))
+      if (!allowUrls) {
+        appendInlineChildren(
+          node = node,
+          builder = builder,
+          inlineTokens = inlineTokens,
+          allowUrls = false,
         )
-      appendInlineChildren(node = node, builder = builder, inlineTokens = inlineTokens)
-      builder.pop(index)
+      } else {
+        val index =
+          builder.pushFormat(
+            Format.Link(destination = restoreInlineTokenLiterals(type.destination, inlineTokens))
+          )
+        appendInlineChildren(
+          node = node,
+          builder = builder,
+          inlineTokens = inlineTokens,
+          allowUrls = true,
+        )
+        builder.pop(index)
+      }
     }
     is AstLinkReferenceDefinition -> {
-      val index =
-        builder.pushFormat(
-          Format.Link(destination = restoreInlineTokenLiterals(type.destination, inlineTokens))
-        )
-      builder.append(restoreInlineTokenLiterals(type.label, inlineTokens))
-      builder.pop(index)
+      val label = restoreInlineTokenLiterals(type.label, inlineTokens)
+      if (!allowUrls) {
+        builder.append(label)
+      } else {
+        val index =
+          builder.pushFormat(
+            Format.Link(destination = restoreInlineTokenLiterals(type.destination, inlineTokens))
+          )
+        builder.append(label)
+        builder.pop(index)
+      }
     }
     is AstSoftLineBreak -> builder.append(" ")
     is AstHardLineBreak -> builder.append("\n")
@@ -321,13 +399,27 @@ private fun appendInlineNode(
         inlineTokens = inlineTokens,
       )
     is AstImage -> {
-      val altText = restoreInlineTokenLiterals(type.title, inlineTokens)
-      if (altText.isNotEmpty()) {
-        builder.append(altText)
+      if (node.links.firstChild != null) {
+        appendInlineChildren(
+          node = node,
+          builder = builder,
+          inlineTokens = inlineTokens,
+          allowUrls = allowUrls,
+        )
+      } else {
+        val altText = restoreInlineTokenLiterals(type.title, inlineTokens)
+        if (altText.isNotEmpty()) {
+          builder.append(altText)
+        }
       }
-      appendInlineChildren(node = node, builder = builder, inlineTokens = inlineTokens)
     }
-    else -> appendInlineChildren(node = node, builder = builder, inlineTokens = inlineTokens)
+    else ->
+      appendInlineChildren(
+        node = node,
+        builder = builder,
+        inlineTokens = inlineTokens,
+        allowUrls = allowUrls,
+      )
   }
 }
 
