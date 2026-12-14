@@ -781,13 +781,14 @@ constructor(
   fun processTasks() {
     for (customTask in getActiveCustomTasks()) {
       val task = customTask.task
+      val sections = customTask.modelSelectionConfig?.sections.orEmpty()
       val mainModelFilter =
-        customTask.modelSelectionConfig
-          ?.sections
-          ?.firstOrNull { it.target == ModelSelectionTarget.MAIN_MODEL }
-          ?.modelFilter
+        sections.firstOrNull { it.target == ModelSelectionTarget.MAIN_MODEL }?.modelFilter
       if (mainModelFilter != null) {
-        task.models.retainAll { it.downloadInfo.imported || mainModelFilter(it) }
+        val taskModelFilters = mutableListOf(mainModelFilter)
+        task.models.retainAll { model ->
+          model.downloadInfo.imported || taskModelFilters.any { filter -> filter(model) }
+        }
       }
       for (model in task.models) {
         model.preProcess()
