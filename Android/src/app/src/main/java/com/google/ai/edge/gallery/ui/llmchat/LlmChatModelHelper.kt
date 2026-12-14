@@ -92,6 +92,9 @@ data class LlmModelInstance(
   val activeEphemeralConversations: MutableSet<Conversation> =
     Collections.synchronizedSet(mutableSetOf())
 
+  /** Serializes cancelling and closing conversations; a cancel racing a close crashes natively. */
+  val conversationLock = Any()
+
   /**
    * Returns the active [conversation].
    *
@@ -346,7 +349,17 @@ object LlmChatModelHelper : LlmModelHelper {
     val instance =
       checkNotNull(model.instance as? LlmModelInstance) { "Model '${model.name}' is not loaded." }
     try {
-      instance.conversation?.close()
+      synchronized(instance.conversationLock) {
+        // Cancel first: close() waits for any in-flight generation while holding the lock.
+        instance.conversation?.let { conversation ->
+          try {
+            conversation.cancelProcess()
+          } catch (e: Exception) {
+            Log.w(TAG, "Failed to cancel previous conversation: ${e.message}")
+          }
+          conversation.close()
+        }
+      }
     } catch (e: Exception) {
       Log.w(TAG, "Failed to close previous conversation: ${e.message}", e)
     }
@@ -423,23 +436,30 @@ object LlmChatModelHelper : LlmModelHelper {
 
     val snapshotEphemerals = instance.activeEphemeralConversations.toList()
     instance.activeEphemeralConversations.clear()
-    for (ephemeral in snapshotEphemerals) {
-      try {
-        ephemeral.cancelProcess()
-      } catch (e: Exception) {
-        Log.w(TAG, "Failed to cancel ephemeral conversation during cleanup: ${e.message}")
+    synchronized(instance.conversationLock) {
+      for (ephemeral in snapshotEphemerals) {
+        try {
+          ephemeral.cancelProcess()
+        } catch (e: Exception) {
+          Log.w(TAG, "Failed to cancel ephemeral conversation during cleanup: ${e.message}")
+        }
+        try {
+          ephemeral.close()
+        } catch (e: Exception) {
+          Log.w(TAG, "Failed to close ephemeral conversation during cleanup: ${e.message}")
+        }
       }
-      try {
-        ephemeral.close()
-      } catch (e: Exception) {
-        Log.w(TAG, "Failed to close ephemeral conversation during cleanup: ${e.message}")
-      }
-    }
 
-    try {
-      instance.conversation?.close()
-    } catch (e: Exception) {
-      Log.e(TAG, "Failed to close the conversation: ${e.message}")
+      try {
+        instance.conversation?.cancelProcess()
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to cancel the conversation: ${e.message}")
+      }
+      try {
+        instance.conversation?.close()
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to close the conversation: ${e.message}")
+      }
     }
 
     try {
@@ -463,21 +483,24 @@ object LlmChatModelHelper : LlmModelHelper {
 
   override fun stopResponse(model: Model) {
     val instance = model.instance as? LlmModelInstance ?: return
-    try {
-      // Signal the native engine to cancel first. The engine's worker thread will finalize
-      // `TimeDecodeTurnEnd()` in `BenchmarkInfo` and then invoke
-      // `MessageCallback.onError(CancellationException)`, which calls `metricsTracker.cancelTurn()`
-      // at the exact point when engine benchmark and KV-cache token counts are ready.
-      instance.conversation?.cancelProcess()
-    } catch (e: Exception) {
-      Log.w(TAG, "Failed to cancel conversation process", e)
-      val unused = instance.metricsTracker?.cancelTurn()
-    }
-    for (ephemeral in instance.activeEphemeralConversations.toList()) {
+    synchronized(instance.conversationLock) {
       try {
-        ephemeral.cancelProcess()
+        // Signal the native engine to cancel first. The engine's worker thread will finalize
+        // `TimeDecodeTurnEnd()` in `BenchmarkInfo` and then invoke
+        // `MessageCallback.onError(CancellationException)`, which calls
+        // `metricsTracker.cancelTurn()` at the exact point when engine benchmark and KV-cache token
+        // counts are ready.
+        instance.conversation?.cancelProcess()
       } catch (e: Exception) {
-        Log.w(TAG, "Failed to cancel ephemeral conversation process", e)
+        Log.w(TAG, "Failed to cancel conversation process", e)
+        val unused = instance.metricsTracker?.cancelTurn()
+      }
+      for (ephemeral in instance.activeEphemeralConversations.toList()) {
+        try {
+          ephemeral.cancelProcess()
+        } catch (e: Exception) {
+          Log.w(TAG, "Failed to cancel ephemeral conversation process", e)
+        }
       }
     }
   }
@@ -550,7 +573,7 @@ object LlmChatModelHelper : LlmModelHelper {
       // self-join their own native LiteRT-LM worker thread.
       CoroutineScope(ioDispatcher).launch {
         try {
-          conversation.close()
+          synchronized(instance.conversationLock) { conversation.close() }
         } catch (e: Exception) {
           Log.w(TAG, "Failed to close ephemeral conversation: ${e.message}", e)
         }
@@ -563,7 +586,7 @@ object LlmChatModelHelper : LlmModelHelper {
         coroutineScope?.coroutineContext?.get(Job)?.invokeOnCompletion { cause ->
           if (cause != null) {
             try {
-              conversation.cancelProcess()
+              synchronized(instance.conversationLock) { conversation.cancelProcess() }
             } catch (e: Exception) {
               Log.w(TAG, "Failed to cancel ephemeral conversation on scope cancellation", e)
             }
