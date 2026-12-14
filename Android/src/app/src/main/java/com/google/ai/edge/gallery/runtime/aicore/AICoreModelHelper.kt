@@ -550,7 +550,8 @@ object AICoreModelHelper : LlmModelHelper {
     // them (see buildGenerateContentRequest).
     val historyText =
       if (isEphemeral) "" else formatChatHistory(chatHistory = instance.chatHistory.toList())
-    val currentTurnText = if (isEphemeral) input else formatCurrentTurn(input)
+    val currentTurnText =
+      if (isEphemeral) input else formatCurrentTurn(input, hasHistory = historyText.isNotEmpty())
     val systemInstructionText = if (isEphemeral) null else instance.systemInstructionText
 
     val temperature =
@@ -883,10 +884,14 @@ object AICoreModelHelper : LlmModelHelper {
     }
   }
 
-  /** Formats the current user turn, ending with an open `model:` turn for the model to complete. */
-  internal fun formatCurrentTurn(input: String): String = "user: $input\nmodel: "
+  /**
+   * Formats the current user turn: plain [input] on the first turn, since AICore adds the chat
+   * template, and role-tagged with an open `model:` turn after a history.
+   */
+  internal fun formatCurrentTurn(input: String, hasHistory: Boolean): String =
+    if (hasHistory) "user: $input\nmodel: " else input
 
   /** The complete chat prompt: [formatChatHistory] followed by [formatCurrentTurn]. */
   internal fun formatChatPrompt(chatHistory: List<AICoreChatMessage>, input: String): String =
-    formatChatHistory(chatHistory) + formatCurrentTurn(input)
+    formatChatHistory(chatHistory) + formatCurrentTurn(input, hasHistory = chatHistory.isNotEmpty())
 }
