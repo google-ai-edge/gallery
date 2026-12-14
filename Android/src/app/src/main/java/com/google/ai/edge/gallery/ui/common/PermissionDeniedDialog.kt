@@ -49,6 +49,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -111,8 +112,10 @@ object PermissionAccessTracker {
   private const val KEY_REQUESTED_PERMISSIONS = "requested_permissions"
 
   private val requestedPermissionsFlow = MutableStateFlow<Set<String>>(emptySet())
+  private val deniedPermissionsInSessionFlow = MutableStateFlow<Set<String>>(emptySet())
   private val stateVersionFlow = MutableStateFlow(0)
   private var snapshotStateVersion by mutableIntStateOf(0)
+  private var inFlightPermissionRequests by mutableIntStateOf(0)
   private val isLoaded = AtomicBoolean(false)
   private val isAppOpsWatchingRegistered = AtomicBoolean(false)
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -223,8 +226,37 @@ object PermissionAccessTracker {
     return wasAdded
   }
 
+  fun onPermissionRequestStarted() {
+    inFlightPermissionRequests++
+  }
+
+  fun onPermissionRequestFinished() {
+    inFlightPermissionRequests = (inFlightPermissionRequests - 1).coerceAtLeast(0)
+  }
+
+  fun isPermissionRequestInFlight(): Boolean = inFlightPermissionRequests > 0
+
+  fun clearSessionDenial(permission: String) {
+    var wasRemoved = false
+    deniedPermissionsInSessionFlow.update { current ->
+      if (permission in current) {
+        wasRemoved = true
+        current - permission
+      } else {
+        wasRemoved = false
+        current
+      }
+    }
+    if (wasRemoved) {
+      bumpStateVersion()
+    }
+  }
+
   fun onPermissionResult(context: Context, permission: String, granted: Boolean = false) {
     val unused = recordPermissionRequested(context, permission)
+    deniedPermissionsInSessionFlow.update { current ->
+      if (granted) current - permission else current + permission
+    }
     // A prompt result always invalidates observers once, whether the permission was newly added or
     // was already recorded from an earlier prompt or grant.
     bumpStateVersion()
@@ -250,8 +282,25 @@ object PermissionAccessTracker {
     val runtimeGranted = isRuntimePermissionGranted(context, kind)
     if (runtimeGranted) {
       val unused = recordPermissionRequested(context, kind.manifestPermission)
+      deniedPermissionsInSessionFlow.update { it - kind.manifestPermission }
     }
     return runtimeGranted && isAppOpAllowed(context, kind)
+  }
+
+  /**
+   * Returns whether [kind] should be requested via the system permission launcher instead of
+   * immediately showing the denied UI.
+   *
+   * Android has no synchronous API to distinguish "Ask every time" (or an expired "Only this time"
+   * grant) from "Don't allow", so permissions without an explicit denial result in this session
+   * still go through the system prompt. When permanently denied, Android invokes the launcher
+   * callback immediately with `false`, which then records the denial and surfaces the denied UI.
+   */
+  fun shouldRequestRuntimePermission(context: Context, kind: PermissionAccessKind): Boolean {
+    if (isRuntimePermissionGranted(context, kind)) {
+      return false
+    }
+    return kind.manifestPermission !in deniedPermissionsInSessionFlow.value
   }
 
   fun isPermissionDenied(context: Context, kind: PermissionAccessKind): Boolean {
@@ -279,6 +328,8 @@ object PermissionAccessTracker {
     isAppOpsWatchingRegistered.set(false)
     isLoaded.set(false)
     requestedPermissionsFlow.value = emptySet()
+    deniedPermissionsInSessionFlow.value = emptySet()
+    inFlightPermissionRequests = 0
     context
       ?.applicationContext
       ?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -305,12 +356,13 @@ class PermissionAccessState(
   val kind: PermissionAccessKind,
   val isGranted: Boolean,
   val isDenied: Boolean,
+  val canRequest: Boolean = !isGranted && !isDenied,
   private val onRequestOrRun: (() -> Unit) -> Unit,
   private val onShowDeniedDialog: () -> Unit,
 ) {
   /**
-   * Runs [onGranted] immediately if [isGranted] is true; shows [PermissionDeniedDialog] if
-   * [isDenied] is already true; otherwise launches the system permission prompt.
+   * Runs [onGranted] immediately if [isGranted] is true; launches the system permission prompt when
+   * [canRequest] is true; otherwise shows [PermissionDeniedDialog].
    */
   fun requestOrRun(onGranted: () -> Unit) {
     onRequestOrRun(onGranted)
@@ -346,9 +398,19 @@ fun rememberPermissionAccessState(kind: PermissionAccessKind): PermissionAccessS
     remember(context, kind, isGranted, flowTrackerVersion, snapshotTrackerVersion, resumeTick) {
       !isGranted && PermissionAccessTracker.isPermissionDenied(context, kind)
     }
+  val canRequest =
+    remember(context, kind, isGranted, flowTrackerVersion, snapshotTrackerVersion, resumeTick) {
+      !isGranted && PermissionAccessTracker.shouldRequestRuntimePermission(context, kind)
+    }
+
+  var isPermissionRequestInFlight by remember { mutableStateOf(false) }
 
   val permissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      if (isPermissionRequestInFlight) {
+        isPermissionRequestInFlight = false
+        PermissionAccessTracker.onPermissionRequestFinished()
+      }
       PermissionAccessTracker.onPermissionResult(context, kind.manifestPermission, granted)
       resumeTick++
       val callback = pendingOnGranted
@@ -359,6 +421,15 @@ fun rememberPermissionAccessState(kind: PermissionAccessKind): PermissionAccessS
         isDialogVisible = true
       }
     }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      if (isPermissionRequestInFlight) {
+        isPermissionRequestInFlight = false
+        PermissionAccessTracker.onPermissionRequestFinished()
+      }
+    }
+  }
 
   if (isDialogVisible) {
     PermissionDeniedDialog(kind = kind, onDismiss = { isDialogVisible = false })
@@ -371,21 +442,33 @@ fun rememberPermissionAccessState(kind: PermissionAccessKind): PermissionAccessS
         val ctx = latestContext
         when {
           PermissionAccessTracker.isPermissionGranted(ctx, kind) -> onGranted()
-          PermissionAccessTracker.isPermissionDenied(ctx, kind) -> isDialogVisible = true
-          else -> {
-            pendingOnGranted = onGranted
-            permissionLauncher.launch(kind.manifestPermission)
+          PermissionAccessTracker.shouldRequestRuntimePermission(ctx, kind) -> {
+            if (!PermissionAccessTracker.isPermissionRequestInFlight()) {
+              pendingOnGranted = onGranted
+              isPermissionRequestInFlight = true
+              PermissionAccessTracker.onPermissionRequestStarted()
+              try {
+                permissionLauncher.launch(kind.manifestPermission)
+              } catch (e: RuntimeException) {
+                pendingOnGranted = null
+                isPermissionRequestInFlight = false
+                PermissionAccessTracker.onPermissionRequestFinished()
+                throw e
+              }
+            }
           }
+          else -> isDialogVisible = true
         }
       }
     }
   val showDeniedDialogFn: () -> Unit = remember { { isDialogVisible = true } }
 
-  return remember(kind, isGranted, isDenied, requestOrRunFn, showDeniedDialogFn) {
+  return remember(kind, isGranted, isDenied, canRequest, requestOrRunFn, showDeniedDialogFn) {
     PermissionAccessState(
       kind = kind,
       isGranted = isGranted,
       isDenied = isDenied,
+      canRequest = canRequest,
       onRequestOrRun = requestOrRunFn,
       onShowDeniedDialog = showDeniedDialogFn,
     )
@@ -495,6 +578,9 @@ internal object AppPermissionSettings {
   }
 
   fun open(context: Context, kind: PermissionAccessKind? = null) {
+    if (kind != null) {
+      PermissionAccessTracker.clearSessionDenial(kind.manifestPermission)
+    }
     val primaryIntent =
       createIntentForPermission(context, kind).apply {
         if (context !is Activity) {

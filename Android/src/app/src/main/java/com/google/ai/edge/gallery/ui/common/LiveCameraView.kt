@@ -179,7 +179,13 @@ fun LiveCameraView(
     )
   }
   var isPermissionDenied by remember {
-    mutableStateOf(PermissionAccessTracker.isPermissionDenied(context, PermissionAccessKind.CAMERA))
+    mutableStateOf(
+      !PermissionAccessTracker.isPermissionGranted(context, PermissionAccessKind.CAMERA) &&
+        !PermissionAccessTracker.shouldRequestRuntimePermission(
+          context,
+          PermissionAccessKind.CAMERA,
+        )
+    )
   }
   val frameSurfaceProvider = (frameMode as? LiveCameraFrameMode.Gpu)?.surfaceProvider
   val useHardwarePreview =
@@ -211,6 +217,7 @@ fun LiveCameraView(
   var imageBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
   var cameraProvider: ProcessCameraProvider? by remember { mutableStateOf(null) }
   var isPermissionRequestInFlight by remember { mutableStateOf(false) }
+  var hasAttemptedPermissionRequest by remember { mutableStateOf(false) }
   val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
   // The photo capture function of the currently bound camera, or null if there is none.
   var photoCaptureProvider by remember { mutableStateOf<(suspend () -> Bitmap?)?>(null) }
@@ -287,8 +294,22 @@ fun LiveCameraView(
         isPermissionDenied = false
         isPermissionGranted = true
       }
-      PermissionAccessTracker.isPermissionDenied(context, PermissionAccessKind.CAMERA) -> {
+      !PermissionAccessTracker.shouldRequestRuntimePermission(
+        context,
+        PermissionAccessKind.CAMERA,
+      ) -> {
         unbindCameraForDeniedPermission()
+      }
+      isPermissionGranted -> {
+        // Permission was revoked or switched to "Ask every time" outside the app; unbind and
+        // reset so the effect requests permission again.
+        photoCaptureProvider = null
+        focusPointController = null
+        cameraProvider?.unbindAll()
+        cameraProvider = null
+        imageBitmap = null
+        isPermissionGranted = false
+        hasAttemptedPermissionRequest = false
       }
     }
   }
@@ -296,7 +317,10 @@ fun LiveCameraView(
   val liveCameraPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
       permissionGranted ->
-      isPermissionRequestInFlight = false
+      if (isPermissionRequestInFlight) {
+        isPermissionRequestInFlight = false
+        PermissionAccessTracker.onPermissionRequestFinished()
+      }
       PermissionAccessTracker.onPermissionResult(
         context,
         Manifest.permission.CAMERA,
@@ -309,6 +333,42 @@ fun LiveCameraView(
       isPermissionGranted = effectiveGranted
     }
 
+  val isAnyPermissionRequestInFlight = PermissionAccessTracker.isPermissionRequestInFlight()
+
+  LaunchedEffect(
+    isPermissionGranted,
+    isPermissionDenied,
+    hasAttemptedPermissionRequest,
+    isAnyPermissionRequestInFlight,
+  ) {
+    when {
+      PermissionAccessTracker.isPermissionGranted(context, PermissionAccessKind.CAMERA) -> {
+        isPermissionDenied = false
+        isPermissionGranted = true
+      }
+      !PermissionAccessTracker.shouldRequestRuntimePermission(
+        context,
+        PermissionAccessKind.CAMERA,
+      ) || hasAttemptedPermissionRequest -> {
+        if (!isPermissionRequestInFlight) {
+          unbindCameraForDeniedPermission()
+        }
+      }
+      !isPermissionRequestInFlight && !isAnyPermissionRequestInFlight -> {
+        isPermissionRequestInFlight = true
+        hasAttemptedPermissionRequest = true
+        PermissionAccessTracker.onPermissionRequestStarted()
+        try {
+          liveCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        } catch (e: RuntimeException) {
+          isPermissionRequestInFlight = false
+          PermissionAccessTracker.onPermissionRequestFinished()
+          throw e
+        }
+      }
+    }
+  }
+
   LaunchedEffect(
     cameraSelector,
     preferredSize,
@@ -320,28 +380,35 @@ fun LiveCameraView(
     previewSurfaceProvider,
     isPermissionGranted,
   ) {
-    when {
-      PermissionAccessTracker.isPermissionGranted(context, PermissionAccessKind.CAMERA) -> {
-        isPermissionDenied = false
-        isPermissionGranted = true
-        bindCamera()
-      }
-      PermissionAccessTracker.isPermissionDenied(context, PermissionAccessKind.CAMERA) -> {
-        unbindCameraForDeniedPermission()
-      }
-      !isPermissionRequestInFlight -> {
-        isPermissionRequestInFlight = true
-        liveCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-      }
+    if (
+      isPermissionGranted &&
+        PermissionAccessTracker.isPermissionGranted(context, PermissionAccessKind.CAMERA)
+    ) {
+      bindCamera()
     }
   }
 
   LaunchedEffect(flowTrackerVersion, snapshotTrackerVersion) { syncCameraPermissionState() }
 
-  LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { syncCameraPermissionState() }
+  LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+    syncCameraPermissionState()
+    // Returning from Settings after clearing a session denial (e.g. switching to "Ask every time")
+    // resets the local denial so the permission effect requests CAMERA once on resume.
+    if (
+      isPermissionDenied &&
+        PermissionAccessTracker.shouldRequestRuntimePermission(context, PermissionAccessKind.CAMERA)
+    ) {
+      isPermissionDenied = false
+      hasAttemptedPermissionRequest = false
+    }
+  }
 
   DisposableEffect(Unit) {
     onDispose {
+      if (isPermissionRequestInFlight) {
+        isPermissionRequestInFlight = false
+        PermissionAccessTracker.onPermissionRequestFinished()
+      }
       // Effects no longer run after disposal, so the callback is told directly.
       currentOnPhotoCaptureProviderChanged(null)
       currentOnFocusPointControllerChanged(null)
