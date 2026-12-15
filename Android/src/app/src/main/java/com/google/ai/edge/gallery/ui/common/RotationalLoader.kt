@@ -113,10 +113,10 @@ fun RotationalLoader(size: Dp) {
       ) {
         val colorIndex =
           when (index) {
-            0 -> 2
+            0 -> 0
             1 -> 1
-            2 -> 0
-            else -> 3
+            2 -> 3
+            else -> 2
           }
         val brush =
           linearGradient(colors = MaterialTheme.customColors.taskBgGradientColors[colorIndex])

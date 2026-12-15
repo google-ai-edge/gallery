@@ -298,8 +298,8 @@ fun HomeScreen(
                     linearGradient(
                       colors =
                         listOf(
-                          MaterialTheme.customColors.taskBgGradientColors[2][0],
-                          MaterialTheme.customColors.taskBgGradientColors[2][1],
+                          MaterialTheme.customColors.taskBgGradientColors[0][0],
+                          MaterialTheme.customColors.taskBgGradientColors[0][1],
                         )
                     ),
                 )

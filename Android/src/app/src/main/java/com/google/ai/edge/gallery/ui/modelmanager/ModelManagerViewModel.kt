@@ -293,16 +293,16 @@ private val PREDEFINED_LLM_TASK_ORDER =
   listOf(
     BuiltInTaskId.LLM_CHAT,
     BuiltInTaskId.LLM_AGENT_CHAT,
+    BuiltInTaskId.LLM_XR_LANGUAGE_TEACHER,
     BuiltInTaskId.SMART_ALBUM,
     BuiltInTaskId.VIDEO_MOMENT_FINDER,
+    BuiltInTaskId.MP_SCRAPBOOK,
+    BuiltInTaskId.DECISION_LAB,
+    BuiltInTaskId.LLM_MOBILE_ACTIONS,
+    BuiltInTaskId.LLM_TINY_GARDEN,
+    BuiltInTaskId.LLM_PROMPT_LAB,
     BuiltInTaskId.LLM_ASK_IMAGE,
     BuiltInTaskId.LLM_ASK_AUDIO,
-    BuiltInTaskId.LLM_PROMPT_LAB,
-    BuiltInTaskId.LLM_TINY_GARDEN,
-    BuiltInTaskId.LLM_MOBILE_ACTIONS,
-    BuiltInTaskId.MP_SCRAPBOOK,
-    BuiltInTaskId.LLM_XR_LANGUAGE_TEACHER,
-    BuiltInTaskId.DECISION_LAB,
   )
 
 private val PREDEFINED_LLM_TASK_ORDER_TASK_SELECTOR =
