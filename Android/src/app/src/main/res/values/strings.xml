@@ -845,6 +845,7 @@
   <!-- Strings for MCP -->
   <string name="mcp" translatable="true" description="Label for the button that opens the Model Context Protocol (MCP) manager. [CHAR_LIMIT=18]">MCP</string>
   <string name="mcp_tool_call_permission_title" translatable="true" description="Title of the dialog asking the user for permission to execute an MCP tool. [CHAR_LIMIT=45]">Permission to call MCP tool?</string>
+  <string name="mcp_tool_server_url_label" translatable="true" description="Label prefixing the endpoint URL of the Model Context Protocol (MCP) server in a tool execution permission dialog. [CHAR_LIMIT=25]">Server URL</string>
   <string name="mcp_tool_name_label" translatable="true" description="Label prefixing the name of the tool requesting execution permission. [CHAR_LIMIT=18]">Tool name</string>
   <string name="mcp_tool_input_label" translatable="true" description="Label prefixing the input arguments being passed to the tool. [CHAR_LIMIT=18]">Input</string>
   <string name="mcp_tool_always_allow" translatable="true" description="Button label to grant permanent permission for the tool to run without asking again. [CHAR_LIMIT=23]">Always allow</string>

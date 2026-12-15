@@ -155,11 +155,13 @@ class AskSensitiveDataPermissionAction(
 /**
  * Emitted to request user permission for a specific Model Context Protocol (MCP) tool invocation.
  *
+ * @property serverUrl The URL of the MCP server hosting the tool about to be executed.
  * @property toolName The name of the MCP tool about to be executed.
  * @property argument The JSON string of arguments to be passed to the MCP tool.
  * @property result Completed with the user's decision ([PermissionResult]).
  */
 class AskMcpToolCallPermissionAction(
+  val serverUrl: String,
   val toolName: String,
   val argument: String,
   val result: CompletableDeferred<PermissionResult> = CompletableDeferred(),

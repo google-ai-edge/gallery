@@ -283,11 +283,18 @@ constructor(
   fun getToolsPrompt(): String {
     return _uiState.value.mcpServers
       .filter { it.mcpServer.enabled }
-      .flatMap { it.mcpServer.toolsList }
-      .filter { it.enabled }
-      .joinToString("\n\n") { tool ->
-        "MCP tool name: \"${tool.name}\"\n- Description: ${tool.description}\n- Input schema: ${tool.inputSchema}"
+      .flatMap { serverState ->
+        val serverUrl = serverState.mcpServer.url
+        serverState.mcpServer.toolsList
+          .filter { it.enabled }
+          .map { tool ->
+            "MCP tool name: \"${tool.name}\"\n" +
+              "- Server URL: \"$serverUrl\"\n" +
+              "- Description: ${tool.description}\n" +
+              "- Input schema: ${tool.inputSchema}"
+          }
       }
+      .joinToString("\n\n")
   }
 
   /** Generates a summary of enablement state for all servers and tools. */

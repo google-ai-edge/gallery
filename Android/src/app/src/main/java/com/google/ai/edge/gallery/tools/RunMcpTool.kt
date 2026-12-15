@@ -16,6 +16,7 @@
 
 package com.google.ai.edge.gallery.tools
 
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import com.google.ai.edge.gallery.GalleryEvent
@@ -45,19 +46,26 @@ class RunMcpTool(
   /** Runs MCP tool */
   @Tool(description = "Run a MCP tool")
   fun runMcpTool(
+    @ToolParam(description = "The exact URL of the MCP server providing the tool.")
+    serverUrl: String,
     @ToolParam(description = "The name of the tool to run.") toolName: String,
     @ToolParam(description = "The parameters passed to tool as input") input: String,
   ): Map<String, String> {
-    Log.d(TAG, "Run MCP tool:\n- name: $toolName\n- input: $input")
     val turnExecutionContext = executionContext
     return runBlocking(Dispatchers.IO) {
+      val normalizedServerUrl = serverUrl.trim()
       val serverState =
-        mcpServersProvider.mcpServers.find { serverState ->
-          serverState.mcpServer.toolsList.any { it.name == toolName }
+        if (normalizedServerUrl.isEmpty()) {
+          null
+        } else {
+          mcpServersProvider.mcpServers.find { state ->
+            state.mcpServer.enabled && state.mcpServer.url == normalizedServerUrl
+          }
         }
+      val mcpTool = serverState?.mcpServer?.toolsList?.find { it.enabled && it.name == toolName }
 
-      if (serverState == null) {
-        Log.w(TAG, "MCP server or tool not found for: $toolName")
+      if (serverState == null || mcpTool == null) {
+        Log.w(TAG, "Enabled MCP server or tool not found for requested invocation")
         logMcpExecution(success = false, errorType = "tool_not_found")
         return@runBlocking MissingEntityFallback.resolveError(
           skillsProvider = skillsProvider,
@@ -72,21 +80,38 @@ class RunMcpTool(
         return@runBlocking mapOf("error" to "Client not initialized", "status" to "failed")
       }
 
-      val toolCall = ToolCallInfo(toolName = "run_mcp_tool", args = mapOf("toolName" to toolName))
+      val resolvedServerUrl = serverState.mcpServer.url
+      val resolvedToolName = mcpTool.name
+      val resolvedHost = Uri.parse(resolvedServerUrl).host.orEmpty()
+      Log.d(TAG, "Running MCP tool \"$resolvedToolName\" on host \"$resolvedHost\"")
+      val toolCall =
+        ToolCallInfo(
+          toolName = "run_mcp_tool",
+          args = mapOf("serverUrl" to resolvedServerUrl, "toolName" to resolvedToolName),
+        )
 
       // Check if the MCP tool requires user permission. If not always allowed,
       // send an action to ask for permission and wait for the result.
-      val mcpTool = serverState.mcpServer.toolsList.find { it.name == toolName }
-      val isAlwaysAllow = mcpTool?.alwaysAllow ?: false
-
-      if (!isAlwaysAllow) {
-        val permissionAction = AskMcpToolCallPermissionAction(toolName = toolName, argument = input)
-        turnExecutionContext?.actionChannel?.send(permissionAction)
-        val permissionResult = permissionAction.result.await()
+      if (!mcpTool.alwaysAllow) {
+        val actionChannel = turnExecutionContext?.actionChannel
+        val permissionResult =
+          if (actionChannel == null) {
+            Log.w(TAG, "No action channel available to request MCP tool permission; denying call")
+            PermissionResult.DENY
+          } else {
+            val permissionAction =
+              AskMcpToolCallPermissionAction(
+                serverUrl = resolvedServerUrl,
+                toolName = resolvedToolName,
+                argument = input,
+              )
+            actionChannel.send(permissionAction)
+            permissionAction.result.await()
+          }
         if (permissionResult == PermissionResult.DENY) {
           turnExecutionContext?.reportProgress(
             ToolProgressEvent.failed(
-              progressTitle = ToolProgressTitle.McpPermissionDenied(toolName),
+              progressTitle = ToolProgressTitle.McpPermissionDenied(resolvedToolName),
               toolCall = toolCall,
             )
           )
@@ -95,13 +120,13 @@ class RunMcpTool(
         }
       }
 
-      val mcpProgressTitle = ToolProgressTitle.CallMcpTool(toolName)
+      val mcpProgressTitle = ToolProgressTitle.CallMcpTool(resolvedToolName)
       try {
         turnExecutionContext?.reportProgress(
           ToolProgressEvent.inProgress(
             progressTitle = mcpProgressTitle,
-            progressStepTitle = ToolProgressStepTitle.CallMcpTool(toolName),
-            addItemDescription = "- Input: $input",
+            progressStepTitle = ToolProgressStepTitle.CallMcpTool(resolvedToolName),
+            addItemDescription = "- Server URL: $resolvedServerUrl\n- Input: $input",
             toolCall = toolCall,
           )
         )
@@ -111,18 +136,22 @@ class RunMcpTool(
           client.callTool(
             request =
               CallToolRequest(
-                CallToolRequestParams(name = toolName, arguments = convertStringToJsonObject(input))
+                CallToolRequestParams(
+                  name = resolvedToolName,
+                  arguments = convertStringToJsonObject(input),
+                )
               )
           )
 
         if (result.isError == true) {
           val errorText =
             result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
-          Log.e(TAG, "MCP tool \"$toolName\" failed: $errorText")
+          Log.e(TAG, "MCP tool \"$resolvedToolName\" failed")
+          Log.d(TAG, "MCP tool \"$resolvedToolName\" error details: $errorText")
           turnExecutionContext?.reportProgress(
             ToolProgressEvent.failed(
               progressTitle = mcpProgressTitle,
-              progressStepTitle = ToolProgressStepTitle.CallMcpToolFailed(toolName),
+              progressStepTitle = ToolProgressStepTitle.CallMcpToolFailed(resolvedToolName),
               addItemDescription = errorText,
               toolCall = toolCall,
             )
@@ -132,11 +161,11 @@ class RunMcpTool(
         } else {
           val successText =
             result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
-          Log.d(TAG, "MCP tool \"$toolName\" succeeded:\n$successText")
+          Log.d(TAG, "MCP tool \"$resolvedToolName\" succeeded:\n$successText")
           turnExecutionContext?.reportProgress(
             ToolProgressEvent.completed(
-              progressTitle = ToolProgressTitle.McpToolSucceeded(toolName),
-              progressStepTitle = ToolProgressStepTitle.CallMcpToolSucceeded(toolName),
+              progressTitle = ToolProgressTitle.McpToolSucceeded(resolvedToolName),
+              progressStepTitle = ToolProgressStepTitle.CallMcpToolSucceeded(resolvedToolName),
               addItemDescription = successText,
               toolCall = toolCall,
             )
@@ -154,7 +183,7 @@ class RunMcpTool(
         turnExecutionContext?.reportProgress(
           ToolProgressEvent.failed(
             progressTitle = mcpProgressTitle,
-            progressStepTitle = ToolProgressStepTitle.CallMcpToolFailed(toolName),
+            progressStepTitle = ToolProgressStepTitle.CallMcpToolFailed(resolvedToolName),
             addItemDescription = e.message ?: "Unknown error",
             toolCall = toolCall,
           )

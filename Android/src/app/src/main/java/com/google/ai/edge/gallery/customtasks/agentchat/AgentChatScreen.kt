@@ -343,104 +343,105 @@ fun AgentChatScreen(
     composableBelowMessageList = { model ->
       val actionChannel = agentTools.receiveActionChannel
       LaunchedEffect(actionChannel) {
-        for (action in actionChannel) {
-          Log.d(TAG, "Handling action: $action")
-          // Clear preparing on any interactive tool action so the Stop button is not hidden while
-          // waiting on permission, consent, or secret dialogs before ToolProgress is emitted.
-          viewModel.setPreparing(false)
-          when (action) {
-            is CallJsToolAction -> {
-              val skillName =
-                action.skillName.ifEmpty {
-                  if ("/skills/" in action.url) {
-                    action.url.substringAfter("/skills/").substringBefore("/")
-                  } else if (action.url.startsWith(LOCAL_URL_BASE + "/")) {
-                    action.url.substringAfter(LOCAL_URL_BASE + "/").substringBefore("/")
-                  } else {
-                    action.url
-                  }
-                }
-              val skill = skillManagerViewModel.getSkill(name = skillName)
-              val skillId = skill?.let { skillManagerViewModel.getSkillShortId(it) } ?: "xxxx"
-              val skillOrigin = WebViewUrlPolicy.extractHttpsOrigin(action.url)
-              if (skillOrigin == null) {
-                Log.w(
-                  TAG,
-                  "Blocked skill execution with invalid or non-HTTPS URL, scheme: ${action.url.toUri().scheme}",
-                )
-                action.result.complete("{\"error\": \"Skill URL must be a valid HTTPS URL.\"}")
-                continue
-              }
-              val activeWebView = webViewRef
-              if (activeWebView == null) {
-                action.result.complete("{\"error\": \"Skill WebView is not initialized.\"}")
-                continue
-              }
-              try {
-                // Lock navigation to the skill's HTTPS origin and attach bridge for this
-                // invocation.
-                chatWebViewClient.allowedOrigin = skillOrigin
-                attachJsBridge(activeWebView, chatViewJavascriptInterface)
-
-                val completedInTime =
-                  withTimeoutOrNull(60_000L) {
-                    // Load url.
-                    suspendCancellableCoroutine<Unit> { continuation ->
-                      continuation.invokeOnCancellation {
-                        chatWebViewClient.setPageLoadListener(null)
-                      }
-                      chatWebViewClient.setPageLoadListener {
-                        chatWebViewClient.setPageLoadListener(null)
-                        if (continuation.isActive) {
-                          continuation.resume(Unit)
-                        }
-                      }
-                      Log.d(TAG, "Loading url: ${action.url}")
-                      activeWebView.loadUrl(action.url)
-                    }
-
-                    val loadedOrigin = WebViewUrlPolicy.extractHttpsOrigin(activeWebView.url)
-                    if (loadedOrigin != skillOrigin) {
-                      Log.w(
-                        TAG,
-                        "Aborting JS execution: loaded origin $loadedOrigin does not match $skillOrigin",
-                      )
-                      action.result.complete(
-                        "{\"error\": \"Skill WebView navigated away from expected origin.\"}"
-                      )
+        try {
+          for (action in actionChannel) {
+            Log.d(TAG, "Handling action: $action")
+            // Clear preparing on any interactive tool action so the Stop button is not hidden while
+            // waiting on permission, consent, or secret dialogs before ToolProgress is emitted.
+            viewModel.setPreparing(false)
+            when (action) {
+              is CallJsToolAction -> {
+                val skillName =
+                  action.skillName.ifEmpty {
+                    if ("/skills/" in action.url) {
+                      action.url.substringAfter("/skills/").substringBefore("/")
+                    } else if (action.url.startsWith(LOCAL_URL_BASE + "/")) {
+                      action.url.substringAfter(LOCAL_URL_BASE + "/").substringBefore("/")
                     } else {
-                      // Execute JS with a one-shot invocation token gated on the active skill
-                      // origin.
-                      Log.d(TAG, "Start to run js")
-                      val invocationToken = UUID.randomUUID().toString()
-                      chatViewJavascriptInterface.bindInvocation(invocationToken) { result ->
-                        Log.d(TAG, "Got result:\n$result")
-                        if (!action.result.complete(result)) {
-                          return@bindInvocation
+                      action.url
+                    }
+                  }
+                val skill = skillManagerViewModel.getSkill(name = skillName)
+                val skillId = skill?.let { skillManagerViewModel.getSkillShortId(it) } ?: "xxxx"
+                val skillOrigin = WebViewUrlPolicy.extractHttpsOrigin(action.url)
+                if (skillOrigin == null) {
+                  Log.w(
+                    TAG,
+                    "Blocked skill execution with invalid or non-HTTPS URL, scheme: ${action.url.toUri().scheme}",
+                  )
+                  action.result.complete("{\"error\": \"Skill URL must be a valid HTTPS URL.\"}")
+                  continue
+                }
+                val activeWebView = webViewRef
+                if (activeWebView == null) {
+                  action.result.complete("{\"error\": \"Skill WebView is not initialized.\"}")
+                  continue
+                }
+                try {
+                  // Lock navigation to the skill's HTTPS origin and attach bridge for this
+                  // invocation.
+                  chatWebViewClient.allowedOrigin = skillOrigin
+                  attachJsBridge(activeWebView, chatViewJavascriptInterface)
+
+                  val completedInTime =
+                    withTimeoutOrNull(60_000L) {
+                      // Load url.
+                      suspendCancellableCoroutine<Unit> { continuation ->
+                        continuation.invokeOnCancellation {
+                          chatWebViewClient.setPageLoadListener(null)
                         }
-                        val isSuccess = "\"error\":" !in result
-                        val errorType = if (isSuccess) "" else "js_error"
-                        Log.d(
-                          TAG,
-                          "Analytics: skill_execution, capability_name=${task.id}, skill_name=$skillName, success=$isSuccess, error_type=$errorType",
-                        )
-                        firebaseAnalytics?.logEvent(
-                          GalleryEvent.SKILL_EXECUTION.id,
-                          Bundle().apply {
-                            putString("capability_name", task.id)
-                            putString("skill_name", skillName)
-                            putString("skill_id", skillId)
-                            putBoolean("success", isSuccess)
-                            putString("error_type", errorType)
-                          },
-                        )
+                        chatWebViewClient.setPageLoadListener {
+                          chatWebViewClient.setPageLoadListener(null)
+                          if (continuation.isActive) {
+                            continuation.resume(Unit)
+                          }
+                        }
+                        Log.d(TAG, "Loading url: ${action.url}")
+                        activeWebView.loadUrl(action.url)
                       }
 
-                      val safeToken = JSONObject.quote(invocationToken)
-                      val safeData = JSONObject.quote(action.data)
-                      val safeSecret = JSONObject.quote(action.secret)
-                      val script =
-                        """
+                      val loadedOrigin = WebViewUrlPolicy.extractHttpsOrigin(activeWebView.url)
+                      if (loadedOrigin != skillOrigin) {
+                        Log.w(
+                          TAG,
+                          "Aborting JS execution: loaded origin $loadedOrigin does not match $skillOrigin",
+                        )
+                        action.result.complete(
+                          "{\"error\": \"Skill WebView navigated away from expected origin.\"}"
+                        )
+                      } else {
+                        // Execute JS with a one-shot invocation token gated on the active skill
+                        // origin.
+                        Log.d(TAG, "Start to run js")
+                        val invocationToken = UUID.randomUUID().toString()
+                        chatViewJavascriptInterface.bindInvocation(invocationToken) { result ->
+                          Log.d(TAG, "Got result:\n$result")
+                          if (!action.result.complete(result)) {
+                            return@bindInvocation
+                          }
+                          val isSuccess = "\"error\":" !in result
+                          val errorType = if (isSuccess) "" else "js_error"
+                          Log.d(
+                            TAG,
+                            "Analytics: skill_execution, capability_name=${task.id}, skill_name=$skillName, success=$isSuccess, error_type=$errorType",
+                          )
+                          firebaseAnalytics?.logEvent(
+                            GalleryEvent.SKILL_EXECUTION.id,
+                            Bundle().apply {
+                              putString("capability_name", task.id)
+                              putString("skill_name", skillName)
+                              putString("skill_id", skillId)
+                              putBoolean("success", isSuccess)
+                              putString("error_type", errorType)
+                            },
+                          )
+                        }
+
+                        val safeToken = JSONObject.quote(invocationToken)
+                        val safeData = JSONObject.quote(action.data)
+                        val safeSecret = JSONObject.quote(action.secret)
+                        val script =
+                          """
                         (async function() {
                             var startTs = Date.now();
                             while(true) {
@@ -465,18 +466,40 @@ fun AgentChatScreen(
                             }
                         })()
                         """
-                          .trimIndent()
-                      activeWebView.evaluateJavascript(script, null)
-                      action.result.join()
+                            .trimIndent()
+                        activeWebView.evaluateJavascript(script, null)
+                        action.result.join()
+                      }
+                      true
                     }
-                    true
-                  }
 
-                if (completedInTime == null && !action.result.isCompleted) {
-                  Log.e(TAG, "JS Execution timed out, completing with error.")
+                  if (completedInTime == null && !action.result.isCompleted) {
+                    Log.e(TAG, "JS Execution timed out, completing with error.")
+                    Log.d(
+                      TAG,
+                      "Analytics: skill_execution, capability_name=${task.id}, skill_name=$skillName, success=false, error_type=timeout",
+                    )
+                    firebaseAnalytics?.logEvent(
+                      GalleryEvent.SKILL_EXECUTION.id,
+                      Bundle().apply {
+                        putString("capability_name", task.id)
+                        putString("skill_name", skillName)
+                        putString("skill_id", skillId)
+                        putBoolean("success", false)
+                        putString("error_type", "timeout")
+                      },
+                    )
+                    action.result.complete(
+                      "{\"error\": \"Skill execution timed out. Please check network connection.\"}"
+                    )
+                  }
+                } catch (e: CancellationException) {
+                  action.result.cancel(e)
+                  throw e
+                } catch (e: Exception) {
                   Log.d(
                     TAG,
-                    "Analytics: skill_execution, capability_name=${task.id}, skill_name=$skillName, success=false, error_type=timeout",
+                    "Analytics: skill_execution, capability_name=${task.id}, skill_name=$skillName, success=false, error_type=exception",
                   )
                   firebaseAnalytics?.logEvent(
                     GalleryEvent.SKILL_EXECUTION.id,
@@ -485,59 +508,43 @@ fun AgentChatScreen(
                       putString("skill_name", skillName)
                       putString("skill_id", skillId)
                       putBoolean("success", false)
-                      putString("error_type", "timeout")
+                      putString("error_type", "exception")
                     },
                   )
-                  action.result.complete(
-                    "{\"error\": \"Skill execution timed out. Please check network connection.\"}"
-                  )
+                  action.result.completeExceptionally(e)
+                } finally {
+                  chatWebViewClient.setPageLoadListener(null)
+                  chatViewJavascriptInterface.clearInvocation()
+                  chatWebViewClient.allowedOrigin = null
+                  activeWebView.removeJavascriptInterface(JS_BRIDGE_NAME)
+                  activeWebView.loadUrl("about:blank")
                 }
-              } catch (e: CancellationException) {
-                action.result.cancel(e)
-                throw e
-              } catch (e: Exception) {
-                Log.d(
-                  TAG,
-                  "Analytics: skill_execution, capability_name=${task.id}, skill_name=$skillName, success=false, error_type=exception",
-                )
-                firebaseAnalytics?.logEvent(
-                  GalleryEvent.SKILL_EXECUTION.id,
-                  Bundle().apply {
-                    putString("capability_name", task.id)
-                    putString("skill_name", skillName)
-                    putString("skill_id", skillId)
-                    putBoolean("success", false)
-                    putString("error_type", "exception")
-                  },
-                )
-                action.result.completeExceptionally(e)
-              } finally {
-                chatWebViewClient.setPageLoadListener(null)
-                chatViewJavascriptInterface.clearInvocation()
-                chatWebViewClient.allowedOrigin = null
-                activeWebView.removeJavascriptInterface(JS_BRIDGE_NAME)
-                activeWebView.loadUrl("about:blank")
+              }
+              is AskInfoToolAction -> {
+                currentAskInfoAction = action
+                askInfoInputValue = "" // Reset input
+                showAskInfoDialog = true
+              }
+              is RequestPermissionToolAction -> {
+                currentPermissionAction = action
+                permissionLauncher.launch(action.permission)
+              }
+              is AskMcpToolCallPermissionAction -> {
+                // Deny a pending prompt that is being replaced before recomposition so its tool
+                // does not wait forever.
+                currentMcpPermissionAction?.result?.complete(PermissionResult.DENY)
+                currentMcpPermissionAction = action
+              }
+              is AskSensitiveDataPermissionAction -> {
+                // Deny a pending prompt that is being replaced, e.g. when two prompts arrive before
+                // recomposition, so its tool does not wait forever.
+                currentSensitiveDataPermissionAction?.result?.complete(SensitiveDataDecision.DENY)
+                currentSensitiveDataPermissionAction = action
               }
             }
-            is AskInfoToolAction -> {
-              currentAskInfoAction = action
-              askInfoInputValue = "" // Reset input
-              showAskInfoDialog = true
-            }
-            is RequestPermissionToolAction -> {
-              currentPermissionAction = action
-              permissionLauncher.launch(action.permission)
-            }
-            is AskMcpToolCallPermissionAction -> {
-              currentMcpPermissionAction = action
-            }
-            is AskSensitiveDataPermissionAction -> {
-              // Deny a pending prompt that is being replaced, e.g. when two prompts arrive before
-              // recomposition, so its tool does not wait forever.
-              currentSensitiveDataPermissionAction?.result?.complete(SensitiveDataDecision.DENY)
-              currentSensitiveDataPermissionAction = action
-            }
           }
+        } finally {
+          currentMcpPermissionAction?.result?.complete(PermissionResult.DENY)
         }
       }
 
@@ -730,26 +737,26 @@ fun AgentChatScreen(
     )
   }
 
-  if (currentMcpPermissionAction != null) {
-    val action = currentMcpPermissionAction!!
+  currentMcpPermissionAction?.let { action ->
+    // If the screen goes away before the user answers, deny so that the waiting tool does not
+    // block forever. Completing an already completed action is a no-op.
+    DisposableEffect(action) { onDispose { action.result.complete(PermissionResult.DENY) } }
     McpToolCallPermissionDialog(
+      serverUrl = action.serverUrl,
       toolName = action.toolName,
       argument = action.argument,
       onResult = { result ->
-        action.result.complete(result)
-        if (result == PermissionResult.ALWAYS_ALLOW) {
-          val serverState =
-            mcpManagerViewModel.uiState.value.mcpServers.find { serverState ->
-              serverState.mcpServer.toolsList.any { it.name == action.toolName }
-            }
-          serverState?.mcpServer?.url?.let { url ->
-            mcpManagerViewModel.setMcpToolAlwaysAllow(
-              url = url,
-              toolName = action.toolName,
-              alwaysAllow = true,
-            )
-          }
+        if (currentMcpPermissionAction !== action || action.result.isCompleted) {
+          return@McpToolCallPermissionDialog
         }
+        if (result == PermissionResult.ALWAYS_ALLOW && action.serverUrl.isNotEmpty()) {
+          mcpManagerViewModel.setMcpToolAlwaysAllow(
+            url = action.serverUrl,
+            toolName = action.toolName,
+            alwaysAllow = true,
+          )
+        }
+        action.result.complete(result)
         currentMcpPermissionAction = null
       },
     )

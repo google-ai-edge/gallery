@@ -93,6 +93,7 @@ const val DEFAULT_SYSTEM_PROMPT =
   4. Find the most relevant tool from the --- MCP TOOLS --- list.
 
   5. Call the `runMcpTool` tool with the following parameters:
+     - `serverUrl`: The exact server URL from the tool entry above.
      - `toolName`: The name of the tool to run. Use the exact name from the list above. Do not hallucinate the name. Pay attention to casing and plurals.
      - `input`: The input JSON object that matches the tool's expected input schema.
 

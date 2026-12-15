@@ -42,6 +42,7 @@ import org.json.JSONObject
 /** A dialog that prompts the user for permission to execute a MCP tool call. */
 @Composable
 fun McpToolCallPermissionDialog(
+  serverUrl: String,
   toolName: String,
   argument: String,
   onResult: (PermissionResult) -> Unit,
@@ -62,6 +63,18 @@ fun McpToolCallPermissionDialog(
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Text(
+            text = stringResource(R.string.mcp_tool_server_url_label),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+          )
+          Text(
+            text = serverUrl,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+          )
+        }
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
           Text(
             text = stringResource(R.string.mcp_tool_name_label),
