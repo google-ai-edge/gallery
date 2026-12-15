@@ -112,11 +112,15 @@ enum class SpeechLanguageOverlapIssue {
  * @property shared BCP-47 tags of the languages both models support.
  * @property issue Blocking issue preventing launch, or `null` when compatible. Defaults to
  *   [SpeechLanguageOverlapIssue.NO_SHARED_LANGUAGES] when [shared] is empty.
+ * @property requiredSystemLanguages Minimum installed on-device languages required when [issue] is
+ *   [SpeechLanguageOverlapIssue.SYSTEM_ASR_INSUFFICIENT_LANGUAGES] or
+ *   [SpeechLanguageOverlapIssue.SYSTEM_TTS_INSUFFICIENT_LANGUAGES], or `0` otherwise.
  */
 data class SpeechLanguageOverlap(
   val shared: List<String>,
   val issue: SpeechLanguageOverlapIssue? =
     if (shared.isEmpty()) SpeechLanguageOverlapIssue.NO_SHARED_LANGUAGES else null,
+  val requiredSystemLanguages: Int = 0,
 ) {
   val isBlocking: Boolean
     get() = issue != null || shared.isEmpty()

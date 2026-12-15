@@ -693,11 +693,23 @@ private fun SpeechLanguageOverlapBanner(
     when (issue) {
       SpeechLanguageOverlapIssue.SYSTEM_ASR_INSUFFICIENT_LANGUAGES ->
         AnnotatedString(
-          stringResource(R.string.model_selection_system_asr_insufficient_languages_banner)
+          stringResource(
+            if (overlap.requiredSystemLanguages == 1) {
+              R.string.model_selection_system_asr_no_installed_languages_banner
+            } else {
+              R.string.model_selection_system_asr_insufficient_languages_banner
+            }
+          )
         )
       SpeechLanguageOverlapIssue.SYSTEM_TTS_INSUFFICIENT_LANGUAGES ->
         AnnotatedString(
-          stringResource(R.string.model_selection_system_tts_insufficient_languages_banner)
+          stringResource(
+            if (overlap.requiredSystemLanguages == 1) {
+              R.string.tts_config_missing_offline_voice_banner_generic
+            } else {
+              R.string.model_selection_system_tts_insufficient_languages_banner
+            }
+          )
         )
       SpeechLanguageOverlapIssue.NO_SHARED_LANGUAGES ->
         AnnotatedString(stringResource(R.string.model_selection_no_shared_languages_banner))

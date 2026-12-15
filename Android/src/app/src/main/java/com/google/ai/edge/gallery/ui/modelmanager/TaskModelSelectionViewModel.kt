@@ -1709,6 +1709,7 @@ internal fun evaluateSpeechLanguageOverlap(
           return SpeechLanguageOverlap(
             shared = emptyList(),
             issue = SpeechLanguageOverlapIssue.SYSTEM_ASR_INSUFFICIENT_LANGUAGES,
+            requiredSystemLanguages = minSystemLanguages,
           )
         }
       }
@@ -1721,6 +1722,7 @@ internal fun evaluateSpeechLanguageOverlap(
           return SpeechLanguageOverlap(
             shared = emptyList(),
             issue = SpeechLanguageOverlapIssue.SYSTEM_TTS_INSUFFICIENT_LANGUAGES,
+            requiredSystemLanguages = minSystemLanguages,
           )
         }
       }
