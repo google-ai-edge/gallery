@@ -158,7 +158,8 @@ fun ModelNameAndStatus(
       )
     }
 
-    // Model name and optional ASR/TTS modality badge.
+    // Model name and optional ASR/TTS modality badge. The badge lines up with the name's first
+    // line, also when the name wraps onto more lines.
     Row(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -166,16 +167,19 @@ fun ModelNameAndStatus(
     ) {
       Text(
         model.displayName.ifEmpty { model.name },
-        maxLines = if (isExpanded) Int.MAX_VALUE else 1,
-        overflow = if (isExpanded) TextOverflow.Clip else TextOverflow.MiddleEllipsis,
+        // Collapsed cards wrap long model names onto a second line instead of cutting out their
+        // middle.
+        maxLines = if (isExpanded) Int.MAX_VALUE else 2,
+        overflow = if (isExpanded) TextOverflow.Clip else TextOverflow.Ellipsis,
         style = MaterialTheme.typography.titleMedium,
-        modifier = Modifier.weight(1f, fill = false),
+        modifier = Modifier.weight(1f, fill = false).alignByBaseline(),
       )
       when (model.modelType) {
         ModelType.ASR -> {
           Box(
             modifier =
-              Modifier.background(
+              Modifier.alignByBaseline()
+                .background(
                   color = MaterialTheme.colorScheme.secondaryContainer,
                   shape = RoundedCornerShape(6.dp),
                 )
@@ -191,7 +195,8 @@ fun ModelNameAndStatus(
         ModelType.TTS -> {
           Box(
             modifier =
-              Modifier.background(
+              Modifier.alignByBaseline()
+                .background(
                   color = MaterialTheme.colorScheme.tertiaryContainer,
                   shape = RoundedCornerShape(6.dp),
                 )
