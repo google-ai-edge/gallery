@@ -21,9 +21,17 @@
     <cloud-backup>
         <!-- Exclude large device-bound on-device inference cache directory from cloud backup. -->
         <exclude domain="file" path=".mlkit_prefix_cache/" />
+        <!-- Exclude encrypted UserData DataStore (credentials, secrets, MCP auth, chat sessions) and
+             its atomic-write temp file from cloud backup; its AndroidKeyStore key is device-bound. -->
+        <exclude domain="file" path="datastore/user_data.pb" />
+        <exclude domain="file" path="datastore/user_data.pb.tmp" />
     </cloud-backup>
     <device-transfer>
         <!-- Exclude device-bound on-device inference cache directory from device transfer. -->
         <exclude domain="file" path=".mlkit_prefix_cache/" />
+        <!-- Exclude encrypted UserData DataStore (credentials, secrets, MCP auth, chat sessions) and
+             its atomic-write temp file from device transfer; its AndroidKeyStore key is device-bound. -->
+        <exclude domain="file" path="datastore/user_data.pb" />
+        <exclude domain="file" path="datastore/user_data.pb.tmp" />
     </device-transfer>
 </data-extraction-rules>
