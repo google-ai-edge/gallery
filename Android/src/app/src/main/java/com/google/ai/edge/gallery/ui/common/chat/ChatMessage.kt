@@ -22,6 +22,7 @@ import android.util.Log
 import androidx.annotation.StringRes
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.Dp
+import com.google.ai.edge.gallery.agent.sessions.ContextCompactionAlgorithm
 import com.google.ai.edge.gallery.agent.sessions.formatAttachedFilePrompt
 import com.google.ai.edge.gallery.common.Classification
 import com.google.ai.edge.gallery.data.Model
@@ -120,10 +121,17 @@ class ChatMessageConfigValuesChange(
 ) : ChatMessage(type = ChatMessageType.CONFIG_VALUES_CHANGE, side = ChatSide.SYSTEM)
 
 /** Chat message for showing a horizontal divider with centered text. */
-class ChatMessageDivider(@StringRes val textResId: Int = 0, val text: String = "") :
-  ChatMessage(type = ChatMessageType.DIVIDER, side = ChatSide.SYSTEM) {
+class ChatMessageDivider(
+  @StringRes val textResId: Int = 0,
+  val text: String = "",
+  val compactionAlgorithm: ContextCompactionAlgorithm? = null,
+) : ChatMessage(type = ChatMessageType.DIVIDER, side = ChatSide.SYSTEM) {
   override fun clone(): ChatMessageDivider {
-    return ChatMessageDivider(textResId = textResId, text = text)
+    return ChatMessageDivider(
+      textResId = textResId,
+      text = text,
+      compactionAlgorithm = compactionAlgorithm,
+    )
   }
 }
 

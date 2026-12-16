@@ -46,9 +46,11 @@ import com.google.ai.edge.gallery.di.IoDispatcher
 import com.google.ai.edge.gallery.proto.ChatSessionProto
 import com.google.ai.edge.gallery.tools.ProgressPanelStatus
 import com.google.ai.edge.gallery.tools.ToolAction
+import com.google.ai.edge.gallery.ui.common.chat.ChatMessage
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageAudioClip
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageError
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageFile
+import com.google.ai.edge.gallery.ui.common.chat.ChatMessageImage
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageInfo
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageLoading
 import com.google.ai.edge.gallery.ui.common.chat.ChatMessageMapper
@@ -262,11 +264,45 @@ open class LlmChatViewModelBase(
           // The messages of the current turn (its attached files followed by its text, if any) have
           // already been added to the chat, but they are sent with this request rather than seeded.
           val currentTurnMessageCount = files.size + (if (normalizedInput.isNotEmpty()) 1 else 0)
+          val currentMessages = uiState.value.messagesByModel[model.name] ?: emptyList()
+          val isSeededMessage: (ChatMessage) -> Boolean = {
+            it is ChatMessageText || it is ChatMessageFile
+          }
+          val seededMessageCount =
+            if (currentTurnMessageCount > 0) {
+              val seededIndices =
+                currentMessages.indices.filter { isSeededMessage(currentMessages[it]) }
+              if (seededIndices.size >= currentTurnMessageCount) {
+                seededIndices[seededIndices.size - currentTurnMessageCount]
+              } else {
+                seededIndices.firstOrNull() ?: currentMessages.size
+              }
+            } else {
+              currentMessages.size
+            }
+          // Step back over the pending turn's media messages, appended before files/text in
+          // createMessagesToSend (image -> audio -> files -> text).
+          var turnStartIndex = seededMessageCount
+          var remainingAudio = audioMessages.size
+          while (
+            remainingAudio > 0 &&
+              turnStartIndex > 0 &&
+              currentMessages[turnStartIndex - 1] is ChatMessageAudioClip
+          ) {
+            turnStartIndex--
+            remainingAudio--
+          }
+          if (
+            images.isNotEmpty() &&
+              turnStartIndex > 0 &&
+              currentMessages[turnStartIndex - 1] is ChatMessageImage
+          ) {
+            turnStartIndex--
+          }
           val initialMessages =
-            (uiState.value.messagesByModel[model.name] ?: emptyList())
-              .filter { it is ChatMessageText || it is ChatMessageFile }
-              .dropLast(currentTurnMessageCount)
-              .mapNotNull { convertToLitertMessage(it) }
+            currentMessages.take(turnStartIndex).filter(isSeededMessage).mapNotNull {
+              convertToLitertMessage(it)
+            }
           val resetOptions = sessionResetOptionsByModel[model.name]
           try {
             val systemInstruction =
@@ -312,7 +348,11 @@ open class LlmChatViewModelBase(
               // it.
               persistCurrentSession(model = model, taskId = currentTaskId)
             }
-            compactSeededHistoryIfNeeded(model = model, taskId = currentTaskId)
+            compactSeededHistoryIfNeeded(
+              model = model,
+              taskId = currentTaskId,
+              dividerIndex = turnStartIndex,
+            )
           }
         }
 
@@ -732,12 +772,17 @@ open class LlmChatViewModelBase(
    * compactor estimates the token usage from the persisted session; any history that is not
    * persisted yet must be persisted before calling this.
    */
-  private suspend fun compactSeededHistoryIfNeeded(model: Model, taskId: String) {
+  private suspend fun compactSeededHistoryIfNeeded(
+    model: Model,
+    taskId: String,
+    dividerIndex: Int? = null,
+  ) {
     executeCompactContext(
       model = model,
       taskId = taskId,
       triggerType = ContextCompactionTriggerType.AUTO,
       source = ContextCompactionSource.CHAT_HISTORY,
+      dividerIndex = dividerIndex,
     )
   }
 

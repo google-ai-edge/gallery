@@ -24,6 +24,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.ai.edge.gallery.GalleryEvent
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.agent.AgentRuntimeExecutor
+import com.google.ai.edge.gallery.agent.sessions.ContextCompactionAlgorithm
 import com.google.ai.edge.gallery.agent.sessions.ContextCompactionOutcome
 import com.google.ai.edge.gallery.agent.sessions.ContextCompactionSource
 import com.google.ai.edge.gallery.agent.sessions.LlmSessionManager
@@ -593,6 +594,7 @@ abstract class ChatViewModel(
         ContextCompactionTriggerType.MANUAL
       },
     source: ContextCompactionSource = ContextCompactionSource.TOKEN_LIMIT,
+    dividerIndex: Int? = null,
     onSuccess: () -> Unit = {},
     onError: () -> Unit = {},
   ) {
@@ -602,6 +604,7 @@ abstract class ChatViewModel(
         taskId = taskId,
         triggerType = triggerType,
         source = source,
+        dividerIndex = dividerIndex,
         onSuccess = onSuccess,
         onError = onError,
       ) ?: return
@@ -618,6 +621,7 @@ abstract class ChatViewModel(
     taskId: String,
     triggerType: ContextCompactionTriggerType,
     source: ContextCompactionSource,
+    dividerIndex: Int? = null,
     onSuccess: () -> Unit,
     onError: () -> Unit,
   ): Job? {
@@ -631,6 +635,7 @@ abstract class ChatViewModel(
         taskId = taskId,
         triggerType = triggerType,
         source = source,
+        dividerIndex = dividerIndex,
         onSuccess = onSuccess,
         onError = onError,
       )
@@ -644,6 +649,7 @@ abstract class ChatViewModel(
     taskId: String,
     triggerType: ContextCompactionTriggerType,
     source: ContextCompactionSource,
+    dividerIndex: Int? = null,
     onSuccess: () -> Unit,
     onError: () -> Unit,
   ) {
@@ -690,9 +696,10 @@ abstract class ChatViewModel(
             outcome = outcome,
           ),
         )
-        addMessage(
+        insertContextCompactedDivider(
           model = model,
-          message = ChatMessageDivider(textResId = R.string.context_compressed_success),
+          index = dividerIndex,
+          algorithm = outcome.algorithm,
         )
         setContextCompactionStatus(model, ContextCompactionStatus.IDLE)
         onSuccess()
@@ -759,6 +766,27 @@ abstract class ChatViewModel(
       } catch (e: Exception) {
         Log.w(TAG, "Failed to persist session history for session $sessionId", e)
       }
+    }
+  }
+
+  private fun insertContextCompactedDivider(
+    model: Model,
+    index: Int?,
+    algorithm: ContextCompactionAlgorithm,
+  ) {
+    val divider =
+      ChatMessageDivider(
+        textResId = R.string.context_compressed_success,
+        compactionAlgorithm = algorithm,
+      )
+    if (index == null) {
+      addMessage(model = model, message = divider)
+      return
+    }
+    updateMessages(model, createIfMissing = true) { currentMessages ->
+      val newMessages = currentMessages.toMutableList()
+      newMessages.add(index.coerceIn(0, newMessages.size), divider)
+      newMessages
     }
   }
 
