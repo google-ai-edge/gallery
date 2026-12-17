@@ -328,7 +328,7 @@ internal fun MlKitTtsEngine.synthesisAttempt(
       clausesWithAudio.fill(false)
     }
 
-    fun cleanUpGeneration() {
+    fun cleanUpGeneration(completedNormally: Boolean = false) {
       activeCompletions.remove(myFlowGeneration)
       if (!isPaused) {
         releaseBufferedPcm()
@@ -385,7 +385,7 @@ internal fun MlKitTtsEngine.synthesisAttempt(
                             clauseStartedGates[clauseIndex].complete(Unit)
                             if (!isPaused && ++completedClauses == remainingClauseCount) {
                               val unused = trySend(TtsPlaybackEvent.PLAYBACK_COMPLETED)
-                              cleanUpGeneration()
+                              cleanUpGeneration(completedNormally = true)
                               close()
                             }
                           }
@@ -464,7 +464,7 @@ internal fun MlKitTtsEngine.synthesisAttempt(
               playedBytesOffset = (bufferedPcm.size and 1.inv())
               if (firstMissingClauseIndex < 0) {
                 val unusedDone = trySend(TtsPlaybackEvent.PLAYBACK_COMPLETED)
-                cleanUpGeneration()
+                cleanUpGeneration(completedNormally = true)
                 close()
               } else {
                 startSynthesizing(

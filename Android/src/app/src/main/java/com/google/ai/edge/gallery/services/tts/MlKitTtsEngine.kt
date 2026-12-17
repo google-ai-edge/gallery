@@ -115,7 +115,7 @@ class MlKitTtsEngine(
     (suspend (pcmBytes: ByteArray, startOffset: Int, shouldStop: () -> Boolean) -> Unit)? =
     null,
   internal val synthesisDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
-) : TtsService {
+  ) : TtsService {
 
   private val _status = MutableStateFlow<TtsServiceStatus>(TtsServiceStatus.Ready)
   override val status: StateFlow<TtsServiceStatus> = _status.asStateFlow()
