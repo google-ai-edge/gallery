@@ -30,6 +30,7 @@ import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.viewmodels.ASR_E
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.viewmodels.ASR_FINALIZE_TIMEOUT_MS
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.viewmodels.TAG
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.viewmodels.XrLanguageTeacherViewModel
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.viewmodels.notifyLessonObservers
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.xr.XrEarconType
 import com.google.ai.edge.gallery.data.SpeechEngineErrorCause
 import com.google.ai.edge.gallery.data.supplementary.SpeechModality
@@ -366,6 +367,7 @@ fun XrLanguageTeacherViewModel.startAsrRecording(
   }
   val epoch = asrSessionEpoch.incrementAndGet()
   isStoppingAsr = false
+  isAsrObserverRecording.set(false)
   // Stop the teacher's speech; the recording waits for the engine stop below.
   cancelFillerPresynthesis()
   stopTtsPlayback()
@@ -414,6 +416,8 @@ fun XrLanguageTeacherViewModel.startAsrRecording(
           asrErrorCause = null,
         )
       }
+      isAsrObserverRecording.set(true)
+      notifyLessonObservers { it.onAsrRecordingStarted() }
       asrAmplitudeJob = viewModelScope.launch {
         service.currentAmplitude.collect { level ->
           if (asrSessionEpoch.get() == epoch && uiState.value.isRecordingAsr) {
@@ -448,6 +452,9 @@ fun XrLanguageTeacherViewModel.onNoSpeechHeard() {
 }
 
 internal fun XrLanguageTeacherViewModel.reportAsrFailure(reason: String) {
+  if (!isStoppingAsr) {
+    isAsrObserverRecording.set(false)
+  }
   updateUiState {
     it.copy(
       isRecordingAsr = false,
@@ -656,12 +663,16 @@ fun XrLanguageTeacherViewModel.stopAsrRecording(onResult: (String) -> Unit) {
         lastSpokenQuestion = finalTranscript.ifBlank { null },
       )
     }
+    if (isAsrObserverRecording.getAndSet(false)) {
+      notifyLessonObservers { it.onAsrFinished(finalTranscript) }
+    }
     onResult(finalTranscript)
   }
 }
 
 fun XrLanguageTeacherViewModel.cancelAsrRecording() {
   isStoppingAsr = true
+  isAsrObserverRecording.set(false)
   asrSessionEpoch.incrementAndGet()
   asrRecordingJob?.cancel()
   asrRecordingJob = null

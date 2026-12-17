@@ -57,6 +57,7 @@ import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.prepare
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.resolveNativeSpokenPhrases
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.speakSegments
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.stopTtsPlayback
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.session.XrLanguageTeacherLessonObserver
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.views.isTeacherSubsystemWarming
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.xr.XrGlassesManager
 import com.google.ai.edge.gallery.data.BuiltInTaskId
@@ -84,6 +85,7 @@ import com.google.ai.edge.gallery.services.tts.TtsSettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -430,6 +432,10 @@ constructor(
   internal var asrRecordingJob: Job? = null
   internal val asrSessionEpoch = AtomicLong(0L)
   @Volatile internal var isStoppingAsr: Boolean = false
+  /**
+   * Whether `onAsrRecordingStarted` fired for the current ASR recording, to pair `onAsrFinished`.
+   */
+  internal val isAsrObserverRecording = AtomicBoolean(false)
 
   @Volatile internal var ttsPlaybackJob: Job? = null
   internal val ttsPlaybackEpoch = AtomicLong(0L)
@@ -489,6 +495,30 @@ constructor(
   internal val activePass2Work = AtomicReference<PendingWorkHandle?>(null)
   /** The thinking filler spoken last, so the next turn picks another one. */
   @Volatile internal var lastFillerText: String? = null
+
+  /** The observers of the lesson's stages, notified by [notifyLessonObservers]. */
+  internal val lessonObservers = CopyOnWriteArrayList<XrLanguageTeacherLessonObserver>()
+  /**
+   * The [sessionEpoch] of the turn reported to [lessonObservers] that hasn't ended yet, or
+   * `NO_OBSERVED_TURN`. Tied to the turn, so a late callback of an earlier turn can't end the next
+   * one.
+   */
+  internal val observedTurnEpoch = AtomicLong(NO_OBSERVED_TURN)
+  /**
+   * Held while notifying [lessonObservers], so a turn's stage check and its notification can't
+   * interleave with another thread ending the turn.
+   */
+  internal val lessonObserverLock = Any()
+
+  /** Starts telling [observer] the stages of this ViewModel's lessons. */
+  fun addLessonObserver(observer: XrLanguageTeacherLessonObserver) {
+    lessonObservers.addIfAbsent(observer)
+  }
+
+  /** Stops telling [observer] the stages of this ViewModel's lessons. */
+  fun removeLessonObserver(observer: XrLanguageTeacherLessonObserver) {
+    lessonObservers.remove(observer)
+  }
 
   /** Coordinates HUD greeting surfacing across session resets and preference updates. */
   internal val hudController = XrLanguageTeacherHudController()

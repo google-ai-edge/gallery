@@ -29,6 +29,7 @@ import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.VocabCard
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.XrLanguageTeacherDialogueFormatter
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.findSavedEntry
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.toEnglishName
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.models.toLocale
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.buildThinkingFillerSegment
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.cancelFillerPresynthesis
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.enqueueTtsSentence
@@ -36,6 +37,8 @@ import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.finishS
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.schedulePresynthesizeFillers
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.startStreamingTts
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.stopTtsPlayback
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.session.LessonTurnInfo
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.session.Pass2Outcome
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.xr.XrEarconType
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.proto.DictionaryEntry
@@ -239,6 +242,19 @@ fun XrLanguageTeacherViewModel.runLessonTurn(
     appendChatTurn(isUser = true, text = normalizedQuestion)
   }
 
+  notifyTurnStarted(
+    turnEpoch,
+    LessonTurnInfo(
+      isFirstTurn = isFirstTurn,
+      question = normalizedQuestion,
+      modelName = model.name,
+      personaId = persona.id,
+      targetLanguageTag = learnLang.toLocale().toLanguageTag(),
+      nativeLanguageTag = mainLang.toLocale().toLanguageTag(),
+      systemPrompt = systemPromptText,
+    ),
+  )
+
   _uiState.update {
     it.copy(
       isSessionActive = true,
@@ -327,6 +343,7 @@ fun XrLanguageTeacherViewModel.runLessonTurn(
         // Decided once the reply is complete: at `</reply>`, or at the end of Pass 1 without one.
         var cardDecision: Pass2CardDecision? = null
         var pass2Launched = false
+        var sawFirstToken = false
 
         fun decideCard(parsed: TeacherReply): Pass2CardDecision {
           val sessionCards =
@@ -378,6 +395,7 @@ fun XrLanguageTeacherViewModel.runLessonTurn(
         _uiState.update { it.copy(isSubmittingToModel = false) }
         ensureActive()
         pass1Started.set(true)
+        notifyTurnStage(turnEpoch) { it.onPass1Started(prompt = turnPrompt) }
         model.runtimeHelper.runInferenceReportingErrors(
           model = model,
           input = turnPrompt,
@@ -395,6 +413,10 @@ fun XrLanguageTeacherViewModel.runLessonTurn(
               return@runInferenceReportingErrors
             }
             if (partialResult.isNotEmpty()) {
+              if (!sawFirstToken) {
+                sawFirstToken = true
+                notifyTurnStage(turnEpoch) { it.onFirstToken() }
+              }
               fullReplyBuilder.append(partialResult)
               val accumulated = fullReplyBuilder.toString()
               val streamingState =
@@ -490,9 +512,21 @@ fun XrLanguageTeacherViewModel.runLessonTurn(
                 if (!ttsFinishedForReply) {
                   flushReplyToTts(streamingState, parsed)
                 }
+                notifyTurnStage(turnEpoch) {
+                  it.onPass1Done(
+                    replyWithTargetTags = parsed.replyWithTargetTags,
+                    cleanReply = parsed.cleanReply,
+                    rawResponse = rawResponse,
+                    decision = decision,
+                  )
+                }
                 when (decision) {
-                  Pass2CardDecision.Skip -> schedulePresynthesizeFillers()
-                  is Pass2CardDecision.ReuseSessionCard -> reselectSessionCard(decision.card)
+                  Pass2CardDecision.Skip -> {
+                    notifyPass2Done(turnEpoch, Pass2Outcome.Skipped)
+                    schedulePresynthesizeFillers()
+                  }
+                  is Pass2CardDecision.ReuseSessionCard ->
+                    reselectSessionCard(decision.card, turnEpoch = turnEpoch)
                   Pass2CardDecision.Extract -> {
                     pass2Launched = true
                     // Only this session's cards count as already taught, matching
@@ -545,6 +579,10 @@ fun XrLanguageTeacherViewModel.runLessonTurn(
             runLessonCallback {
               try {
                 Log.w(TAG, "Lesson inference error: $errorMsg")
+                // Stop TTS before notifying failure so a thinking filler can't report segment start
+                // after onTurnFailed.
+                stopTtsPlayback()
+                notifyTurnFailed(turnEpoch, errorMsg)
                 activeConversationTurnCount = max(0, activeConversationTurnCount - 1)
                 if (needsConversationReset) {
                   isConversationInitialized = false
@@ -553,7 +591,6 @@ fun XrLanguageTeacherViewModel.runLessonTurn(
                   currentSessionStartTimestampMs = 0L
                   currentSessionImagePath = null
                 }
-                stopTtsPlayback()
                 val displayError =
                   errorMsg.trim().ifEmpty {
                     storageRepository.getString(R.string.xrteacher_inference_error_fallback)
@@ -754,7 +791,9 @@ internal fun XrLanguageTeacherViewModel.isTurnInferring(): Boolean {
 internal fun XrLanguageTeacherViewModel.cancelTurnJobs(
   reason: String,
   modelToStop: Model?,
-): List<Job> = cancelTurnJobsImpl(reason = reason, modelToStop = modelToStop)
+  invalidateTts: Boolean = true,
+): List<Job> =
+  cancelTurnJobsImpl(reason = reason, modelToStop = modelToStop, invalidateTts = invalidateTts)
 
 /**
  * Cancels the in-flight lesson turn (Pass 1 or Pass 2) and stops TTS playback in place without
