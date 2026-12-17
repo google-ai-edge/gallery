@@ -35,6 +35,8 @@ import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.clearAs
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.isAsrRecordingOrPending
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.schedulePresynthesizeFillers
 import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.services.stopTtsPlayback
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.session.LessonCancelReason
+import com.google.ai.edge.gallery.customtasks.xrlanguageteacher.session.Pass2Outcome
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.proto.Language
 import com.google.ai.edge.gallery.runtime.CleanUpListener
@@ -47,6 +49,7 @@ import com.google.ai.edge.gallery.runtime.runtimeHelper
 import com.google.ai.edge.litertlm.Contents
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -54,7 +57,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 
 internal suspend fun XrLanguageTeacherViewModel.performConversationPrewarm(
   model: Model,
@@ -139,10 +141,14 @@ private fun scaleFrameBitmap(bitmap: Bitmap, targetSize: Int): Bitmap? {
   }
 }
 
-/** Applies the card Pass 2 extracted for the reply [replyWithTargetTags]. */
+/**
+ * Applies the card Pass 2 extracted for the reply [replyWithTargetTags], of the turn of
+ * [sessionEpoch][XrLanguageTeacherViewModel.sessionEpoch] [turnEpoch].
+ */
 internal fun XrLanguageTeacherViewModel.applyExtractedPass2Card(
   extractedCard: VocabCardData?,
   replyWithTargetTags: String,
+  turnEpoch: Long = sessionEpoch.get(),
 ) {
   val resolvedCard =
     extractedCard
@@ -159,10 +165,12 @@ internal fun XrLanguageTeacherViewModel.applyExtractedPass2Card(
       }
   if (resolvedCard == null || resolvedCard.word.isBlank()) {
     updateUiState { it.copy(isExtractingCard = false) }
+    notifyPass2Done(turnEpoch, Pass2Outcome.NoCard)
     schedulePresynthesizeFillers()
     return
   }
   var cardToSave: VocabCardData? = null
+  var shownCard: VocabCardData = resolvedCard
   updateUiState { current ->
     // The update can run again on contention, so it recomputes the result every time.
     cardToSave = null
@@ -175,6 +183,7 @@ internal fun XrLanguageTeacherViewModel.applyExtractedPass2Card(
     val existingCard = baseCards.firstOrNull {
       XrLanguageTeacherDialogueFormatter.isSameVocabularyWord(it.word, resolvedCard.word)
     }
+    shownCard = existingCard ?: resolvedCard
     if (existingCard != null) {
       // Re-surface the existing card so the student is not left card-less.
       val existingIndex = baseCards.indexOf(existingCard)
@@ -207,6 +216,10 @@ internal fun XrLanguageTeacherViewModel.applyExtractedPass2Card(
       )
     }
   }
+  notifyPass2Done(
+    turnEpoch,
+    Pass2Outcome.Extracted(card = shownCard, isNewCard = cardToSave != null),
+  )
   cardToSave?.let { card ->
     autoSaveVocabCardInXrMode(card)
     saveCurrentLessonSession()
@@ -236,15 +249,21 @@ private fun buildPass2ExtraContext(pass2SchemaClassName: String?): Map<String, S
 }
 
 /**
- * Shows [card], a card already in this session, again for a turn whose reply only teaches words
- * that already have a card, without running Pass 2.
+ * Shows [card], a card already in this session, again for the turn of
+ * [sessionEpoch][XrLanguageTeacherViewModel.sessionEpoch] [turnEpoch], whose reply only teaches
+ * words that already have a card, without running Pass 2.
  */
-internal fun XrLanguageTeacherViewModel.reselectSessionCard(card: VocabCardData) {
+internal fun XrLanguageTeacherViewModel.reselectSessionCard(
+  card: VocabCardData,
+  turnEpoch: Long = sessionEpoch.get(),
+) {
+  var shownCard: VocabCardData? = null
   updateUiState { current ->
     val cards = current.vocabCards.ifEmpty { listOfNotNull(current.vocabCardData) }
     val index = cards.indexOfFirst {
       XrLanguageTeacherDialogueFormatter.isSameVocabularyWord(it.word, card.word)
     }
+    shownCard = cards.getOrNull(index)
     if (index < 0) {
       current.copy(isExtractingCard = false)
     } else {
@@ -256,6 +275,10 @@ internal fun XrLanguageTeacherViewModel.reselectSessionCard(card: VocabCardData)
       )
     }
   }
+  notifyPass2Done(
+    turnEpoch,
+    shownCard?.let { Pass2Outcome.ReusedSessionCard(it) } ?: Pass2Outcome.NoCard,
+  )
   schedulePresynthesizeFillers()
 }
 
@@ -269,102 +292,176 @@ internal fun XrLanguageTeacherViewModel.launchPass2CardExtraction(
   existingWords: List<String>,
 ) {
   activePass2Job?.cancel()
+  val pass2Handle = pendingWork.acquire()
+  activePass2Work.getAndSet(pass2Handle)?.finish()
+  val pass2Started = AtomicBoolean(false)
   // Set before the job starts, so the screen stays busy without a gap from the end of Pass 1 until
   // the card arrives: leaving the screen closes the engine that Pass 2 runs on. A turn that has
   // moved on already cleared the flag, so it is left alone.
   markExtractingCardIfCurrent(turnEpoch)
-  activePass2Job =
-    viewModelScope.launch(inferenceDispatcher) {
-      if (sessionEpoch.get() != turnEpoch) return@launch
-      val pass2SchemaClassName =
-        if (model.isAiCore) {
-          GenerableVocabCard::class.java.name
-        } else {
-          null
-        }
-      val pass2JsonSchema =
-        if (!model.isAiCore) {
-          TeacherResponseSchema.pass2CardJsonSchema()
-        } else {
-          null
-        }
-      val pass2Prompt =
-        XrLanguageTeacherViewModel.buildPass2CardExtractionPrompt(
-          mainLangName = mainLangName,
-          learnLangName = learnLangName,
-          teacherReplyWithTags = replyWithTargetTags.trim(),
-          spokenQuestion = spokenQuestion,
-          existingWords = existingWords,
-        )
-      // Leaving or resetting cancels this job; never start Pass 2 for a cancelled turn.
-      ensureActive()
-      isPass2InFlight = true
-
-      // Runs one Pass 2 attempt. If the constrained attempt returns no usable card, Pass 2 runs
-      // once more without the schema before the turn ends without a card.
-      fun runPass2Attempt(constrained: Boolean) {
-        val pass2Builder = StringBuilder()
-
-        fun finishAttempt(extractedCard: VocabCardData?) {
-          // Leaving or starting another turn advances the epoch, which also stops the retry.
-          if (sessionEpoch.get() != turnEpoch) return
-          if (constrained && extractedCard == null) {
-            Log.w(TAG, "Pass 2 returned no usable card; retrying once without the schema")
-            runPass2Attempt(constrained = false)
-            return
+  val pass2Job =
+    pendingWork.launch(viewModelScope, inferenceDispatcher) {
+      try {
+        if (sessionEpoch.get() != turnEpoch) return@launch
+        val pass2SchemaClassName =
+          if (model.isAiCore) {
+            GenerableVocabCard::class.java.name
+          } else {
+            null
           }
-          isPass2InFlight = false
-          applyExtractedPass2Card(
-            extractedCard = extractedCard,
-            replyWithTargetTags = replyWithTargetTags,
+        val pass2JsonSchema =
+          if (!model.isAiCore) {
+            TeacherResponseSchema.pass2CardJsonSchema()
+          } else {
+            null
+          }
+        val pass2Prompt =
+          XrLanguageTeacherViewModel.buildPass2CardExtractionPrompt(
+            mainLangName = mainLangName,
+            learnLangName = learnLangName,
+            teacherReplyWithTags = replyWithTargetTags.trim(),
+            spokenQuestion = spokenQuestion,
+            existingWords = existingWords,
+          )
+        // Leaving or resetting cancels this job; never start Pass 2 for a cancelled turn.
+        ensureActive()
+        if (!pass2InFlightEpoch.compareAndSet(0L, turnEpoch)) {
+          if (sessionEpoch.get() != turnEpoch) return@launch
+          pass2InFlightEpoch.set(turnEpoch)
+        }
+        // A Stop, reset or new turn that cleared the flag between the check above and setting it
+        // has moved the epoch on, and nothing would clear the flag again.
+        if (sessionEpoch.get() != turnEpoch) {
+          pass2InFlightEpoch.compareAndSet(turnEpoch, 0L)
+          return@launch
+        }
+
+        // Runs one Pass 2 attempt. If the constrained attempt returns no usable card, Pass 2 runs
+        // once more without the schema before the turn ends without a card.
+        fun runPass2Attempt(constrained: Boolean) {
+          if (sessionEpoch.get() != turnEpoch) return
+          val pass2Builder = StringBuilder()
+          val attemptFinished = AtomicBoolean(false)
+
+          fun finishAttempt(extractedCard: VocabCardData?) {
+            if (!attemptFinished.compareAndSet(false, true)) return
+            // Leaving or starting another turn advances the epoch, which also stops the retry.
+            if (sessionEpoch.get() != turnEpoch) {
+              pass2InFlightEpoch.compareAndSet(turnEpoch, 0L)
+              pass2Handle.finish()
+              return
+            }
+            notifyTurnStage(turnEpoch) {
+              it.onPass2AttemptDone(rawOutput = pass2Builder.toString(), constrained = constrained)
+            }
+            if (constrained && extractedCard == null) {
+              Log.w(TAG, "Pass 2 returned no usable card; retrying once without the schema")
+              runPass2Attempt(constrained = false)
+              return
+            }
+            runLessonCallback {
+              try {
+                pass2InFlightEpoch.compareAndSet(turnEpoch, 0L)
+                applyExtractedPass2Card(
+                  extractedCard = extractedCard,
+                  replyWithTargetTags = replyWithTargetTags,
+                  turnEpoch = turnEpoch,
+                )
+              } finally {
+                pass2Handle.finish()
+              }
+            }
+          }
+
+          notifyTurnStage(turnEpoch) {
+            it.onPass2Started(prompt = pass2Prompt, constrained = constrained)
+          }
+          model.runtimeHelper.runInferenceReportingErrors(
+            model = model,
+            input = pass2Prompt,
+            images = emptyList(),
+            extraContext = buildPass2ExtraContext(if (constrained) pass2SchemaClassName else null),
+            responseJsonSchema = if (constrained) pass2JsonSchema else null,
+            resultListener = { partial, pass2Done, _ ->
+              if (sessionEpoch.get() != turnEpoch) return@runInferenceReportingErrors
+              pass2Builder.append(partial)
+              if (pass2Done) {
+                finishAttempt(
+                  extractedCard =
+                    parsePass2CardOutput(
+                      pass2Builder.toString(),
+                      replyWithTargets = replyWithTargetTags,
+                    )
+                )
+              }
+            },
+            cleanUpListener = {
+              if (attemptFinished.compareAndSet(false, true)) {
+                runLessonCallback {
+                  try {
+                    if (sessionEpoch.get() == turnEpoch) {
+                      pass2InFlightEpoch.compareAndSet(turnEpoch, 0L)
+                      _uiState.update { it.copy(isExtractingCard = false) }
+                      notifyTurnStage(turnEpoch) {
+                        it.onPass2AttemptDone(
+                          rawOutput = pass2Builder.toString(),
+                          constrained = constrained,
+                        )
+                      }
+                      notifyPass2Done(turnEpoch, Pass2Outcome.NoCard)
+                      schedulePresynthesizeFillers()
+                    }
+                  } finally {
+                    pass2Handle.finish()
+                  }
+                }
+              }
+            },
+            onError = { err ->
+              Log.w(TAG, "Pass 2 card extraction failed (constrained=$constrained): $err")
+              finishAttempt(extractedCard = null)
+            },
+            coroutineScope = this,
           )
         }
 
-        model.runtimeHelper.runInferenceReportingErrors(
-          model = model,
-          input = pass2Prompt,
-          images = emptyList(),
-          extraContext = buildPass2ExtraContext(if (constrained) pass2SchemaClassName else null),
-          responseJsonSchema = if (constrained) pass2JsonSchema else null,
-          resultListener = { partial, pass2Done, _ ->
-            if (sessionEpoch.get() != turnEpoch) return@runInferenceReportingErrors
-            pass2Builder.append(partial)
-            if (pass2Done) {
-              finishAttempt(
-                extractedCard =
-                  parsePass2CardOutput(
-                    pass2Builder.toString(),
-                    replyWithTargets = replyWithTargetTags,
-                  )
-              )
-            }
-          },
-          cleanUpListener = {},
-          onError = { err ->
-            Log.w(TAG, "Pass 2 card extraction failed (constrained=$constrained): $err")
-            finishAttempt(extractedCard = null)
-          },
-          coroutineScope = this,
-        )
+        pass2Started.set(true)
+        runPass2Attempt(constrained = true)
+      } catch (e: CancellationException) {
+        pass2InFlightEpoch.compareAndSet(turnEpoch, 0L)
+        pass2Started.set(false)
+        throw e
+      } finally {
+        if (!pass2Started.get()) {
+          pass2InFlightEpoch.compareAndSet(turnEpoch, 0L)
+          pass2Handle.finish()
+        }
       }
-
-      runPass2Attempt(constrained = true)
     }
+  val unused = pass2Job.invokeOnCompletion {
+    if (!pass2Started.get()) {
+      pass2InFlightEpoch.compareAndSet(turnEpoch, 0L)
+      pass2Handle.finish()
+    }
+  }
+  activePass2Job = pass2Job
 }
 
 internal fun XrLanguageTeacherViewModel.cancelTurnJobsImpl(
   reason: String,
   modelToStop: Model?,
+  invalidateTts: Boolean = true,
 ): List<Job> {
   sessionEpoch.incrementAndGet()
   val jobs = listOfNotNull(activeInferenceJob, activePass2Job, activePrewarmJob)
   for (job in jobs) {
     job.cancel()
   }
-  isPass2InFlight = false
+  pass2InFlightEpoch.set(0L)
   activeInferenceJob = null
   activePass2Job = null
   activePrewarmJob = null
+  notifyTurnCancelled(LessonCancelReason.RESET, invalidateTts = invalidateTts)
   if (modelToStop != null) {
     // Cancelling the coroutines does not stop native generation; stop it explicitly.
     try {
@@ -373,6 +470,8 @@ internal fun XrLanguageTeacherViewModel.cancelTurnJobsImpl(
       Log.w(TAG, "Error stopping model response ($reason)", e)
     }
   }
+  activePass1Work.getAndSet(null)?.finish()
+  activePass2Work.getAndSet(null)?.finish()
   return jobs
 }
 
@@ -385,13 +484,15 @@ internal fun XrLanguageTeacherViewModel.cancelActiveLessonTurnImpl(model: Model)
   activeInferenceJob = null
   activePass2Job?.cancel()
   activePass2Job = null
-  isPass2InFlight = false
+  pass2InFlightEpoch.set(0L)
   isConversationInitialized = false
   try {
     model.runtimeHelper.stopResponse(model)
   } catch (e: Exception) {
     Log.w(TAG, "Error stopping model response (userStopped)", e)
   }
+  activePass1Work.getAndSet(null)?.finish()
+  activePass2Work.getAndSet(null)?.finish()
   stopTtsPlayback()
   _uiState.update { current ->
     val isTurn1BeforeReply =
@@ -436,6 +537,7 @@ internal fun XrLanguageTeacherViewModel.cancelActiveLessonTurnImpl(model: Model)
       )
     }
   }
+  notifyTurnCancelled(LessonCancelReason.STOPPED)
   schedulePresynthesizeFillers()
 }
 
@@ -446,7 +548,7 @@ internal fun XrLanguageTeacherViewModel.resetLessonSessionInternalImpl(
   stopTts: Boolean = true,
 ) {
   val targetModel = model ?: activeInferenceModel ?: latestKnownModel
-  val unused = cancelTurnJobs(reason = "reset", modelToStop = targetModel)
+  val unused = cancelTurnJobs(reason = "reset", modelToStop = targetModel, invalidateTts = stopTts)
   if (model != null) {
     latestKnownModel = model
   }
