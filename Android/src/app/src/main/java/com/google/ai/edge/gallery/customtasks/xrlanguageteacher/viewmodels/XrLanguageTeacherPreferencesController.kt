@@ -346,11 +346,13 @@ internal fun XrLanguageTeacherViewModel.applySelectedPersonaInternal(
  * edit that is blank or equals the persona's default template removes the customization.
  *
  * A failed speech engine is tried again, because the user may have downloaded a missing language in
- * the dialog.
+ * the dialog. When [playGreeting] is `false` (for example in headless evaluation), any greeting
+ * that a preference change would otherwise trigger is suppressed.
  */
 fun XrLanguageTeacherViewModel.applyTeacherPreferences(
   preferences: TeacherPreferencesDraft,
   model: Model? = null,
+  playGreeting: Boolean = true,
 ) {
   if (model != null) {
     latestKnownModel = model
@@ -416,8 +418,10 @@ fun XrLanguageTeacherViewModel.applyTeacherPreferences(
     if (!sessionReset) {
       resetLessonSessionInternal(model = model, prewarmSession = false)
     }
-    hudController.requestGreeting()
-    greetNewSessionIfNeeded()
+    if (playGreeting) {
+      hudController.requestGreeting()
+      greetNewSessionIfNeeded()
+    }
     prewarmConversationSession(
       model = model ?: latestKnownModel,
       mainLang = preferences.mainLanguage,

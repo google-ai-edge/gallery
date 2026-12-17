@@ -195,6 +195,9 @@ fun XrLanguageTeacherViewModel.captureSessionBitmap(bitmap: Bitmap?, model: Mode
  *
  * Pass 2 runs on an ephemeral conversation: LiteRT-LM enforces
  * `TeacherResponseSchema.pass2CardJsonSchema` via `ResponseFormat`.
+ *
+ * When [XrLanguageTeacherViewModel.ttsEnabled] is `false`, this turn skips streaming TTS, filler
+ * playback, and reply speech synthesis.
  */
 fun XrLanguageTeacherViewModel.runLessonTurn(
   model: Model,
@@ -273,8 +276,12 @@ fun XrLanguageTeacherViewModel.runLessonTurn(
   val focalSubject = stateSnapshot.vocabCardData?.word
 
   // The engine is needed for this turn's speech now.
+  val turnTtsEnabled = ttsEnabled
   cancelFillerPresynthesis()
-  startStreamingTts(persona)
+  when {
+    turnTtsEnabled -> startStreamingTts(persona)
+    ttsPlaybackJob?.isActive == true -> stopTtsPlayback()
+  }
 
   // Speaks a short native-language filler right away, in XR and phone mode, while the model reads
   // the question and image. It always plays to the end, and the reply queues behind it. In XR
@@ -282,8 +289,10 @@ fun XrLanguageTeacherViewModel.runLessonTurn(
   if (stateSnapshot.isXrMode) {
     xrGlassesManager.playEarcon(XrEarconType.BUSY)
   }
-  buildThinkingFillerSegment(nativeLanguage = mainLang, persona = persona)?.let { filler ->
-    val unused = ttsChannel?.trySend(filler)
+  if (turnTtsEnabled) {
+    buildThinkingFillerSegment(nativeLanguage = mainLang, persona = persona)?.let { filler ->
+      val unused = ttsChannel?.trySend(filler)
+    }
   }
 
   activeInferenceModel = model
@@ -338,7 +347,7 @@ fun XrLanguageTeacherViewModel.runLessonTurn(
         val fullReplyBuilder = StringBuilder()
         var pendingSentenceLength = 0
         var sawReplyOpenTag = false
-        var ttsFinishedForReply = false
+        var ttsFinishedForReply = !turnTtsEnabled
         var sawReplyClose = false
         // Decided once the reply is complete: at `</reply>`, or at the end of Pass 1 without one.
         var cardDecision: Pass2CardDecision? = null

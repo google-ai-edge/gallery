@@ -277,7 +277,8 @@ internal fun XrLanguageTeacherViewModel.buildThinkingFillerSegment(
  */
 internal fun XrLanguageTeacherViewModel.isIdleForFillerPresynthesis(): Boolean {
   val state = uiState.value
-  return state.ttsReadiness == SpeechEngineReadiness.READY &&
+  return ttsEnabled &&
+    state.ttsReadiness == SpeechEngineReadiness.READY &&
     !state.isRunningInference &&
     !state.isSubmittingToModel &&
     !state.isExtractingCard &&

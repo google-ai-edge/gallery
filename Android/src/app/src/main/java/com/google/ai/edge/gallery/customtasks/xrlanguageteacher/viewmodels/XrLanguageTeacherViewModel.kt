@@ -527,6 +527,13 @@ constructor(
   @Volatile internal var isCameraAccessDenied: Boolean = false
 
   /**
+   * Whether lesson turns, idle thinking-filler pre-synthesis, and session greetings speak via TTS.
+   * Defaults to `true`; set to `false` for silent LLM-only evaluation runs (note `speakReply` still
+   * runs when called directly).
+   */
+  @Volatile var ttsEnabled: Boolean = true
+
+  /**
    * Updates whether camera access is denied (or not yet granted) on the Camera tab, stopping any
    * idle greeting speech when camera access is off.
    */
@@ -931,6 +938,7 @@ constructor(
    * the native language, or English when the TTS engine had no native-language voice.
    */
   fun playSessionGreeting() {
+    if (!ttsEnabled) return
     if (isCameraAccessDenied && !_uiState.value.isSessionActive) return
     val greeting = _uiState.value.sessionGreetingLine ?: return
     if (greeting.text.isBlank()) return

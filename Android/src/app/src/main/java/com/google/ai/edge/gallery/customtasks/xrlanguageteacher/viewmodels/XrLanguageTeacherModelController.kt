@@ -384,7 +384,9 @@ internal fun XrLanguageTeacherViewModel.launchPass2CardExtraction(
             responseJsonSchema = if (constrained) pass2JsonSchema else null,
             resultListener = { partial, pass2Done, _ ->
               if (sessionEpoch.get() != turnEpoch) return@runInferenceReportingErrors
-              pass2Builder.append(partial)
+              if (partial.isNotEmpty()) {
+                pass2Builder.append(partial)
+              }
               if (pass2Done) {
                 finishAttempt(
                   extractedCard =
