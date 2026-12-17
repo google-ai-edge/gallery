@@ -363,7 +363,7 @@ internal fun XrLanguageTeacherViewModel.launchTtsPlayback(
   cancelVocabGamePrewarm()
   ttsChannel = channel
   ttsPlaybackJob =
-    viewModelScope.launch(ioDispatcher) {
+    pendingWork.launch(viewModelScope, ioDispatcher) {
       // Tear down the previous turn, and wait for any pending stop, before this one speaks, so an
       // engine stop() cannot land after (and flush) this turn's first queued utterance.
       previousPlaybackJob?.cancelAndJoin()
@@ -404,8 +404,9 @@ internal fun XrLanguageTeacherViewModel.launchTtsPlayback(
           )
         }
       } finally {
-        if (ttsPlaybackEpoch.get() == playbackEpoch) {
-          withContext(NonCancellable) {
+        val currentJob = coroutineContext[Job]
+        withContext(NonCancellable) {
+          if (ttsPlaybackEpoch.get() == playbackEpoch) {
             pcmAudioStreamPlayer.stopAndFlush()
             if (trackPlaybackUiState) {
               updateUiState {
@@ -419,13 +420,13 @@ internal fun XrLanguageTeacherViewModel.launchTtsPlayback(
               }
             }
           }
+          // Synthesize the thinking fillers once the teacher stops speaking.
+          if (trackPlaybackUiState) {
+            schedulePresynthesizeFillers(awaitJob = currentJob)
+          }
         }
       }
     }
-  // Synthesize the thinking fillers once the teacher stops speaking.
-  if (trackPlaybackUiState) {
-    ttsPlaybackJob?.invokeOnCompletion { schedulePresynthesizeFillers() }
-  }
 }
 
 private sealed interface PreparedTtsSegment {
@@ -893,7 +894,7 @@ fun XrLanguageTeacherViewModel.stopTtsPlayback() {
     Log.w(TAG, "Error stopping TtsService", e)
   }
   ttsStopJob =
-    applicationScope.launch(ioDispatcher) {
+    pendingWork.launch(applicationScope, ioDispatcher) {
       previousPlaybackJob?.cancelAndJoin()
       previousStopJob?.join()
       stopTtsEnginesAndFlushAudio()

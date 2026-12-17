@@ -29,28 +29,28 @@ sealed interface Pass2CardDecision {
 
   /** The reply teaches a new word, so Pass 2 extracts its card. */
   data object Extract : Pass2CardDecision
-}
 
-/**
- * Decides what a lesson turn does about its vocabulary card from the reply's `<target>` spans
- * ([replyWithTargetTags]) and the cards already shown in this session ([sessionCards]).
- *
- * Words saved in the dictionary don't count as session cards, so a saved word still gets its card
- * in a new session. When every span matches a session card, the card of the first span is shown.
- */
-internal fun decidePass2Card(
-  replyWithTargetTags: String,
-  sessionCards: List<VocabCardData>,
-): Pass2CardDecision {
-  val spans = XrLanguageTeacherDialogueFormatter.extractAllTargetPhrases(replyWithTargetTags)
-  if (spans.isEmpty()) return Pass2CardDecision.Skip
-  val matchingCards = spans.map { span ->
-    sessionCards.firstOrNull {
-      XrLanguageTeacherDialogueFormatter.isSameVocabularyWord(it.word, span)
+  companion object {
+    /**
+     * Decides what a lesson turn does about its vocabulary card from the reply's `<target>` spans
+     * ([replyWithTargetTags]) and the cards already shown in this session ([sessionCards]).
+     *
+     * Words saved in the dictionary don't count as session cards, so a saved word still gets its
+     * card in a new session. When every span matches a session card, the card of the first span is
+     * shown.
+     */
+    fun decide(replyWithTargetTags: String, sessionCards: List<VocabCardData>): Pass2CardDecision {
+      val spans = XrLanguageTeacherDialogueFormatter.extractAllTargetPhrases(replyWithTargetTags)
+      if (spans.isEmpty()) return Skip
+      val matchingCards = spans.map { span ->
+        sessionCards.firstOrNull {
+          XrLanguageTeacherDialogueFormatter.isSameVocabularyWord(it.word, span)
+        }
+      }
+      // A span without a session card teaches a new word.
+      val firstMatch = matchingCards.first()
+      if (firstMatch == null || matchingCards.any { it == null }) return Extract
+      return ReuseSessionCard(firstMatch)
     }
   }
-  // A span without a session card teaches a new word.
-  val firstMatch = matchingCards.first()
-  if (firstMatch == null || matchingCards.any { it == null }) return Pass2CardDecision.Extract
-  return Pass2CardDecision.ReuseSessionCard(firstMatch)
 }

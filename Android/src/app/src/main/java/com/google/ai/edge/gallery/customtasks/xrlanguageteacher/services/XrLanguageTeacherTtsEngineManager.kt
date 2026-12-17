@@ -47,7 +47,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -102,45 +101,48 @@ internal fun XrLanguageTeacherViewModel.prepareTtsEngine(keepReadyState: Boolean
     markTtsWarming(engine = ttsSpeechEngineFor(initialModelId))
   }
   val previousJob = prepareTtsJob
-  prepareTtsJob = viewModelScope.launch {
-    // Native preparation isn't cancellable, so wait for the previous one to finish.
-    previousJob?.cancelAndJoin()
-    // The TTS model, languages or persona changed, or a failed engine is retried: prepare again,
-    // and synthesize the thinking fillers again with the new voice.
-    preparedTtsKeys.clear()
-    cancelFillerPresynthesis()
-    cancelVocabGamePrewarm()
-    presynthesizedFillers.clear()
-    presynthesizedGamePrompts.clear()
-    val modelId = selectedTtsModelID.value
-    if (shouldShowWarmingState()) {
-      updateUiState {
-        it.copy(
-          ttsEngine = ttsSpeechEngineFor(modelId) ?: it.ttsEngine,
-          ttsReadiness = SpeechEngineReadiness.WARMING,
-          ttsErrorCause = null,
-        )
+  prepareTtsJob =
+    pendingWork.launch(viewModelScope) {
+      // Native preparation isn't cancellable, so wait for the previous one to finish.
+      previousJob?.cancelAndJoin()
+      // The TTS model, languages or persona changed, or a failed engine is retried: prepare again,
+      // and synthesize the thinking fillers again with the new voice.
+      preparedTtsKeys.clear()
+      cancelFillerPresynthesis()
+      cancelVocabGamePrewarm()
+      presynthesizedFillers.clear()
+      presynthesizedGamePrompts.clear()
+      val modelId = selectedTtsModelID.value
+      if (shouldShowWarmingState()) {
+        updateUiState {
+          it.copy(
+            ttsEngine = ttsSpeechEngineFor(modelId) ?: it.ttsEngine,
+            ttsReadiness = SpeechEngineReadiness.WARMING,
+            ttsErrorCause = null,
+          )
+        }
+      }
+      try {
+        reconnectTtsEngineIfServiceConnectionLost()
+        val errorCause = prepareSelectedTtsEngine()
+        if (errorCause == null) {
+          updateUiState {
+            it.copy(ttsReadiness = SpeechEngineReadiness.READY, ttsErrorCause = null)
+          }
+        } else {
+          reportTtsEngineFailure(errorCause)
+        }
+        completePendingGreetingIfReady()
+        // After the greeting starts, so that the fillers aren't synthesized only to be cancelled by
+        // it.
+        schedulePresynthesizeFillers()
+      } catch (e: CancellationException) {
+        // The engine can cancel an in-flight prepare() when released on background memory trim;
+        // only propagate cancellation when this prepareTtsJob itself was cancelled.
+        ensureActive()
+        Log.w(TAG, "Preparing TTS engine '$modelId' was cancelled by the engine", e)
       }
     }
-    try {
-      reconnectTtsEngineIfServiceConnectionLost()
-      val errorCause = prepareSelectedTtsEngine()
-      if (errorCause == null) {
-        updateUiState { it.copy(ttsReadiness = SpeechEngineReadiness.READY, ttsErrorCause = null) }
-      } else {
-        reportTtsEngineFailure(errorCause)
-      }
-      completePendingGreetingIfReady()
-      // After the greeting starts, so that the fillers aren't synthesized only to be cancelled by
-      // it.
-      schedulePresynthesizeFillers()
-    } catch (e: CancellationException) {
-      // The engine can cancel an in-flight prepare() when released on background memory trim; only
-      // propagate cancellation when this prepareTtsJob itself was cancelled.
-      ensureActive()
-      Log.w(TAG, "Preparing TTS engine '$modelId' was cancelled by the engine", e)
-    }
-  }
 }
 
 /**

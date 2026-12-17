@@ -256,27 +256,28 @@ internal fun XrLanguageTeacherViewModel.prepareAsrEngine() {
   val initialModelId = selectedAsrModelID.value
   markAsrWarming(engine = SpeechEngine.fromAsrModelId(initialModelId))
   val previousJob = prepareSpeechJob
-  prepareSpeechJob = viewModelScope.launch {
-    // Native preparation isn't cancellable, so wait for the previous one to finish.
-    previousJob?.cancelAndJoin()
-    val modelId = selectedAsrModelID.value
-    updateUiState {
-      it.copy(
-        asrEngine = SpeechEngine.fromAsrModelId(modelId) ?: it.asrEngine,
-        asrReadiness = SpeechEngineReadiness.WARMING,
-        asrErrorCause = null,
-      )
+  prepareSpeechJob =
+    pendingWork.launch(viewModelScope) {
+      // Native preparation isn't cancellable, so wait for the previous one to finish.
+      previousJob?.cancelAndJoin()
+      val modelId = selectedAsrModelID.value
+      updateUiState {
+        it.copy(
+          asrEngine = SpeechEngine.fromAsrModelId(modelId) ?: it.asrEngine,
+          asrReadiness = SpeechEngineReadiness.WARMING,
+          asrErrorCause = null,
+        )
+      }
+      val preparation = prepareSelectedAsrEngine(resolveHostAsrLanguageTag())
+      val service = preparation.service
+      if (service != null) {
+        activeAsrService = service
+        updateUiState { it.copy(asrReadiness = SpeechEngineReadiness.READY, asrErrorCause = null) }
+      } else {
+        reportAsrEngineFailure(preparation.errorCause ?: SpeechEngineErrorCause.OTHER)
+      }
+      completePendingGreetingIfReady()
     }
-    val preparation = prepareSelectedAsrEngine(resolveHostAsrLanguageTag())
-    val service = preparation.service
-    if (service != null) {
-      activeAsrService = service
-      updateUiState { it.copy(asrReadiness = SpeechEngineReadiness.READY, asrErrorCause = null) }
-    } else {
-      reportAsrEngineFailure(preparation.errorCause ?: SpeechEngineErrorCause.OTHER)
-    }
-    completePendingGreetingIfReady()
-  }
 }
 
 /**
