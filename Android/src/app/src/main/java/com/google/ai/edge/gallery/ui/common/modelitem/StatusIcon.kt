@@ -89,12 +89,21 @@ fun StatusIcon(
         }
 
         ModelDownloadStatusType.FAILED ->
-          Icon(
-            Icons.Rounded.Error,
-            tint = Color(0xFFAA0000),
-            contentDescription = stringResource(R.string.cd_download_failed_icon),
-            modifier = Modifier.size(MODEL_INFO_ICON_SIZE),
-          )
+          if (downloadStatus.isQueuedDownloadStatus()) {
+            Icon(
+              Icons.Rounded.Downloading,
+              tint = MaterialTheme.customColors.modelInfoIconColor,
+              contentDescription = stringResource(R.string.cd_download_queued_icon),
+              modifier = Modifier.size(MODEL_INFO_ICON_SIZE),
+            )
+          } else {
+            Icon(
+              Icons.Rounded.Error,
+              tint = Color(0xFFAA0000),
+              contentDescription = stringResource(R.string.cd_download_failed_icon),
+              modifier = Modifier.size(MODEL_INFO_ICON_SIZE),
+            )
+          }
 
         ModelDownloadStatusType.IN_PROGRESS ->
           Icon(

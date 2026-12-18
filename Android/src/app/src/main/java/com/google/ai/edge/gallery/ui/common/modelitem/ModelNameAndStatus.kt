@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.data.MODEL_INFO_ICON_SIZE
 import com.google.ai.edge.gallery.data.Model
+import com.google.ai.edge.gallery.data.ModelDownloadFailureReason
 import com.google.ai.edge.gallery.data.ModelDownloadStatus
 import com.google.ai.edge.gallery.data.ModelDownloadStatusType
 import com.google.ai.edge.gallery.data.ModelType
@@ -287,14 +288,18 @@ fun ModelStatusDetails(
       modifier = Modifier.padding(end = 4.dp),
     )
 
-    // Failure message.
+    // Failure or queued/stalled status message.
     if (downloadStatus != null && downloadStatus.status == ModelDownloadStatusType.FAILED) {
+      val isQueued = downloadStatus.isQueuedDownloadStatus()
       Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
-          downloadStatus.errorMessage.ifEmpty {
-            stringResource(R.string.model_download_failed_status)
-          },
-          color = MaterialTheme.colorScheme.error,
+          failedDownloadStatusText(downloadStatus),
+          color =
+            if (isQueued) {
+              MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+              MaterialTheme.colorScheme.error
+            },
           style = labelSmallNarrow,
           overflow = TextOverflow.Ellipsis,
         )
@@ -407,3 +412,25 @@ fun pausedDownloadStatusLabel(model: Model, downloadStatus: ModelDownloadStatus)
     )
   }
 }
+
+/**
+ * Whether this [ModelDownloadStatus] represents a system-queued or stalled speech download rather
+ * than a hard failure (for example, waiting for Wi-Fi on mobile data).
+ */
+internal fun ModelDownloadStatus.isQueuedDownloadStatus(): Boolean =
+  status == ModelDownloadStatusType.FAILED &&
+failureReason == ModelDownloadFailureReason.STALLED
+
+/**
+ * Returns the status line for a [ModelDownloadStatusType.FAILED] download, mapping queued/stalled
+ * reasons to localized queued text instead of raw internal stall messages.
+ */
+@Composable
+internal fun failedDownloadStatusText(
+  downloadStatus: ModelDownloadStatus,
+  fallbackText: String = stringResource(R.string.model_download_failed_status),
+): String =
+  when (downloadStatus.failureReason) {
+    ModelDownloadFailureReason.STALLED -> stringResource(R.string.supplementary_status_queued)
+    else -> downloadStatus.errorMessage.ifEmpty { fallbackText }
+  }

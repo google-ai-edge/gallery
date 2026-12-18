@@ -1059,6 +1059,8 @@
   <string name="cd_downloading_icon" translatable="true" description="Content description for the icon indicating that a model download is in progress. [CHAR_LIMIT=90]">Downloading</string>
   <!-- Content description spoken when the "download failed" icon is focused. -->
   <string name="cd_download_failed_icon" translatable="true" description="Content description for the icon indicating that a model download has failed. [CHAR_LIMIT=90]">Download failed</string>
+  <!-- Content description spoken when the "download queued" icon is focused. -->
+  <string name="cd_download_queued_icon" translatable="true" description="Content description for the icon indicating that a model download is queued. [CHAR_LIMIT=90]">Download queued</string>
   <!-- Content description spoken when the "unavailable" icon is focused. -->
   <string name="cd_unavailable_icon" translatable="true" description="Content description for the icon indicating that a model is unavailable on the device. [CHAR_LIMIT=20]">Unavailable</string>
   <!-- Content description spoken when the "download failed" icon is focused. -->
