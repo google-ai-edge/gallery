@@ -75,6 +75,23 @@ For users without Google Play access, install the apk from the [**latest release
 
 Check out the [development notes](DEVELOPMENT.md) for instructions about how to build the app locally.
 
+## Agent skills
+
+An agent-agnostic plugin marketplace at [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) registers [`plugins/gallery`](plugins/gallery), with skills for local Android builds, authoring on-device [Agent Skills](skills/README.md), MCP servers in Agent Chat, Mobile Actions, and Android bug reports.
+
+```sh
+# Any agent that reads .agents/plugins/marketplace.json:
+# add this repo as a marketplace, then install gallery@gallery
+
+# Codex
+codex plugin marketplace add google-ai-edge/gallery
+codex plugin add gallery@gallery
+
+# Claude Code
+claude plugin marketplace add google-ai-edge/gallery
+claude plugin install gallery@gallery
+```
+
 ## 🤝 Feedback
 
 This is an **experimental Beta release**, and your input is crucial!

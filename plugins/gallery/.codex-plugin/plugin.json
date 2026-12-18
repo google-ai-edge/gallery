@@ -1,0 +1,45 @@
+{
+  "name": "gallery",
+  "version": "1.0.0",
+  "description": "Skills for building the Gallery Android app, authoring on-device Agent Skills, wiring MCP servers into Agent Chat, extending Mobile Actions, and capturing Android bug reports.",
+  "author": {
+    "name": "Google AI Edge",
+    "url": "https://github.com/google-ai-edge"
+  },
+  "homepage": "https://github.com/google-ai-edge/gallery",
+  "repository": "https://github.com/google-ai-edge/gallery",
+  "license": "Apache-2.0",
+  "keywords": [
+    "gallery",
+    "google-ai-edge",
+    "litert",
+    "on-device",
+    "agent-skills",
+    "mcp",
+    "android",
+    "mobile-actions"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Google AI Edge Gallery",
+    "shortDescription": "Build and extend on-device Gallery AI",
+    "longDescription": "Google AI Edge Gallery runs open-source LLMs fully on-device on Android, iOS, and macOS. These skills teach agents to configure Hugging Face OAuth and build the Android app with Gradle, author text-only/JS/native Agent Skills under skills/ (reuse built-in and featured examples instead of inventing new layouts), connect StreamableHTTP MCP servers in Agent Chat, add Mobile Actions via FunctionGemma tool annotations, and capture Android bug reports for issues.",
+    "developerName": "Google AI Edge",
+    "category": "Coding",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/google-ai-edge/gallery",
+    "defaultPrompt": [
+      "Set up Hugging Face OAuth and build the Gallery Android debug APK.",
+      "Create a new JS Agent Skill under skills/ that calls run_js with index.html.",
+      "Walk me through adding the fetch MCP server to Gallery Agent Chat over StreamableHTTP.",
+      "Add a new Mobile Actions tool following Function_Calling_Guide.md."
+    ],
+    "brandColor": "#4285F4",
+    "logo": "./assets/logo.png",
+    "composerIcon": "./assets/logo.png"
+  }
+}

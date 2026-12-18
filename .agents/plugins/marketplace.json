@@ -1,0 +1,28 @@
+{
+  "name": "gallery",
+  "owner": {
+    "name": "Google AI Edge",
+    "url": "https://github.com/google-ai-edge"
+  },
+  "metadata": {
+    "description": "Agent skills marketplace for Google AI Edge Gallery: local Android builds, on-device Agent Skills, MCP servers in the app, Mobile Actions function calling, and bug reports."
+  },
+  "interface": {
+    "displayName": "Google AI Edge Gallery"
+  },
+  "plugins": [
+    {
+      "name": "gallery",
+      "source": {
+        "source": "local",
+        "path": "./plugins/gallery"
+      },
+      "description": "Skills for building the Gallery Android app, authoring on-device Agent Skills, wiring MCP servers into Agent Chat, extending Mobile Actions, and capturing Android bug reports.",
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Coding"
+    }
+  ]
+}
