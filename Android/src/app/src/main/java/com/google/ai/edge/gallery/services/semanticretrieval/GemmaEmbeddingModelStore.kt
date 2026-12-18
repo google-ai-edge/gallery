@@ -21,6 +21,7 @@ import android.util.Log
 import com.google.ai.edge.gallery.common.HardwareUtils
 import com.google.ai.edge.gallery.data.Accelerator
 import com.google.ai.edge.gallery.data.Model
+import com.google.ai.edge.gallery.data.RuntimeType
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -60,7 +61,12 @@ object GemmaEmbeddingModelStore {
    * database exists yet in the model directory, migrates the legacy database to the model
    * directory.
    */
-  fun getDatabasePath(modelPath: String, databaseName: String, context: Context? = null): String {
+  fun getDatabasePath(
+    modelPath: String,
+    databaseName: String,
+    context: Context? = null,
+    migrateLegacyDb: Boolean = true,
+  ): String {
     if (File(databaseName).isAbsolute) {
       return databaseName
     }
@@ -78,7 +84,7 @@ object GemmaEmbeddingModelStore {
     val targetFile = File(modelDir, targetFileName)
 
     // Migrate legacy database if it exists in standard databases dir and not in model dir yet.
-    if (context != null && !targetFile.exists()) {
+    if (migrateLegacyDb && context != null && !targetFile.exists()) {
       try {
         val legacyDb = context.getDatabasePath(databaseName)
         if (legacyDb.exists()) {
@@ -109,7 +115,12 @@ object GemmaEmbeddingModelStore {
 
   /** Resolves the absolute database path inside the model folder for the given [model]. */
   fun getDatabasePath(context: Context, model: Model, databaseName: String): String {
-    return getDatabasePath(model.getPath(context), databaseName, context)
+    return getDatabasePath(
+      modelPath = model.getPath(context),
+      databaseName = databaseName,
+      context = context,
+      migrateLegacyDb = model.downloadsViaRepository,
+    )
   }
 
   /** Registers an active [SemanticRetrievalService] for the given [modelPath]. */
@@ -123,25 +134,49 @@ object GemmaEmbeddingModelStore {
   }
 
   /**
-   * Closes and clears all active [SemanticRetrievalService] instances for the given [modelPath].
+   * Closes and clears active [SemanticRetrievalService] instances for the given [modelPath]. When
+   * [databaseName] is non-null, only services whose database file matches [databaseName] are closed
+   * and removed.
    */
-  fun closeServices(modelPath: String) {
+  fun closeServices(modelPath: String, databaseName: String? = null) {
     val prefix = "$modelPath/"
     val colonPrefix = "$modelPath:"
     serviceCache.keys
       .filter { it == modelPath || it.startsWith(prefix) || it.startsWith(colonPrefix) }
       .forEach { key ->
-        serviceCache.remove(key)?.forEach { service ->
-          try {
-            service.close()
-          } catch (e: Exception) {
-            Log.w(TAG, "Error closing SemanticRetrievalService: ${e.message}")
+        if (databaseName == null) {
+          serviceCache.remove(key)?.forEach { service ->
+            try {
+              service.close()
+            } catch (e: Exception) {
+              Log.w(TAG, "Error closing SemanticRetrievalService: ${e.message}")
+            }
+          }
+        } else {
+          val services = serviceCache[key] ?: return@forEach
+          val toClose = services.filter { service ->
+            val fileName = File(service.databaseName).name
+            service.databaseName == databaseName ||
+              fileName == databaseName ||
+              fileName.endsWith("_$databaseName")
+          }
+          for (service in toClose) {
+            if (services.remove(service)) {
+              try {
+                service.close()
+              } catch (e: Exception) {
+                Log.w(TAG, "Error closing SemanticRetrievalService: ${e.message}")
+              }
+            }
+          }
+          if (services.isEmpty()) {
+            serviceCache.remove(key, services)
           }
         }
       }
   }
 
-  /** Returns a shared [OnDeviceEmbedder] for the given [modelPath] and [accelerator]. */
+  /** Returns a shared [OnDeviceEmbedder] for the given [modelPath] and [runtimeType]. */
   fun getOrCreateEmbedder(
     modelPath: String,
     accelerator: Accelerator = Accelerator.GPU,
@@ -150,7 +185,12 @@ object GemmaEmbeddingModelStore {
     visionTokenBudget: Int? = null,
     visionAccelerator: Accelerator? = null,
     audioAccelerator: Accelerator? = null,
+    runtimeType: RuntimeType = RuntimeType.LITERT_LM,
   ): OnDeviceEmbedder {
+    if (runtimeType == RuntimeType.MLKIT_EMBEDDING) {
+      val cacheKey = mlKitCacheKey(modelPath)
+      return embedderCache.computeIfAbsent(cacheKey) { MlKitOnDeviceEmbedder() }
+    }
     val cacheKey =
       "$modelPath:${accelerator.label}:$maxInputSequenceLength:$visionTokenBudget:${visionAccelerator?.label}:${audioAccelerator?.label}"
     return embedderCache.computeIfAbsent(cacheKey) {
@@ -169,8 +209,13 @@ object GemmaEmbeddingModelStore {
   /** Removes and closes all cached [OnDeviceEmbedder] instances matching the given [modelPath]. */
   fun removeEmbedders(modelPath: String): List<OnDeviceEmbedder> {
     val prefix = "$modelPath:"
+    val mlKitKey = mlKitCacheKey(modelPath)
     val matchingKeys =
-      embedderCache.keys().asSequence().filter { it == modelPath || it.startsWith(prefix) }.toList()
+      embedderCache
+        .keys()
+        .asSequence()
+        .filter { it == modelPath || it.startsWith(prefix) || it == mlKitKey }
+        .toList()
     return matchingKeys.mapNotNull { key ->
       embedderCache.remove(key)?.also { embedder ->
         try {
@@ -252,6 +297,7 @@ object GemmaEmbeddingModelStore {
         visionTokenBudget = visionTokenBudget,
         visionAccelerator = effectiveVisionAccelerator,
         audioAccelerator = effectiveAudioAccelerator,
+        runtimeType = model.backendSpec.runtimeType,
       )
     val resolvedDbPath = getDatabasePath(context, model, databaseName)
     val service =
@@ -263,4 +309,7 @@ object GemmaEmbeddingModelStore {
     registerService(modelPath, service)
     return service
   }
+
+  private fun mlKitCacheKey(modelPath: String): String =
+    "${RuntimeType.MLKIT_EMBEDDING.name}:$modelPath"
 }

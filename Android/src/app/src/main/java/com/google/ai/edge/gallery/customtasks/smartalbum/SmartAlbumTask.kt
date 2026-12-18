@@ -44,7 +44,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.ai.edge.gallery.GalleryEvent
 import com.google.ai.edge.gallery.R
-import com.google.ai.edge.gallery.common.getModelStorageDir
 import com.google.ai.edge.gallery.common.logErrorToFirebase
 import com.google.ai.edge.gallery.customtasks.common.CustomTask
 import com.google.ai.edge.gallery.customtasks.common.CustomTaskData
@@ -54,6 +53,7 @@ import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.Task
 import com.google.ai.edge.gallery.data.markInitializationFailed
 import com.google.ai.edge.gallery.services.semanticretrieval.GemmaEmbeddingModelStore
+import com.google.ai.edge.gallery.services.semanticretrieval.SemanticRetrievalService
 import com.google.ai.edge.gallery.ui.common.RotationalLoader
 import com.google.ai.edge.litertlm.Contents
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -101,6 +101,7 @@ class SmartAlbumTask @Inject constructor(@ApplicationContext private val context
           visionTokenBudget = SmartAlbumViewModel.DEFAULT_VISION_TOKEN_BUDGET,
           visionAccelerator = model.backendSpec.visionAccelerator,
           audioAccelerator = model.backendSpec.audioAccelerator,
+          runtimeType = model.backendSpec.runtimeType,
         )
       embedder.initialize()
       model.instance = embedder
@@ -140,43 +141,29 @@ class SmartAlbumTask @Inject constructor(@ApplicationContext private val context
     onDone()
   }
 
-  override fun onDeleteModelFn(context: Context, model: Model) {
+  override fun onDeleteModelFn(context: Context, model: Model, preserveSharedExtraData: Boolean) {
     cleanUpModel(context, model)
     SmartAlbumIndexingWorker.cancel(context, SmartAlbumSource.USER_PHOTOS)
     SmartAlbumIndexingWorker.cancel(context, SmartAlbumSource.SAMPLE_ALBUM)
-    val userDbPath =
-      GemmaEmbeddingModelStore.getDatabasePath(
+    if (GemmaEmbeddingModelStore.getModelDirectory(context, model).exists()) {
+      deleteDatabaseFiles(
         context,
-        model,
-        DefaultSemanticRetrievalServiceProvider.USER_DATABASE_NAME,
+        GemmaEmbeddingModelStore.getDatabasePath(
+          context,
+          model,
+          DefaultSemanticRetrievalServiceProvider.USER_DATABASE_NAME,
+        ),
       )
-    val sampleDbPath =
-      GemmaEmbeddingModelStore.getDatabasePath(
+      deleteDatabaseFiles(
         context,
-        model,
-        DefaultSemanticRetrievalServiceProvider.SAMPLE_DATABASE_NAME,
+        GemmaEmbeddingModelStore.getDatabasePath(
+          context,
+          model,
+          DefaultSemanticRetrievalServiceProvider.SAMPLE_DATABASE_NAME,
+        ),
       )
-    context.deleteDatabase(userDbPath)
-    File(userDbPath).delete()
-    File("$userDbPath-wal").delete()
-    File("$userDbPath-shm").delete()
-    File("$userDbPath-journal").delete()
-    context.deleteDatabase(sampleDbPath)
-    File(sampleDbPath).delete()
-    File("$sampleDbPath-wal").delete()
-    File("$sampleDbPath-shm").delete()
-    File("$sampleDbPath-journal").delete()
-    val rootNormalizedName =
-      model.hierarchy.parentModelName?.replace(Regex("[^a-zA-Z0-9]"), "_") ?: model.normalizedName
-    val modelStorageDir = getModelStorageDir(context)
-    val otherVariantExists =
-      modelStorageDir.listFiles()?.any { dir ->
-        dir.isDirectory &&
-          dir.name != model.normalizedName &&
-          (dir.name == rootNormalizedName || dir.name.startsWith("${rootNormalizedName}_")) &&
-          dir.walkTopDown().any { it.isFile }
-      } == true
-    if (!otherVariantExists) {
+    }
+    if (!preserveSharedExtraData) {
       try {
         SampleAlbumStorageManager(context, model).deleteSamplePhotos()
       } catch (e: Exception) {
@@ -187,24 +174,35 @@ class SmartAlbumTask @Inject constructor(@ApplicationContext private val context
 
   override fun onDeleteExtraDataFn(context: Context, model: Model) {
     val modelPath = model.getPath(context)
-    GemmaEmbeddingModelStore.closeServices(modelPath)
+    GemmaEmbeddingModelStore.closeServices(
+      modelPath,
+      DefaultSemanticRetrievalServiceProvider.SAMPLE_DATABASE_NAME,
+    )
     SmartAlbumIndexingWorker.cancel(context, SmartAlbumSource.SAMPLE_ALBUM)
-    val sampleDbPath =
-      GemmaEmbeddingModelStore.getDatabasePath(
+    if (GemmaEmbeddingModelStore.getModelDirectory(context, model).exists()) {
+      deleteDatabaseFiles(
         context,
-        model,
-        DefaultSemanticRetrievalServiceProvider.SAMPLE_DATABASE_NAME,
+        GemmaEmbeddingModelStore.getDatabasePath(
+          context,
+          model,
+          DefaultSemanticRetrievalServiceProvider.SAMPLE_DATABASE_NAME,
+        ),
       )
-    context.deleteDatabase(sampleDbPath)
-    File(sampleDbPath).delete()
-    File("$sampleDbPath-wal").delete()
-    File("$sampleDbPath-shm").delete()
-    File("$sampleDbPath-journal").delete()
+    }
     try {
-      SampleAlbumStorageManager(context, model).deleteSamplePhotos()
+      SampleAlbumStorageManager(context, model).deleteSamplePhotos(closeAndDeleteDatabase = false)
     } catch (e: Exception) {
       Log.w(TAG, "Error clearing sample photos on extra data delete: ${e.message}")
     }
+  }
+
+  private fun deleteDatabaseFiles(context: Context, dbPath: String) {
+    context.deleteDatabase(dbPath)
+    File(dbPath).delete()
+    File("$dbPath-wal").delete()
+    File("$dbPath-shm").delete()
+    File("$dbPath-journal").delete()
+    File(SemanticRetrievalService.signatureFilePath(dbPath)).delete()
   }
 
   @Composable
@@ -245,7 +243,17 @@ class SmartAlbumTask @Inject constructor(@ApplicationContext private val context
         val viewModel =
           remember(selectedModel.name) {
             try {
-              SmartAlbumViewModel.create(context, selectedModel)
+              SmartAlbumViewModel.create(
+                context = context,
+                model = selectedModel,
+                onSamplePhotosRemoved = {
+                  customData.modelManagerViewModel.deleteExtraDataFiles(
+                    model = selectedModel,
+                    task = task,
+                    skipCustomTaskCleanupForModelName = selectedModel.name,
+                  )
+                },
+              )
             } catch (e: Throwable) {
               Log.e(TAG, "Failed to initialize SmartAlbumViewModel", e)
               selectedModel.markInitializationFailed(e)

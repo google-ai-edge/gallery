@@ -79,6 +79,7 @@ open class SmartAlbumViewModel(
   val maxInputSequenceLength: Int = DEFAULT_MAX_INPUT_SEQUENCE_LENGTH,
   val visionTokenBudget: Int = DEFAULT_VISION_TOKEN_BUDGET,
   private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+  private val onSamplePhotosRemoved: () -> Unit = {},
 ) : ViewModel() {
 
   private val _userIndexingProgress = MutableStateFlow(IndexingProgressUpdate())
@@ -684,6 +685,7 @@ open class SmartAlbumViewModel(
       visionTokenBudget = visionTokenBudget,
       visionAccelerator = currentModel.backendSpec.visionAccelerator,
       audioAccelerator = currentModel.backendSpec.audioAccelerator,
+      runtimeType = currentModel.backendSpec.runtimeType,
     )
   }
 
@@ -719,6 +721,7 @@ open class SmartAlbumViewModel(
         visionTokenBudget = visionTokenBudget,
         visionAccelerator = currentModel.backendSpec.visionAccelerator,
         audioAccelerator = currentModel.backendSpec.audioAccelerator,
+        runtimeType = currentModel.backendSpec.runtimeType,
       )
     }
   }
@@ -755,7 +758,7 @@ open class SmartAlbumViewModel(
           semanticRetrievalServiceProvider?.sampleSemanticRetrievalService
             ?: semanticRetrievalService
         sampleRetrieval.deleteAllRecords()
-        sampleAlbumStorageManager?.deleteSamplePhotos()
+        sampleAlbumStorageManager?.deleteSamplePhotos(closeAndDeleteDatabase = false)
         _sampleAssets.value = emptyList()
         _recentSampleAssets.value = emptyList()
         _sampleIndexingProgress.value = IndexingProgressUpdate(isInitializing = true)
@@ -798,7 +801,8 @@ open class SmartAlbumViewModel(
     val sampleRetrieval =
       semanticRetrievalServiceProvider?.sampleSemanticRetrievalService ?: semanticRetrievalService
     sampleRetrieval.deleteAllRecords()
-    sampleAlbumStorageManager?.deleteSamplePhotos()
+    sampleAlbumStorageManager?.deleteSamplePhotos(closeAndDeleteDatabase = false)
+    onSamplePhotosRemoved()
   }
 
   suspend fun reloadSampleAssets() {
@@ -1061,6 +1065,7 @@ open class SmartAlbumViewModel(
       model: Model,
       maxInputSequenceLength: Int = DEFAULT_MAX_INPUT_SEQUENCE_LENGTH,
       visionTokenBudget: Int = DEFAULT_VISION_TOKEN_BUDGET,
+      onSamplePhotosRemoved: () -> Unit = {},
     ): SmartAlbumViewModel {
       val photoService = DefaultPhotoLibraryService(context)
       val provider =
@@ -1083,6 +1088,7 @@ open class SmartAlbumViewModel(
         model = model,
         maxInputSequenceLength = maxInputSequenceLength,
         visionTokenBudget = visionTokenBudget,
+        onSamplePhotosRemoved = onSamplePhotosRemoved,
       )
     }
 
