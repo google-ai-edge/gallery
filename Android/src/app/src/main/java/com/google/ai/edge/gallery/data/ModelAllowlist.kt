@@ -271,6 +271,9 @@ data class AllowedModel(
     if (resolvedRuntime == RuntimeType.AICORE && this.learnMoreUrl == null) {
       resolvedLearnMoreUrl = "https://developers.google.com/ml-kit/terms"
     }
+    if (resolvedRuntime == RuntimeType.MLKIT_EMBEDDING && this.learnMoreUrl == null) {
+      resolvedLearnMoreUrl = "https://developers.google.com/ml-kit/genai/embedding/android"
+    }
 
     // Misc.
     var showRunAgainButton = true

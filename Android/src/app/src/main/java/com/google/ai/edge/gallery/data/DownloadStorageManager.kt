@@ -111,8 +111,14 @@ class DownloadStorageManager(
     val fileNames =
       (listOf(model.downloadInfo.downloadFileName) + extraFiles.map { it.downloadFileName })
         .filter { it.isNotEmpty() }
-    val hasTmpBytes = fileNames.any { fileName ->
-      File(model.getPath(context = context, fileName = "$fileName.$TMP_FILE_EXT")).length() > 0L
+    val nonSharedFileNames =
+      (listOf(model.downloadInfo.downloadFileName) +
+          extraFiles.filterNot { it.isSharedAcrossModels }.map { it.downloadFileName })
+        .filter { it.isNotEmpty() }
+    val hasTmpBytes = nonSharedFileNames.any { fileName ->
+      extraDataFileDir(model, fileName, defaultDir = modelVersionDir(model)).let { dir ->
+        File(dir, "$fileName.$TMP_FILE_EXT").length() > 0L
+      }
     }
     if (hasTmpBytes) {
       return true
@@ -124,9 +130,10 @@ class DownloadStorageManager(
 
   private fun isTargetFileDownloaded(model: Model, fileName: String): Boolean {
     if (fileName.isEmpty()) return false
-    val tmpFile = File(model.getPath(context = context, fileName = "$fileName.$TMP_FILE_EXT"))
+    val dir = extraDataFileDir(model, fileName, defaultDir = modelVersionDir(model))
+    val tmpFile = File(dir, "$fileName.$TMP_FILE_EXT")
     if (tmpFile.exists()) return false
-    val originalFile = File(model.getPath(context = context, fileName = fileName))
+    val originalFile = File(dir, fileName)
     return originalFile.isFile ||
       isUnzippedMainFileOnDisk(model, fileName) ||
       isUnpackedExtraFileOnDisk(model, fileName)
@@ -142,10 +149,20 @@ class DownloadStorageManager(
       model.downloadInfo.unzipDir.isNotEmpty() &&
       File(model.getPath(context = context, fileName = model.downloadInfo.unzipDir)).isDirectory
 
-  private fun isUnpackedExtraFileOnDisk(model: Model, fileName: String): Boolean =
-    fileName != model.downloadInfo.downloadFileName &&
-      isZipFileName(fileName) &&
-      File(model.getPath(context = context, fileName = "$fileName.$UNPACKED_FILE_EXT")).exists()
+  private fun isUnpackedExtraFileOnDisk(model: Model, fileName: String): Boolean {
+    if (fileName == model.downloadInfo.downloadFileName || !isZipFileName(fileName)) {
+      return false
+    }
+    val extraFile =
+      model.downloadInfo.extraDataFiles.firstOrNull { it.downloadFileName == fileName }
+    if (extraFile != null) {
+      return extraDataCandidateDirs(model, extraFile).any { dir ->
+        File(dir, "$fileName.$UNPACKED_FILE_EXT").exists()
+      }
+    }
+    return File(model.getPath(context = context, fileName = "$fileName.$UNPACKED_FILE_EXT"))
+      .exists()
+  }
 
   /**
    * Returns how many bytes of [model]'s files named [fileNames] are already on disk: the partial
@@ -154,8 +171,9 @@ class DownloadStorageManager(
    */
   fun bytesOnDisk(model: Model, fileNames: List<String>): Long = fileNames.sumOf { fileName ->
     if (fileName.isEmpty()) return@sumOf 0L
-    val tmpFile = File(model.getPath(context = context, fileName = "$fileName.$TMP_FILE_EXT"))
-    val originalFile = File(model.getPath(context = context, fileName = fileName))
+    val dir = extraDataFileDir(model, fileName, defaultDir = modelVersionDir(model))
+    val tmpFile = File(dir, "$fileName.$TMP_FILE_EXT")
+    val originalFile = File(dir, fileName)
     when {
       tmpFile.exists() -> tmpFile.length()
       originalFile.isFile -> originalFile.length()
@@ -186,28 +204,27 @@ class DownloadStorageManager(
         modelsDir,
         listOf(model.normalizedName, model.downloadInfo.version).joinToString(File.separator),
       )
-    if (!versionDir.exists()) {
-      return
-    }
-    val downloadFileName = model.downloadInfo.downloadFileName
-    if (downloadFileName.isNotEmpty()) {
-      File(versionDir, downloadFileName).deleteRecursively()
-      File(versionDir, "$downloadFileName.$TMP_FILE_EXT").delete()
-      File(versionDir, "$downloadFileName.$UNPACKED_FILE_EXT").delete()
-    }
-    if (model.downloadInfo.isZip && model.downloadInfo.unzipDir.isNotEmpty()) {
-      File(versionDir, model.downloadInfo.unzipDir).deleteRecursively()
+    if (versionDir.exists()) {
+      val downloadFileName = model.downloadInfo.downloadFileName
+      if (downloadFileName.isNotEmpty()) {
+        File(versionDir, downloadFileName).deleteRecursively()
+        File(versionDir, "$downloadFileName.$TMP_FILE_EXT").delete()
+        File(versionDir, "$downloadFileName.$UNPACKED_FILE_EXT").delete()
+      }
+      if (model.downloadInfo.isZip && model.downloadInfo.unzipDir.isNotEmpty()) {
+        File(versionDir, model.downloadInfo.unzipDir).deleteRecursively()
+      }
     }
     if (cleanExtraDataFiles) {
       for (extraFile in model.downloadInfo.extraDataFiles(taskId)) {
-        File(versionDir, extraFile.downloadFileName).deleteRecursively()
-        File(versionDir, "${extraFile.downloadFileName}.$TMP_FILE_EXT").delete()
-        File(versionDir, "${extraFile.downloadFileName}.$UNPACKED_FILE_EXT").delete()
-        File(versionDir, extraFile.downloadFileName.substringBeforeLast(".")).deleteRecursively()
-        File(versionDir, extraFile.name).deleteRecursively()
+        for (dir in extraDataCandidateDirs(model, extraFile)) {
+          deleteExtraDataFileInDir(dir, extraFile)
+        }
       }
     }
-    versionDir.delete()
+    if (versionDir.exists()) {
+      versionDir.delete()
+    }
   }
 
   /**
@@ -224,14 +241,22 @@ class DownloadStorageManager(
           listOf(model.normalizedName, model.downloadInfo.version).joinToString(File.separator),
         )
       }
-    val fileNames =
-      listOf(model.downloadInfo.downloadFileName) +
-        if (isExtraDataDownloading) emptyList()
-        else model.downloadInfo.extraDataFiles.map { it.downloadFileName }
-    for (fileName in fileNames.filter { it.isNotEmpty() }) {
-      val tmpFile = File(versionDir, "$fileName.$TMP_FILE_EXT")
+    val mainFileName = model.downloadInfo.downloadFileName
+    if (mainFileName.isNotEmpty()) {
+      val tmpFile = File(versionDir, "$mainFileName.$TMP_FILE_EXT")
       if (tmpFile.exists() && !tmpFile.delete()) {
         Log.w(TAG, "Failed to delete the partial file '${tmpFile.name}'")
+      }
+    }
+    if (!isExtraDataDownloading) {
+      for (extraFile in model.downloadInfo.extraDataFiles) {
+        if (extraFile.downloadFileName.isEmpty()) continue
+        for (dir in extraDataCandidateDirs(model, extraFile, fallbackDir = versionDir)) {
+          val tmpFile = File(dir, "${extraFile.downloadFileName}.$TMP_FILE_EXT")
+          if (tmpFile.exists() && !tmpFile.delete()) {
+            Log.w(TAG, "Failed to delete the partial file '${tmpFile.name}'")
+          }
+        }
       }
     }
     // Remove the version's dir if nothing else is in it. File.delete() keeps a non-empty dir.
@@ -240,17 +265,100 @@ class DownloadStorageManager(
     }
   }
 
-  fun isExtraDataPresentOnDisk(model: Model, taskId: String? = null): Boolean {
+  private fun isExtraDataFilePresentInDir(dir: File, extraFile: ModelDataFile): Boolean =
+    dir.exists() &&
+      (File(dir, extraFile.downloadFileName).exists() ||
+        File(dir, "${extraFile.downloadFileName}.$UNPACKED_FILE_EXT").exists() ||
+        File(dir, extraFile.name).exists() ||
+        File(dir, extraFile.downloadFileName.substringBeforeLast(".")).exists())
+
+  fun isExtraDataFilePresentOnDisk(
+    model: Model,
+    extraFile: ModelDataFile,
+    includeLegacyFallback: Boolean = true,
+  ): Boolean {
+    val dirs =
+      if (includeLegacyFallback) {
+        extraDataCandidateDirs(model, extraFile)
+      } else {
+        listOfNotNull(extraFile.sharedRelativeDir()?.let { File(modelsDir, it) })
+      }
+    return dirs.any { dir -> isExtraDataFilePresentInDir(dir, extraFile) }
+  }
+
+  /**
+   * Returns whether [extraFile] has an intact legacy copy inside [model]'s own version directory
+   * (distinct from the canonical shared directory).
+   */
+  fun isLegacyExtraDataFilePresentOnDisk(model: Model, extraFile: ModelDataFile): Boolean {
+    if (!extraFile.isSharedAcrossModels) return false
+    return isExtraDataFilePresentInDir(modelVersionDir(model), extraFile)
+  }
+
+  fun isExtraDataPresentOnDisk(
+    model: Model,
+    taskId: String? = null,
+    includeLegacyFallback: Boolean = true,
+  ): Boolean {
     val extraFiles = model.downloadInfo.extraDataFiles(taskId)
     if (extraFiles.isEmpty()) return false
-    val modelDir = modelVersionDir(model)
-    if (!modelDir.exists()) return false
 
     return extraFiles.any { extraFile ->
-      File(modelDir, extraFile.downloadFileName).exists() ||
-        File(modelDir, "${extraFile.downloadFileName}.$UNPACKED_FILE_EXT").exists() ||
-        File(modelDir, extraFile.name).exists() ||
-        File(modelDir, extraFile.downloadFileName.substringBeforeLast(".")).exists()
+      isExtraDataFilePresentOnDisk(model, extraFile, includeLegacyFallback = includeLegacyFallback)
+    }
+  }
+
+  fun areAllExtraDataFilesPresentOnDisk(
+    model: Model,
+    taskId: String? = null,
+    includeLegacyFallback: Boolean = true,
+  ): Boolean {
+    val extraFiles = model.downloadInfo.extraDataFiles(taskId)
+    if (extraFiles.isEmpty()) return false
+
+    return extraFiles.all { extraFile ->
+      isExtraDataFilePresentOnDisk(model, extraFile, includeLegacyFallback = includeLegacyFallback)
+    }
+  }
+
+  /**
+   * Migrates any legacy per-model copies of shared extra data files from [sourceModel]'s version
+   * directory into their canonical shared directory when not already present there, so deleting
+   * [sourceModel] does not discard shared files still needed by another sharing card.
+   */
+  fun migrateLegacySharedExtraData(sourceModel: Model) {
+    val srcModelDir = modelVersionDir(sourceModel)
+    if (!srcModelDir.exists()) return
+    val sharedFiles = sourceModel.downloadInfo.extraDataFiles.filter { it.isSharedAcrossModels }
+    if (sharedFiles.isEmpty()) return
+    for (extraFile in sharedFiles) {
+      val destDir = extraDataDir(sourceModel, extraFile)
+      if (srcModelDir.absolutePath == destDir.absolutePath) continue
+      val folderName = extraFile.downloadFileName.substringBeforeLast(".")
+      val candidates =
+        listOf(
+            extraFile.downloadFileName,
+            "${extraFile.downloadFileName}.$UNPACKED_FILE_EXT",
+            folderName,
+            extraFile.name,
+          )
+          .filter { it.isNotEmpty() }
+          .distinct()
+      for (candidate in candidates) {
+        val srcFile = File(srcModelDir, candidate)
+        if (!srcFile.exists()) continue
+        if (!destDir.exists()) destDir.mkdirs()
+        val destFile = File(destDir, candidate)
+        if (!destFile.exists()) {
+          try {
+            if (!srcFile.renameTo(destFile)) {
+              srcFile.copyRecursively(destFile, overwrite = false)
+            }
+          } catch (e: Exception) {
+            Log.w(TAG, "Failed to migrate legacy shared extra data $candidate: ${e.message}")
+          }
+        }
+      }
     }
   }
 
@@ -258,8 +366,10 @@ class DownloadStorageManager(
     val srcModelDir = modelVersionDir(sourceModel)
     val destModelDir = modelVersionDir(targetVariant)
     if (!srcModelDir.exists() || srcModelDir.absolutePath == destModelDir.absolutePath) return
+    val filesToCopy = sourceModel.downloadInfo.extraDataFiles.filterNot { it.isSharedAcrossModels }
+    if (filesToCopy.isEmpty()) return
     if (!destModelDir.exists()) destModelDir.mkdirs()
-    for (extraFile in sourceModel.downloadInfo.extraDataFiles) {
+    for (extraFile in filesToCopy) {
       val folderName = extraFile.downloadFileName.substringBeforeLast(".")
       val candidates =
         listOf(
@@ -282,28 +392,107 @@ class DownloadStorageManager(
     }
   }
 
-  fun cleanupCancelledExtraDataTmpFiles(model: Model) {
-    val modelDir = modelVersionDir(model)
-    if (!modelDir.exists()) return
+  fun cleanupCancelledExtraDataTmpFiles(
+    model: Model,
+    onlyKeys: Set<Pair<String, String>> = emptySet(),
+    excludedSharedKeys: Set<Pair<String, String>> = emptySet(),
+  ) {
     for (extraFile in model.downloadInfo.extraDataFiles) {
-      val tmpFile = File(modelDir, "${extraFile.downloadFileName}.$TMP_FILE_EXT")
-      if (tmpFile.exists()) tmpFile.delete()
+      val key = extraFile.url to extraFile.downloadFileName
+      if (onlyKeys.isNotEmpty() && key !in onlyKeys) {
+        continue
+      }
+      if (
+        excludedSharedKeys.isNotEmpty() &&
+          extraFile.isSharedAcrossModels &&
+          key in excludedSharedKeys
+      ) {
+        continue
+      }
+      for (dir in extraDataCandidateDirs(model, extraFile)) {
+        val tmpFile = File(dir, "${extraFile.downloadFileName}.$TMP_FILE_EXT")
+        if (tmpFile.exists()) tmpFile.delete()
+      }
+      if (extraFile.downloadFileName.endsWith(".zip", ignoreCase = true)) {
+        val targetDir = extraDataDir(model, extraFile)
+        val zipFile = File(targetDir, extraFile.downloadFileName)
+        val unpackedMarker = File(targetDir, "${extraFile.downloadFileName}.$UNPACKED_FILE_EXT")
+        if (zipFile.exists() && !unpackedMarker.exists()) {
+          zipFile.delete()
+          val folderName = extraFile.downloadFileName.substringBeforeLast(".")
+          for (candidate in
+            listOf(folderName, extraFile.name).filter { it.isNotEmpty() }.distinct()) {
+            val extracted = File(targetDir, candidate)
+            if (extracted.exists()) extracted.deleteRecursively()
+          }
+        }
+      }
     }
   }
 
-  fun deleteExtraDataFilesOnDisk(model: Model, taskId: String?) {
-    val modelDir = modelVersionDir(model)
-    if (!modelDir.exists()) return
+  fun deleteExtraDataFilesOnDisk(
+    model: Model,
+    taskId: String?,
+    onlySharedKeys: Set<Pair<String, String>> = emptySet(),
+  ) {
     for (extraFile in model.downloadInfo.extraDataFiles(taskId)) {
-      File(modelDir, extraFile.downloadFileName).takeIf { it.exists() }?.deleteRecursively()
-      File(modelDir, "${extraFile.downloadFileName}.$TMP_FILE_EXT").takeIf { it.exists() }?.delete()
-      File(modelDir, "${extraFile.downloadFileName}.$UNPACKED_FILE_EXT")
-        .takeIf { it.exists() }
-        ?.delete()
-      File(modelDir, extraFile.downloadFileName.substringBeforeLast("."))
-        .takeIf { it.exists() }
-        ?.deleteRecursively()
-      File(modelDir, extraFile.name).takeIf { it.exists() }?.deleteRecursively()
+      if (
+        onlySharedKeys.isNotEmpty() &&
+          (!extraFile.isSharedAcrossModels ||
+            (extraFile.url to extraFile.downloadFileName) !in onlySharedKeys)
+      ) {
+        continue
+      }
+      for (dir in extraDataCandidateDirs(model, extraFile)) {
+        deleteExtraDataFileInDir(dir, extraFile)
+      }
+    }
+  }
+
+  private fun deleteExtraDataFileInDir(dir: File, extraFile: ModelDataFile) {
+    if (!dir.exists()) return
+    File(dir, extraFile.downloadFileName).takeIf { it.exists() }?.deleteRecursively()
+    File(dir, "${extraFile.downloadFileName}.$TMP_FILE_EXT").takeIf { it.exists() }?.delete()
+    File(dir, "${extraFile.downloadFileName}.$UNPACKED_FILE_EXT").takeIf { it.exists() }?.delete()
+    File(dir, extraFile.downloadFileName.substringBeforeLast("."))
+      .takeIf { it.exists() }
+      ?.deleteRecursively()
+    File(dir, extraFile.name).takeIf { it.exists() }?.deleteRecursively()
+  }
+
+  /**
+   * Returns the canonical directory where [extraFile] is stored: the shared extra-data directory
+   * when [ModelDataFile.sharedRelativeDir] is set, otherwise [model]'s version directory.
+   */
+  fun extraDataDir(model: Model, extraFile: ModelDataFile): File {
+    val sharedDir = extraFile.sharedRelativeDir()
+    return if (sharedDir != null) {
+      File(modelsDir, sharedDir)
+    } else {
+      modelVersionDir(model)
+    }
+  }
+
+  private fun extraDataFileDir(model: Model, fileName: String, defaultDir: File): File {
+    if (fileName == model.downloadInfo.downloadFileName) {
+      return defaultDir
+    }
+    val extraFile =
+      model.downloadInfo.extraDataFiles.firstOrNull { it.downloadFileName == fileName }
+        ?: return defaultDir
+    return extraDataDir(model, extraFile)
+  }
+
+  private fun extraDataCandidateDirs(
+    model: Model,
+    extraFile: ModelDataFile,
+    fallbackDir: File = modelVersionDir(model),
+  ): List<File> {
+    val sharedDir = extraFile.sharedRelativeDir()?.let { File(modelsDir, it) }
+    return if (sharedDir != null && sharedDir.absolutePath != fallbackDir.absolutePath) {
+      listOf(sharedDir, fallbackDir)
+    } else {
+      listOf(fallbackDir)
     }
   }
 

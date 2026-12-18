@@ -57,6 +57,7 @@ import com.google.ai.edge.gallery.data.LiteRtLmModelDownloader
 import com.google.ai.edge.gallery.data.LlmProfile
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.ModelAllowlist
+import com.google.ai.edge.gallery.data.ModelDataFile
 import com.google.ai.edge.gallery.data.ModelDownloadInfo
 import com.google.ai.edge.gallery.data.ModelDownloadStatus
 import com.google.ai.edge.gallery.data.ModelDownloadStatusType
@@ -91,6 +92,7 @@ import com.google.ai.edge.gallery.proto.HfModelItemProto
 import com.google.ai.edge.gallery.proto.ImportedModel
 import com.google.ai.edge.gallery.proto.Theme
 import com.google.ai.edge.gallery.runtime.aicore.AICoreModelDownloader
+import com.google.ai.edge.gallery.runtime.mlkitembedding.MlKitEmbeddingModelDownloader
 import com.google.ai.edge.gallery.services.asr.AsrEngineType
 import com.google.ai.edge.gallery.services.asr.AsrServiceProvider
 import com.google.ai.edge.gallery.services.asr.AsrSettingsRepository
@@ -257,6 +259,9 @@ data class ModelManagerUiState(
 
   /** A map that tracks the download status of optional extra data files, indexed by model name. */
   val extraDataDownloadStatus: Map<String, ModelDownloadStatus> = mapOf(),
+
+  /** Names of models whose in-flight main download currently includes optional extra data files. */
+  val activeMainDownloadsWithExtraData: Set<String> = emptySet(),
 
   /** Supplementary models that are not bound to a specific task. */
   val supplementaryModels: List<Model> = emptyList(),
@@ -492,6 +497,7 @@ constructor(
         RuntimeType.UNKNOWN to LiteRtLmModelDownloader(context, downloadRepository),
         RuntimeType.LITERT_LM to LiteRtLmModelDownloader(context, downloadRepository),
         RuntimeType.AICORE to AICoreModelDownloader(context),
+        RuntimeType.MLKIT_EMBEDDING to MlKitEmbeddingModelDownloader(context),
       ),
     ossModelImportLogger = ossModelImportLogger,
     networkStateProvider = networkStateProvider,
@@ -552,6 +558,60 @@ constructor(
 
   open val uiState: StateFlow<ModelManagerUiState> = _uiState.asStateFlow()
 
+  private class ActiveExtraDataDownload(
+    val token: Any,
+    val downloadedKeys: Set<Pair<String, String>>,
+    val includesSharedExtraData: Boolean,
+    val isSharedOnly: Boolean,
+  )
+
+  private val activeMainDownloadsWithExtraData: MutableSet<String> = ConcurrentHashMap.newKeySet()
+  private val activeMainDownloadsWithFamilyExtraData =
+    ConcurrentHashMap<String, Set<Pair<String, String>>>()
+  private val activeSharedExtraDataCleanups = ConcurrentHashMap<String, Int>()
+  private val activeExtraDataDownloadOwners = ConcurrentHashMap<String, ActiveExtraDataDownload>()
+
+  private fun activeExtraDataWorkSnapshot(): Set<String> =
+    activeMainDownloadsWithExtraData + activeSharedExtraDataCleanups.keys
+
+  private fun setActiveMainDownloadWithExtraData(
+    modelName: String,
+    bundledExtraDataKeys: Set<Pair<String, String>> = emptySet(),
+    includesSharedExtraData: Boolean = false,
+  ) {
+    if (bundledExtraDataKeys.isNotEmpty()) {
+      activeMainDownloadsWithFamilyExtraData[modelName] = bundledExtraDataKeys
+    } else {
+      activeMainDownloadsWithFamilyExtraData.remove(modelName)
+    }
+    val changed =
+      if (includesSharedExtraData) {
+        activeMainDownloadsWithExtraData.add(modelName)
+      } else {
+        activeMainDownloadsWithExtraData.remove(modelName)
+      }
+    publishActiveExtraDataWork(changed)
+  }
+
+  private fun setActiveSharedExtraDataCleanup(modelName: String, active: Boolean) {
+    if (active) {
+      activeSharedExtraDataCleanups.compute(modelName) { _, count -> (count ?: 0) + 1 }
+    } else {
+      activeSharedExtraDataCleanups.compute(modelName) { _, count ->
+        val next = (count ?: 0) - 1
+        if (next > 0) next else null
+      }
+    }
+    publishActiveExtraDataWork(changed = true)
+  }
+
+  private fun publishActiveExtraDataWork(changed: Boolean) {
+    val snapshot = activeExtraDataWorkSnapshot()
+    if (changed || _uiState.value.activeMainDownloadsWithExtraData != snapshot) {
+      _uiState.update { it.copy(activeMainDownloadsWithExtraData = snapshot) }
+    }
+  }
+
   private val downloadPlanner =
     ModelDownloadPlanner(
       context = context,
@@ -559,6 +619,7 @@ constructor(
       networkStateProvider = networkStateProvider,
       uiStateProvider = { _uiState.value },
       availableStorageBytesProvider = { availableStorageBytesProvider() },
+      activeMainDownloadsWithExtraDataProvider = { activeExtraDataWorkSnapshot() },
     )
 
   internal val _audioConfigOnboardingDismissedInSession = MutableStateFlow(false)
@@ -854,6 +915,7 @@ constructor(
     // An earlier download of this model may still be deleting its stale files, or a cancelled one
     // its files. This download picks its files once that ended, as that reads the files on disk.
     if (model.name in pendingFileWork) {
+      setActiveMainDownloadWithExtraData(model.name, includesSharedExtraData = false)
       val waitingStatus = ModelDownloadStatus(status = ModelDownloadStatusType.IN_PROGRESS)
       setDownloadStatus(curModel = model, status = waitingStatus)
       if (model.isSupplementary) {
@@ -924,6 +986,13 @@ constructor(
         ModelDownloadStatus(status = ModelDownloadStatusType.IN_PROGRESS)
       }
     setDownloadStatus(curModel = model, status = inProgressStatus)
+    val bundledExtraFiles =
+      if (actualIncludeExtraDataFiles) model.downloadInfo.extraDataFiles(task?.id) else emptyList()
+    setActiveMainDownloadWithExtraData(
+      modelName = model.name,
+      bundledExtraDataKeys = bundledExtraFiles.map { it.url to it.downloadFileName }.toSet(),
+      includesSharedExtraData = bundledExtraFiles.any { it.isSharedAcrossModels },
+    )
     if (model.isSupplementary) {
       publishSupplementaryDownloadStatus(model, inProgressStatus)
     }
@@ -939,12 +1008,14 @@ constructor(
     }
     // Deleting the files of a big model takes a while, so it runs off the main thread. The download
     // writes the same files, so it starts only once they're deleted, unless it's cancelled before.
+    val cleanExtraDataFiles =
+      actualIncludeExtraDataFiles && !downloadPlanner.hasPausedPeerExtraData(model)
     launchFileWork(model.name, isDeletion = false) {
       withContext(ioDispatcher) {
         storageManager.cleanupStaleCurrentVersionFiles(
           model = model,
           taskId = task?.id,
-          cleanExtraDataFiles = actualIncludeExtraDataFiles,
+          cleanExtraDataFiles = cleanExtraDataFiles,
         )
       }
       startDownload(
@@ -1066,18 +1137,31 @@ constructor(
   @MainThread
   private fun discardCancelledDownload(model: Model) {
     val keepsExtraDataFiles = downloadPlanner.keepsExtraDataFilesOnCancel(model)
+    val cleansSharedExtraData =
+      !keepsExtraDataFiles && model.downloadInfo.extraDataFiles.any { it.isSharedAcrossModels }
+    // Keep shared extra-data cleanup tracked separately from main-download status so async
+    // cancellation callbacks or queued restarts cannot clear the guard before deletion finishes.
+    if (cleansSharedExtraData) {
+      setActiveSharedExtraDataCleanup(model.name, active = true)
+    }
     // The download no longer runs. Its status is read from disk once its files are deleted.
     publishDownloadStatus(
       model,
       ModelDownloadStatus(status = ModelDownloadStatusType.NOT_DOWNLOADED),
     )
     launchFileWork(model.name, isDeletion = true) {
-      withContext(ioDispatcher) {
-        storageManager.cleanupStaleCurrentVersionFiles(
-          model = model,
-          taskId = null,
-          cleanExtraDataFiles = !keepsExtraDataFiles,
-        )
+      try {
+        withContext(ioDispatcher) {
+          storageManager.cleanupStaleCurrentVersionFiles(
+            model = model,
+            taskId = null,
+            cleanExtraDataFiles = !keepsExtraDataFiles,
+          )
+        }
+      } finally {
+        if (cleansSharedExtraData) {
+          setActiveSharedExtraDataCleanup(model.name, active = false)
+        }
       }
       publishDownloadStatus(model, getModelDownloadStatus(model))
     }
@@ -1109,9 +1193,20 @@ constructor(
       return
     }
     downloadRepository.cancelDownloadModel(model)
+    val state = uiState.value
+    val keepExtraDataTmpFiles =
+      downloadPlanner.isExtraDataDownloading(model) ||
+        downloadPlanner.getExtraDataSharingModels(model).any {
+          state.extraDataDownloadStatus[it.name]?.status ==
+            ModelDownloadStatusType.PARTIALLY_DOWNLOADED ||
+            (it.name != model.name &&
+              state.modelDownloadStatus[it.name]?.status ==
+                ModelDownloadStatusType.PARTIALLY_DOWNLOADED &&
+              state.isDownloadOptionalComponentsEnabled(it.name))
+        }
     storageManager.discardPartialFiles(
       model = model,
-      isExtraDataDownloading = downloadPlanner.isExtraDataDownloading(model),
+      isExtraDataDownloading = keepExtraDataTmpFiles,
     )
     val newStatus = getModelDownloadStatus(model)
     setDownloadStatus(curModel = model, status = newStatus)
@@ -1152,11 +1247,13 @@ constructor(
    * Unlike [downloadModel], it keeps all the model's files: the download continues from them.
    */
   private fun resumePartialDownload(task: Task?, model: Model, includeExtraDataFiles: Boolean) {
+    val actualIncludeExtraDataFiles =
+      downloadPlanner.modelDownloadPlan(task, model, includeExtraDataFiles).includeExtraDataFiles
     val downloadSize =
       storageManager.repositoryDownloadSize(
         model,
         task?.id,
-        includeExtraDataFiles = includeExtraDataFiles,
+        includeExtraDataFiles = actualIncludeExtraDataFiles,
       )
     val requiredStorageBytes = downloadSize::requiredStorageBytes
     val publishStatus = { status: ModelDownloadStatus ->
@@ -1182,10 +1279,17 @@ constructor(
         receivedBytes = downloadSize.totalBytes - downloadSize.remainingBytes(),
       )
     )
+    val bundledExtraFiles =
+      if (actualIncludeExtraDataFiles) model.downloadInfo.extraDataFiles(task?.id) else emptyList()
+    setActiveMainDownloadWithExtraData(
+      modelName = model.name,
+      bundledExtraDataKeys = bundledExtraFiles.map { it.url to it.downloadFileName }.toSet(),
+      includesSharedExtraData = bundledExtraFiles.any { it.isSharedAcrossModels },
+    )
     downloadRepository.downloadModel(
       task = task,
       model = model,
-      includeExtraDataFiles = includeExtraDataFiles,
+      includeExtraDataFiles = actualIncludeExtraDataFiles,
       onStatusUpdated = { _, status ->
         publishStatus(
           downloadPlanner.withStorageShortfall(
@@ -1341,17 +1445,66 @@ constructor(
     }
   }
 
+  private fun clearExtraDataDownloadStatus(curModel: Model) {
+    _uiState.update { currentState ->
+      if (curModel.name !in currentState.extraDataDownloadStatus) return@update currentState
+      val curStatus = currentState.extraDataDownloadStatus.toMutableMap()
+      curStatus.remove(curModel.name)
+      currentState.copy(extraDataDownloadStatus = curStatus)
+    }
+  }
+
+  private fun refreshExtraDataStatusFromDisk(
+    curModel: Model,
+    modelVariants: List<Model> = emptyList(),
+    excludedSharedCanonicalKeys: Set<Pair<String, String>> = emptySet(),
+    excludedPrivateKeys: Set<Pair<String, String>> = emptySet(),
+    fallbackStatus: ModelDownloadStatus =
+      ModelDownloadStatus(status = ModelDownloadStatusType.NOT_DOWNLOADED),
+  ) {
+    val family = downloadPlanner.getModelFamily(curModel, modelVariants)
+    val extraFiles = curModel.downloadInfo.extraDataFiles
+    fun isFilePresent(extraFile: ModelDataFile): Boolean {
+      val key = extraFile.url to extraFile.downloadFileName
+      if (!extraFile.isSharedAcrossModels && key in excludedPrivateKeys) {
+        return false
+      }
+      if (
+        excludedSharedCanonicalKeys.isNotEmpty() &&
+          extraFile.isSharedAcrossModels &&
+          key in excludedSharedCanonicalKeys
+      ) {
+        return family.any { member ->
+          storageManager.isLegacyExtraDataFilePresentOnDisk(member, extraFile)
+        }
+      }
+      return family.any { member -> storageManager.isExtraDataFilePresentOnDisk(member, extraFile) }
+    }
+    when {
+      extraFiles.isNotEmpty() && extraFiles.all(::isFilePresent) ->
+        setExtraDataDownloadStatus(
+          curModel = curModel,
+          status = ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED),
+        )
+      extraFiles.any(::isFilePresent) -> clearExtraDataDownloadStatus(curModel)
+      else -> setExtraDataDownloadStatus(curModel = curModel, status = fallbackStatus)
+    }
+  }
+
   @MainThread
   open fun downloadExtraDataFiles(
     task: Task?,
     model: Model,
     modelVariants: List<Model> = emptyList(),
   ) {
-    for (m in getModelFamily(model, modelVariants)) {
-      setDownloadOptionalComponents(m.name, true)
+    if (downloadPlanner.isExtraDataDownloading(model, modelVariants)) {
+      return
     }
     val plan = downloadPlanner.extraDataDownloadPlan(task, model, modelVariants) ?: return
     val family = plan.family
+    for (m in family) {
+      setDownloadOptionalComponents(m.name, true)
+    }
     val targetModel = plan.targetModel
     val totalBytes = plan.totalBytes
     val requiredBytes = plan.requiredBytes
@@ -1389,7 +1542,29 @@ constructor(
     for (m in family) {
       setExtraDataDownloadStatus(curModel = m, status = initialStatus)
     }
-    val updateExtraDataStatus = extraDataStatusUpdater(targetModel = targetModel, family = family)
+    val targetExtraFiles = targetModel.downloadInfo.extraDataFiles(task?.id)
+    val downloadedKeys = targetExtraFiles.map { it.url to it.downloadFileName }.toSet()
+    val includesSharedExtraData = targetExtraFiles.any { it.isSharedAcrossModels }
+    val isSharedOnlyDownload =
+      targetExtraFiles.isNotEmpty() && targetExtraFiles.all { it.isSharedAcrossModels }
+    val ownerToken = Any()
+    activeExtraDataDownloadOwners[targetModel.name] =
+      ActiveExtraDataDownload(
+        token = ownerToken,
+        downloadedKeys = downloadedKeys,
+        includesSharedExtraData = includesSharedExtraData,
+        isSharedOnly = isSharedOnlyDownload,
+      )
+    val ownerFamilyNames =
+      downloadPlanner.getModelFamily(targetModel, modelVariants).map { it.name }.toSet()
+    val updateExtraDataStatus =
+      extraDataStatusUpdater(
+        targetModel = targetModel,
+        family = family,
+        ownerFamilyNames = ownerFamilyNames,
+        ownerToken = ownerToken,
+        taskId = task?.id,
+      )
     downloadRepository.downloadExtraDataFiles(
       task = task,
       model = targetModel,
@@ -1413,23 +1588,161 @@ constructor(
   private fun extraDataStatusUpdater(
     targetModel: Model,
     family: List<Model>,
-  ): (Model, ModelDownloadStatus) -> Unit = { _, status ->
+    ownerFamilyNames: Set<String>,
+    ownerToken: Any,
+    taskId: String? = null,
+  ): (Model, ModelDownloadStatus) -> Unit = updater@{ _, status ->
+    val currentOwner = activeExtraDataDownloadOwners[targetModel.name]
+    if (currentOwner == null || currentOwner.token !== ownerToken) {
+      return@updater
+    }
+    if (
+      status.status == ModelDownloadStatusType.SUCCEEDED ||
+        status.status == ModelDownloadStatusType.FAILED ||
+        status.status == ModelDownloadStatusType.PARTIALLY_DOWNLOADED ||
+        status.status == ModelDownloadStatusType.NOT_DOWNLOADED
+    ) {
+      activeExtraDataDownloadOwners.remove(targetModel.name, currentOwner)
+    }
     if (status.status == ModelDownloadStatusType.SUCCEEDED) {
       syncExtraDataAcrossFamily(targetModel, family)
     }
+    val ownerFamily = family.filter { it.name in ownerFamilyNames }
+    val ownerSharedKeys = sharedExtraDataKeys(ownerFamily, taskId = taskId)
+    val downloadedKeys =
+      targetModel.downloadInfo.extraDataFiles(taskId).map { it.url to it.downloadFileName }.toSet()
     for (m in family) {
-      setExtraDataDownloadStatus(m, status)
+      val isOwnerFamilyMember = m.name in ownerFamilyNames
+      val memberFamily = if (isOwnerFamilyMember) ownerFamily else downloadPlanner.getModelFamily(m)
+      fun isAvailableAfterSuccess(extraFile: ModelDataFile): Boolean {
+        val key = extraFile.url to extraFile.downloadFileName
+        val downloadedForMember =
+          if (isOwnerFamilyMember) {
+            key in downloadedKeys
+          } else {
+            extraFile.isSharedAcrossModels && key in ownerSharedKeys
+          }
+        return downloadedForMember ||
+          memberFamily.any { member ->
+            storageManager.isExtraDataFilePresentOnDisk(member, extraFile)
+          }
+      }
+      val restoreFromDisk =
+        (!isOwnerFamilyMember &&
+          (status.status == ModelDownloadStatusType.NOT_DOWNLOADED ||
+            status.status == ModelDownloadStatusType.FAILED)) ||
+          (isOwnerFamilyMember && status.status == ModelDownloadStatusType.NOT_DOWNLOADED)
+      when {
+        status.status == ModelDownloadStatusType.SUCCEEDED &&
+          m.downloadInfo.extraDataFiles.isNotEmpty() &&
+          !m.downloadInfo.extraDataFiles.all(::isAvailableAfterSuccess) &&
+          m.downloadInfo.extraDataFiles.any(::isAvailableAfterSuccess) ->
+          clearExtraDataDownloadStatus(m)
+        status.status == ModelDownloadStatusType.SUCCEEDED &&
+          m.downloadInfo.extraDataFiles.isNotEmpty() &&
+          !m.downloadInfo.extraDataFiles.all(::isAvailableAfterSuccess) ->
+          refreshExtraDataStatusFromDisk(
+            curModel = m,
+            modelVariants = if (isOwnerFamilyMember) ownerFamily else emptyList(),
+          )
+        restoreFromDisk ->
+          refreshExtraDataStatusFromDisk(
+            curModel = m,
+            modelVariants = if (isOwnerFamilyMember) ownerFamily else emptyList(),
+            excludedSharedCanonicalKeys = ownerSharedKeys,
+            excludedPrivateKeys =
+              if (isOwnerFamilyMember) currentOwner.downloadedKeys - ownerSharedKeys
+              else emptySet(),
+            fallbackStatus = status,
+          )
+        else -> setExtraDataDownloadStatus(m, status)
+      }
     }
   }
 
   fun cancelDownloadExtraDataFiles(model: Model, modelVariants: List<Model> = emptyList()) {
-    val family = getModelFamily(model, modelVariants)
-    for (m in family) {
+    val family = downloadPlanner.getModelFamily(model, modelVariants)
+    val familyNames = family.map { it.name }.toSet()
+    val familyOwner = family.firstNotNullOfOrNull { activeExtraDataDownloadOwners[it.name] }
+    if (familyOwner != null && !familyOwner.includesSharedExtraData) {
+      val cancelledKeys = familyOwner.downloadedKeys
+      for (m in family) {
+        activeExtraDataDownloadOwners.remove(m.name)
+        downloadRepository.cancelDownloadExtraDataFiles(m)
+        storageManager.cleanupCancelledExtraDataTmpFiles(model = m, onlyKeys = cancelledKeys)
+        refreshExtraDataStatusFromDisk(
+          curModel = m,
+          modelVariants = family,
+          excludedPrivateKeys = cancelledKeys,
+        )
+      }
+      return
+    }
+    val sharedKeys = sharedExtraDataKeys(family, taskId = null)
+    val sharingModels =
+      downloadPlanner.getExtraDataSharingModels(model, modelVariants = modelVariants)
+    fun isPureSharedPeer(candidate: Model): Boolean =
+      candidate.name !in familyNames &&
+        candidate.downloadInfo.extraDataFiles.isNotEmpty() &&
+        candidate.downloadInfo.extraDataFiles.all {
+          it.isSharedAcrossModels && (it.url to it.downloadFileName) in sharedKeys
+        }
+    fun isSharedOnlyOwnerPeer(candidate: Model): Boolean =
+      candidate.name !in familyNames &&
+        activeExtraDataDownloadOwners[candidate.name]?.isSharedOnly == true
+    val anySharedOnlyOwner = sharingModels.any {
+      activeExtraDataDownloadOwners[it.name]?.isSharedOnly == true
+    }
+    val familyHasNonSharedOwner = family.any {
+      activeExtraDataDownloadOwners[it.name]?.isSharedOnly == false
+    }
+    val hasUncancelledActivePeer = sharingModels.any { candidate ->
+      candidate.name !in familyNames &&
+        !isPureSharedPeer(candidate) &&
+        activeExtraDataDownloadOwners[candidate.name]?.isSharedOnly == false
+    }
+    val familyPrivateExcludedKeys =
+      when {
+        familyOwner != null -> familyOwner.downloadedKeys - sharedKeys
+        anySharedOnlyOwner -> emptySet()
+        else ->
+          family
+            .flatMap { it.downloadInfo.extraDataFiles }
+            .filterNot { it.isSharedAcrossModels }
+            .map { it.url to it.downloadFileName }
+            .toSet()
+      }
+    for (m in sharingModels) {
+      val isFamilyMember = m.name in familyNames
+      val pureSharedPeer = isPureSharedPeer(m)
+      val sharedOnlyOwnerPeer = isSharedOnlyOwnerPeer(m)
+      if (!isFamilyMember && !pureSharedPeer && !sharedOnlyOwnerPeer) {
+        val peerStatus = uiState.value.extraDataDownloadStatus[m.name]?.status
+        if (
+          !activeExtraDataDownloadOwners.containsKey(m.name) &&
+            (peerStatus == ModelDownloadStatusType.IN_PROGRESS ||
+              peerStatus == ModelDownloadStatusType.UNZIPPING)
+        ) {
+          refreshExtraDataStatusFromDisk(curModel = m, excludedSharedCanonicalKeys = sharedKeys)
+        }
+        continue
+      }
+      val removedOwner = activeExtraDataDownloadOwners.remove(m.name)
+      val wasSharedOnlyOwner =
+        removedOwner?.isSharedOnly == true ||
+          (isFamilyMember && !familyHasNonSharedOwner && anySharedOnlyOwner)
       downloadRepository.cancelDownloadExtraDataFiles(m)
-      storageManager.cleanupCancelledExtraDataTmpFiles(m)
-      setExtraDataDownloadStatus(
+      storageManager.cleanupCancelledExtraDataTmpFiles(
+        model = m,
+        onlyKeys = if (isFamilyMember && !wasSharedOnlyOwner) emptySet() else sharedKeys,
+        excludedSharedKeys = if (hasUncancelledActivePeer) sharedKeys else emptySet(),
+      )
+      refreshExtraDataStatusFromDisk(
         curModel = m,
-        status = ModelDownloadStatus(status = ModelDownloadStatusType.NOT_DOWNLOADED),
+        modelVariants = if (isFamilyMember) family else emptyList(),
+        excludedSharedCanonicalKeys = sharedKeys,
+        excludedPrivateKeys =
+          if (isFamilyMember && !wasSharedOnlyOwner) familyPrivateExcludedKeys else emptySet(),
       )
     }
   }
@@ -1438,10 +1751,16 @@ constructor(
     model: Model,
     task: Task? = null,
     modelVariants: List<Model> = emptyList(),
+    skipCustomTaskCleanupForModelName: String? = null,
     onComplete: (() -> Unit)? = null,
   ) {
     viewModelScope.launch(Dispatchers.IO) {
-      deleteExtraDataFilesInternal(model, task, modelVariants)
+      deleteExtraDataFilesInternal(
+        model = model,
+        task = task,
+        modelVariants = modelVariants,
+        skipCustomTaskCleanupForModelName = skipCustomTaskCleanupForModelName,
+      )
       withContext(Dispatchers.Main) { onComplete?.invoke() }
     }
   }
@@ -1450,37 +1769,109 @@ constructor(
     model: Model,
     task: Task? = null,
     modelVariants: List<Model> = emptyList(),
+    skipCustomTaskCleanupForModelName: String? = null,
   ) {
-    val family = getModelFamily(model, modelVariants)
-    for (m in family) {
-      for (curTask in uiState.value.tasks) {
-        if (task == null || curTask.id == task.id) {
-          if (curTask.models.any { it.name == m.name }) {
-            val customTask = getCustomTaskByTaskId(id = curTask.id)
-            customTask?.onDeleteExtraDataFn(context = context, model = m)
+    val family = downloadPlanner.getModelFamily(model, modelVariants)
+    val familyNames = family.map { it.name }.toSet()
+    val sharedKeys = sharedExtraDataKeys(family, taskId = task?.id)
+    val sharingModels =
+      downloadPlanner.getExtraDataSharingModels(
+        model,
+        taskId = task?.id,
+        modelVariants = modelVariants,
+      )
+    for (m in sharingModels) {
+      val isFamilyMember = m.name in familyNames
+      val matchingPeerSharedFiles =
+        if (isFamilyMember) {
+          emptyList()
+        } else {
+          m.downloadInfo.extraDataFiles(task?.id).filter {
+            it.isSharedAcrossModels && (it.url to it.downloadFileName) in sharedKeys
+          }
+        }
+      val matchingPeerTaskIds = matchingPeerSharedFiles.flatMap { it.targetTaskTypes }.toSet()
+      val matchesAllPeerTasks = matchingPeerSharedFiles.any { it.targetTaskTypes.isEmpty() }
+
+      if (m.name != skipCustomTaskCleanupForModelName) {
+        for (curTask in uiState.value.tasks) {
+          val matchesTaskFilter = task == null || curTask.id == task.id
+          val matchesPeerScope =
+            isFamilyMember || matchesAllPeerTasks || curTask.id in matchingPeerTaskIds
+          if (matchesTaskFilter && matchesPeerScope) {
+            if (curTask.models.any { it.name == m.name }) {
+              val customTask = getCustomTaskByTaskId(id = curTask.id)
+              customTask?.onDeleteExtraDataFn(context = context, model = m)
+            }
           }
         }
       }
 
-      storageManager.deleteExtraDataFilesOnDisk(m, task?.id)
-
-      setDownloadOptionalComponents(m.name, false)
-      setExtraDataDownloadStatus(
-        curModel = m,
-        status = ModelDownloadStatus(status = ModelDownloadStatusType.NOT_DOWNLOADED),
+      storageManager.deleteExtraDataFilesOnDisk(
+        model = m,
+        taskId = task?.id,
+        onlySharedKeys = if (isFamilyMember) emptySet() else sharedKeys,
       )
     }
+
+    for (m in sharingModels) {
+      val memberFamily = downloadPlanner.getModelFamily(m, family)
+      val memberExtraFiles = m.downloadInfo.extraDataFiles
+      fun isMemberFilePresent(extraFile: ModelDataFile): Boolean = memberFamily.any { member ->
+        storageManager.isExtraDataFilePresentOnDisk(member, extraFile)
+      }
+      when {
+        memberExtraFiles.none(::isMemberFilePresent) -> {
+          setDownloadOptionalComponents(m.name, false)
+          setExtraDataDownloadStatus(
+            curModel = m,
+            status = ModelDownloadStatus(status = ModelDownloadStatusType.NOT_DOWNLOADED),
+          )
+        }
+        !memberExtraFiles.all(::isMemberFilePresent) -> clearExtraDataDownloadStatus(m)
+      }
+    }
   }
+
+  private fun sharedExtraDataKeys(family: List<Model>, taskId: String?): Set<Pair<String, String>> =
+    family
+      .flatMap { it.downloadInfo.extraDataFiles(taskId) }
+      .filter { it.isSharedAcrossModels && it.url.isNotEmpty() && it.downloadFileName.isNotEmpty() }
+      .map { it.url to it.downloadFileName }
+      .toSet()
 
   fun deleteModel(
     model: Model,
     removeImportedFromModelList: Boolean = true,
     preserveOptionalComponentsState: Boolean = false,
   ) {
+    val sharingModels = downloadPlanner.getExtraDataSharingModels(model)
+    fun isSharingModelActiveOrReady(state: ModelManagerUiState, candidate: Model): Boolean {
+      if (candidate.name == model.name) return false
+      val modelStatus = state.modelDownloadStatus[candidate.name]?.status
+      val extraStatus = state.extraDataDownloadStatus[candidate.name]?.status
+      val isModelActiveWithOptionalComponents =
+        (modelStatus == ModelDownloadStatusType.IN_PROGRESS ||
+          modelStatus == ModelDownloadStatusType.UNZIPPING ||
+          modelStatus == ModelDownloadStatusType.PARTIALLY_DOWNLOADED) &&
+          state.isDownloadOptionalComponentsEnabled(candidate.name)
+      return modelStatus == ModelDownloadStatusType.SUCCEEDED ||
+        isModelActiveWithOptionalComponents ||
+        candidate.name in activeMainDownloadsWithExtraData ||
+        extraStatus == ModelDownloadStatusType.IN_PROGRESS ||
+        extraStatus == ModelDownloadStatusType.UNZIPPING
+    }
+    val hasRemainingSharingModels = sharingModels.any {
+      isSharingModelActiveOrReady(uiState.value, it)
+    }
     for (curTask in uiState.value.tasks) {
       if (curTask.models.any { it.name == model.name }) {
         val customTask = getCustomTaskByTaskId(id = curTask.id)
-        customTask?.onDeleteModelFn(context = context, model = model)
+        customTask?.onDeleteModelFn(
+          context = context,
+          model = model,
+          preserveSharedExtraData = hasRemainingSharingModels,
+        )
       }
     }
 
@@ -1495,6 +1886,14 @@ constructor(
         sourceModel = model,
         targetVariant = remainingDownloadedVariants.first(),
       )
+    }
+
+    val shouldMigrateLegacySharedExtraData =
+      hasRemainingSharingModels &&
+        !model.downloadInfo.imported &&
+        !downloadPlanner.isExtraDataDownloading(model)
+    if (shouldMigrateLegacySharedExtraData) {
+      storageManager.migrateLegacySharedExtraData(sourceModel = model)
     }
 
     if (model.downloadsViaRepository) {
@@ -1545,15 +1944,32 @@ constructor(
       }
       val updatedDownloadOptionalComponents = currentState.downloadOptionalComponents.toMutableMap()
       val curExtraDownloadStatus = currentState.extraDataDownloadStatus.toMutableMap()
+      val remainingSharingModels = sharingModels.filter {
+        isSharingModelActiveOrReady(currentState, it)
+      }
+      if (shouldMigrateLegacySharedExtraData) {
+        for (m in remainingSharingModels) {
+          if (storageManager.areAllExtraDataFilesPresentOnDisk(m)) {
+            curExtraDownloadStatus[m.name] =
+              ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED)
+          }
+        }
+      }
       if (!preserveOptionalComponentsState) {
-        if (remainingDownloadedVariants.isEmpty()) {
-          for (m in family) {
+        if (remainingDownloadedVariants.isEmpty() && remainingSharingModels.isEmpty()) {
+          for (m in (family + sharingModels).distinctBy { it.name }) {
             updatedDownloadOptionalComponents.remove(m.name)
             curExtraDownloadStatus.remove(m.name)
           }
         } else {
           updatedDownloadOptionalComponents.remove(model.name)
-          curExtraDownloadStatus.remove(model.name)
+          if (
+            remainingSharingModels.isEmpty() ||
+              (remainingDownloadedVariants.isEmpty() &&
+                !storageManager.areAllExtraDataFilesPresentOnDisk(model))
+          ) {
+            curExtraDownloadStatus.remove(model.name)
+          }
         }
       }
       currentState.copy(
@@ -1756,14 +2172,24 @@ constructor(
   }
 
   fun setDownloadStatus(curModel: Model, status: ModelDownloadStatus) {
+    val isTerminalStatus =
+      status.status == ModelDownloadStatusType.SUCCEEDED ||
+        status.status == ModelDownloadStatusType.FAILED ||
+        status.status == ModelDownloadStatusType.PARTIALLY_DOWNLOADED ||
+        status.status == ModelDownloadStatusType.NOT_DOWNLOADED
+    val bundledExtraDataKeys =
+      if (isTerminalStatus) {
+        val removedFamily = activeMainDownloadsWithFamilyExtraData.remove(curModel.name).orEmpty()
+        val removedShared = activeMainDownloadsWithExtraData.remove(curModel.name)
+        if (removedShared) {
+          publishActiveExtraDataWork(changed = true)
+        }
+        removedFamily
+      } else {
+        emptySet()
+      }
     // A download that ended without an auth error leaves nothing to ask the user about.
-    if (
-      status.authError == null &&
-        (status.status == ModelDownloadStatusType.SUCCEEDED ||
-          status.status == ModelDownloadStatusType.FAILED ||
-          status.status == ModelDownloadStatusType.PARTIALLY_DOWNLOADED ||
-          status.status == ModelDownloadStatusType.NOT_DOWNLOADED)
-    ) {
+    if (status.authError == null && isTerminalStatus) {
       userStartedDownloads.remove(curModel.name)
     }
 
@@ -1778,15 +2204,31 @@ constructor(
 
     if (curModel.downloadsViaRepository && status.status == ModelDownloadStatusType.SUCCEEDED) {
       syncExtraDataAcrossFamily(curModel)
-      val family = getModelFamily(curModel)
-      if (
-        (isDownloadOptionalComponentsEnabled(curModel.name) &&
-          curModel.downloadInfo.extraDataFiles.isNotEmpty()) ||
-          family.any { storageManager.isExtraDataPresentOnDisk(it) }
-      ) {
+      val family = downloadPlanner.getModelFamily(curModel)
+      val familyNames = family.map { it.name }.toSet()
+      val sharingModels = downloadPlanner.getExtraDataSharingModels(curModel)
+      if (!downloadPlanner.isExtraDataDownloading(curModel)) {
         val succeededStatus = ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED)
-        for (m in family) {
-          setExtraDataDownloadStatus(curModel = m, status = succeededStatus)
+        for (m in sharingModels) {
+          val extraFiles = m.downloadInfo.extraDataFiles
+          if (extraFiles.isEmpty()) continue
+          val isFamilyMember = m.name in familyNames
+          val memberFamily = if (isFamilyMember) family else downloadPlanner.getModelFamily(m)
+          fun isAvailable(extraFile: ModelDataFile): Boolean =
+            (isFamilyMember &&
+              (extraFile.url to extraFile.downloadFileName) in bundledExtraDataKeys) ||
+              memberFamily.any { member ->
+                storageManager.isExtraDataFilePresentOnDisk(member, extraFile)
+              }
+          when {
+            extraFiles.all(::isAvailable) ->
+              setExtraDataDownloadStatus(curModel = m, status = succeededStatus)
+            extraFiles.any(::isAvailable) &&
+              uiState.value.extraDataDownloadStatus[m.name]?.status.let {
+                it == ModelDownloadStatusType.NOT_DOWNLOADED ||
+                  it == ModelDownloadStatusType.SUCCEEDED
+              } -> clearExtraDataDownloadStatus(m)
+          }
         }
       }
     }
@@ -2441,39 +2883,103 @@ constructor(
    */
   private fun observePendingDownload(pendingDownload: PendingDownload, task: Task?, model: Model) {
     if (pendingDownload.isExtraDataOnly) {
-      val family = getModelFamily(model)
-      val inProgress =
-        ModelDownloadStatus(
-          status = ModelDownloadStatusType.IN_PROGRESS,
-          totalBytes = model.downloadInfo.extraDataFiles(task?.id).sumOf { it.sizeInBytes },
+      val sharingModels = downloadPlanner.getExtraDataSharingModels(model, taskId = task?.id)
+      val pendingExtraFiles = model.downloadInfo.extraDataFiles(task?.id)
+      val downloadedKeys = pendingExtraFiles.map { it.url to it.downloadFileName }.toSet()
+      val includesSharedExtraData = pendingExtraFiles.any { it.isSharedAcrossModels }
+      val isSharedOnlyDownload =
+        pendingExtraFiles.isNotEmpty() && pendingExtraFiles.all { it.isSharedAcrossModels }
+      val ownerToken = Any()
+      val newOwner =
+        ActiveExtraDataDownload(
+          token = ownerToken,
+          downloadedKeys = downloadedKeys,
+          includesSharedExtraData = includesSharedExtraData,
+          isSharedOnly = isSharedOnlyDownload,
         )
-      for (m in family) {
-        setExtraDataDownloadStatus(curModel = m, status = inProgress)
+      val previousOwner = activeExtraDataDownloadOwners.put(model.name, newOwner)
+      val ownerFamilyNames = downloadPlanner.getModelFamily(model).map { it.name }.toSet()
+      var receivedSyncCallback = false
+      val innerUpdater =
+        extraDataStatusUpdater(
+          targetModel = model,
+          family = sharingModels,
+          ownerFamilyNames = ownerFamilyNames,
+          ownerToken = ownerToken,
+          taskId = task?.id,
+        )
+      val attached =
+        downloadRepository.observePendingDownload(
+          pendingDownload = pendingDownload,
+          task = task,
+          model = model,
+          onStatusUpdated = { curModel, status ->
+            receivedSyncCallback = true
+            innerUpdater(curModel, status)
+          },
+        )
+      if (!attached) {
+        if (previousOwner != null) {
+          activeExtraDataDownloadOwners.replace(model.name, newOwner, previousOwner)
+        } else {
+          activeExtraDataDownloadOwners.remove(model.name, newOwner)
+        }
+        return
       }
-      downloadRepository.observePendingDownload(
-        pendingDownload = pendingDownload,
-        task = task,
-        model = model,
-        onStatusUpdated = extraDataStatusUpdater(targetModel = model, family = family),
-      )
+      if (!receivedSyncCallback && activeExtraDataDownloadOwners[model.name] === newOwner) {
+        val inProgress =
+          ModelDownloadStatus(
+            status = ModelDownloadStatusType.IN_PROGRESS,
+            totalBytes = pendingExtraFiles.sumOf { it.sizeInBytes },
+          )
+        for (m in sharingModels) {
+          setExtraDataDownloadStatus(curModel = m, status = inProgress)
+        }
+      }
     } else {
-      // Keep the bytes already downloaded until the download reports its progress.
-      val inProgress =
-        uiState.value.modelDownloadStatus[model.name]?.copy(
-          status = ModelDownloadStatusType.IN_PROGRESS
-        ) ?: ModelDownloadStatus(status = ModelDownloadStatusType.IN_PROGRESS)
-      setDownloadStatus(model, inProgress)
-      downloadRepository.observePendingDownload(
-        pendingDownload = pendingDownload,
-        task = task,
-        model = model,
-        onStatusUpdated = { curModel, status ->
-          setDownloadStatus(curModel = curModel, status = status)
-          if (task == null) {
-            publishSupplementaryDownloadStatus(curModel, status)
+      var latestSyncStatus: ModelDownloadStatus? = null
+      val attached =
+        downloadRepository.observePendingDownload(
+          pendingDownload = pendingDownload,
+          task = task,
+          model = model,
+          onStatusUpdated = { curModel, status ->
+            latestSyncStatus = status
+            setDownloadStatus(curModel = curModel, status = status)
+            if (task == null) {
+              publishSupplementaryDownloadStatus(curModel, status)
+            }
+          },
+        )
+      if (!attached) {
+        return
+      }
+      val syncStatus = latestSyncStatus
+      if (syncStatus == null) {
+        // Keep the bytes already downloaded until the download reports its progress.
+        val inProgress =
+          uiState.value.modelDownloadStatus[model.name]?.copy(
+            status = ModelDownloadStatusType.IN_PROGRESS
+          ) ?: ModelDownloadStatus(status = ModelDownloadStatusType.IN_PROGRESS)
+        setDownloadStatus(model, inProgress)
+      }
+      val isStillActive =
+        syncStatus == null ||
+          syncStatus.status == ModelDownloadStatusType.IN_PROGRESS ||
+          syncStatus.status == ModelDownloadStatusType.UNZIPPING
+      if (isStillActive) {
+        val pendingExtraFiles =
+          if (pendingDownload.includesExtraData) {
+            model.downloadInfo.extraDataFiles(task?.id)
+          } else {
+            emptyList()
           }
-        },
-      )
+        setActiveMainDownloadWithExtraData(
+          modelName = model.name,
+          bundledExtraDataKeys = pendingExtraFiles.map { it.url to it.downloadFileName }.toSet(),
+          includesSharedExtraData = pendingExtraFiles.any { it.isSharedAcrossModels },
+        )
+      }
     }
   }
 
@@ -2821,9 +3327,14 @@ constructor(
     }
 
     for (model in checkedModels) {
+      if (extraDataDownloadStatus[model.name] != null) continue
+      val family = downloadPlanner.getModelFamily(model, modelVariants = checkedModels)
+      val extraFiles = model.downloadInfo.extraDataFiles
       if (
-        extraDataDownloadStatus[model.name] == null &&
-          getModelFamily(model).any { storageManager.isExtraDataPresentOnDisk(it) }
+        extraFiles.isNotEmpty() &&
+          extraFiles.all { extraFile ->
+            family.any { member -> storageManager.isExtraDataFilePresentOnDisk(member, extraFile) }
+          }
       ) {
         extraDataDownloadStatus[model.name] =
           ModelDownloadStatus(status = ModelDownloadStatusType.SUCCEEDED)
@@ -2882,6 +3393,7 @@ constructor(
       textInputHistory = textInputHistory,
       downloadOptionalComponents = _uiState.value.downloadOptionalComponents,
       extraDataDownloadStatus = extraDataDownloadStatus,
+      activeMainDownloadsWithExtraData = activeExtraDataWorkSnapshot(),
       supplementaryModels = _supplementaryModels.toList(),
       lastMainModelByTaskId = lastMainModelByTaskId,
     )

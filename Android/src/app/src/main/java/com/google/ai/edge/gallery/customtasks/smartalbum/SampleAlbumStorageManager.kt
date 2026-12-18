@@ -23,7 +23,10 @@ import android.util.Log
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import com.google.ai.edge.gallery.common.getModelStorageDir
+import com.google.ai.edge.gallery.data.BuiltInTaskId
 import com.google.ai.edge.gallery.data.Model
+import com.google.ai.edge.gallery.data.ModelDataFile
+import com.google.ai.edge.gallery.data.UNPACKED_FILE_EXT
 import com.google.ai.edge.gallery.services.photolibrary.PhotoAsset
 import com.google.ai.edge.gallery.services.semanticretrieval.GemmaEmbeddingModelStore
 import java.io.BufferedInputStream
@@ -58,8 +61,15 @@ class SampleAlbumStorageManager(
     const val SAMPLES_DIR = "samples"
     const val IMAGES_DIR = "images"
     const val DATABASE_NAME = DefaultSemanticRetrievalServiceProvider.SAMPLE_DATABASE_NAME
-    val DB_EXTENSIONS = listOf("", "-wal", "-shm", "-journal")
+    val DB_EXTENSIONS = listOf("", "-wal", "-shm", "-journal", ".signature")
   }
+
+  /**
+   * Canonical shared directory under `modelsDir` where Instant Media Search sample photos are
+   * stored so independent embedding models (e.g., MediaPipe and AICore) share one download.
+   */
+  fun getSharedSamplesBaseDir(): File =
+    File(getModelStorageDir(context), ModelDataFile.SHARED_SMART_ALBUM_RELATIVE_DIR)
 
   @Volatile private var cachedAssets: List<PhotoAsset>? = null
 
@@ -188,7 +198,12 @@ class SampleAlbumStorageManager(
         Log.e(TAG, "No sample download URL available")
         return@withContext false
       }
-      val baseModelDir = getBaseModelDirectory()
+      val useSharedDir =
+        model != null &&
+          model.downloadInfo.extraDataFiles(BuiltInTaskId.SMART_ALBUM).any {
+            it.isSharedAcrossModels
+          }
+      val targetBaseDir = if (useSharedDir) getSharedSamplesBaseDir() else getBaseModelDirectory()
 
       val tempZipFile = File.createTempFile("temp_samples_", ".zip", context.cacheDir)
       var connection: HttpURLConnection? = null
@@ -246,7 +261,7 @@ class SampleAlbumStorageManager(
           Log.e(TAG, "Failed to inspect zip entries: ${e.message}", e)
         }
 
-        val destDir = if (hasSamplesPrefix) baseModelDir else File(baseModelDir, SAMPLES_DIR)
+        val destDir = if (hasSamplesPrefix) targetBaseDir else File(targetBaseDir, SAMPLES_DIR)
         if (!destDir.exists()) {
           destDir.mkdirs()
         }
@@ -280,6 +295,15 @@ class SampleAlbumStorageManager(
           }
         }
 
+        if (useSharedDir) {
+          val extraFileName =
+            model.downloadInfo
+              .extraDataFiles(BuiltInTaskId.SMART_ALBUM)
+              .firstOrNull { it.downloadFileName.endsWith(".zip", ignoreCase = true) }
+              ?.downloadFileName ?: "$SAMPLES_DIR.zip"
+          File(targetBaseDir, "$extraFileName.$UNPACKED_FILE_EXT").createNewFile()
+        }
+
         resetRemovedStatus()
         cachedAssets = null
         Log.d(TAG, "Successfully downloaded and extracted samples to ${destDir.absolutePath}")
@@ -304,6 +328,18 @@ class SampleAlbumStorageManager(
       if (!dir.exists() || !dir.isDirectory) return false
       val files = dir.listFiles() ?: return false
       return files.any { it.isFile && supportedExts.contains(it.extension.lowercase(Locale.ROOT)) }
+    }
+
+    // 0. Check canonical shared samples directory first (shared across MediaPipe & AICore).
+    val sharedBaseDir = getSharedSamplesBaseDir()
+    if (sharedBaseDir.exists()) {
+      val sharedSamplesImagesSubdir = File(sharedBaseDir, "$SAMPLES_DIR/$IMAGES_DIR")
+      if (hasImages(sharedSamplesImagesSubdir)) return sharedSamplesImagesSubdir
+      val sharedImagesSubdir = File(sharedBaseDir, IMAGES_DIR)
+      if (hasImages(sharedImagesSubdir)) return sharedImagesSubdir
+      val sharedSamplesSubdir = File(sharedBaseDir, SAMPLES_DIR)
+      if (hasImages(sharedSamplesSubdir)) return sharedSamplesSubdir
+      if (hasImages(sharedBaseDir)) return sharedBaseDir
     }
 
     val baseModelDir = getBaseModelDirectory()
@@ -490,22 +526,20 @@ class SampleAlbumStorageManager(
     return assetList
   }
 
-  fun deleteSamplePhotos() {
+  fun deleteSamplePhotos(closeAndDeleteDatabase: Boolean = true) {
     val baseModelDir = getBaseModelDirectory()
     val baseSamplesDir = File(baseModelDir, SAMPLES_DIR)
 
-    // 1. Close active services and cancel any pending indexing FIRST to release SQLite locks.
-    if (model != null) {
-      try {
-        GemmaEmbeddingModelStore.closeServices(model.getPath(context))
-      } catch (e: Exception) {
-        Log.w(TAG, "Error closing services for ${model.name}: ${e.message}")
-      }
-    } else if (modelPath != null) {
-      try {
-        GemmaEmbeddingModelStore.closeServices(modelPath)
-      } catch (e: Exception) {
-        Log.w(TAG, "Error closing services for $modelPath: ${e.message}")
+    // 1. Close active sample-DB services (leaving user-photo services untouched) and cancel any
+    // pending sample indexing FIRST to release SQLite locks.
+    if (closeAndDeleteDatabase) {
+      val targetModelPath = model?.getPath(context) ?: modelPath
+      if (targetModelPath != null) {
+        try {
+          GemmaEmbeddingModelStore.closeServices(targetModelPath, DATABASE_NAME)
+        } catch (e: Exception) {
+          Log.w(TAG, "Error closing services for ${model?.name ?: targetModelPath}: ${e.message}")
+        }
       }
     }
     try {
@@ -516,16 +550,27 @@ class SampleAlbumStorageManager(
 
     // 2. Delete any SQLite sample database files and WAL/SHM/journal files.
     val dbNames = DB_EXTENSIONS.map { "$DATABASE_NAME$it" }
-    for (dbName in dbNames) {
-      val dbInModelDir = File(baseModelDir, dbName)
-      if (dbInModelDir.exists()) dbInModelDir.delete()
-      val dbInSamplesDir = File(baseSamplesDir, dbName)
-      if (dbInSamplesDir.exists()) dbInSamplesDir.delete()
-      val appDb = context.getDatabasePath(dbName)
-      if (appDb.exists()) appDb.delete()
+    if (closeAndDeleteDatabase) {
+      for (dbName in dbNames) {
+        val dbInModelDir = File(baseModelDir, dbName)
+        if (dbInModelDir.exists()) dbInModelDir.delete()
+        val dbInSamplesDir = File(baseSamplesDir, dbName)
+        if (dbInSamplesDir.exists()) dbInSamplesDir.delete()
+        val appDb = context.getDatabasePath(dbName)
+        if (appDb.exists()) appDb.delete()
+      }
     }
 
-    // 3. Delete extracted sample files.
+    // 3. Delete extracted sample files (shared dir + legacy per-model dirs).
+    val sharedBaseDir = getSharedSamplesBaseDir()
+    if (sharedBaseDir.exists()) {
+      try {
+        sharedBaseDir.deleteRecursively()
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to delete shared samples directory: ${e.message}", e)
+      }
+    }
+
     val samplesDir = getSamplesDirectory()
     if (samplesDir != null && samplesDir.exists()) {
       try {
@@ -576,10 +621,12 @@ class SampleAlbumStorageManager(
         ) {
           dir.listFiles()?.forEach { versionDir ->
             if (versionDir.isDirectory) {
-              try {
-                GemmaEmbeddingModelStore.closeServices(versionDir.absolutePath)
-              } catch (e: Exception) {
-                Log.w(TAG, "Error closing services for ${versionDir.absolutePath}: ${e.message}")
+              if (closeAndDeleteDatabase) {
+                try {
+                  GemmaEmbeddingModelStore.closeServices(versionDir.absolutePath, DATABASE_NAME)
+                } catch (e: Exception) {
+                  Log.w(TAG, "Error closing services for ${versionDir.absolutePath}: ${e.message}")
+                }
               }
               val variantSamplesDir = File(versionDir, SAMPLES_DIR)
               if (variantSamplesDir.exists()) {
@@ -589,9 +636,11 @@ class SampleAlbumStorageManager(
                   Log.e(TAG, "Failed to delete variant samples directory: ${e.message}", e)
                 }
               }
-              for (dbName in dbNames) {
-                val dbInVariantDir = File(versionDir, dbName)
-                if (dbInVariantDir.exists()) dbInVariantDir.delete()
+              if (closeAndDeleteDatabase) {
+                for (dbName in dbNames) {
+                  val dbInVariantDir = File(versionDir, dbName)
+                  if (dbInVariantDir.exists()) dbInVariantDir.delete()
+                }
               }
             }
           }

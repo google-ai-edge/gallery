@@ -35,6 +35,7 @@ import com.google.mediapipe.tasks.retrieval.components.VectorStore
 import com.google.mediapipe.tasks.retrieval.model.RetrievalRecord
 import com.google.mediapipe.tasks.retrieval.semanticretriever.SemanticRetriever
 import com.google.mediapipe.tasks.retrieval.semanticretriever.SemanticRetrieverComponents
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -151,6 +152,7 @@ private class InMemoryVectorStore : VectorStore {
 private class DelegatingEmbeddingProvider(private val embedder: OnDeviceEmbedder?) :
   EmbeddingProvider {
   private val pendingMultimodalParts = ThreadLocal<List<EmbedPart>?>()
+  private val pendingTaskType = ThreadLocal<EmbeddingTaskType?>()
 
   fun <T> withMultimodalParts(parts: List<EmbedPart>, block: () -> T): T {
     pendingMultimodalParts.set(parts)
@@ -161,9 +163,19 @@ private class DelegatingEmbeddingProvider(private val embedder: OnDeviceEmbedder
     }
   }
 
+  fun <T> withTaskType(taskType: EmbeddingTaskType, block: () -> T): T {
+    pendingTaskType.set(taskType)
+    return try {
+      block()
+    } finally {
+      pendingTaskType.remove()
+    }
+  }
+
   override fun embedContent(content: List<Any>): FloatArray? {
     val activeEmbedder = checkNotNull(embedder) { "On-device embedder is not configured." }
     check(activeEmbedder.isAvailable()) { "On-device embedder is not available on device." }
+    val taskType = pendingTaskType.get() ?: EmbeddingTaskType.RETRIEVAL_DOCUMENT
     pendingMultimodalParts.get()?.let { parts ->
       return activeEmbedder.generateMultimodalEmbedding(parts)
     }
@@ -179,14 +191,15 @@ private class DelegatingEmbeddingProvider(private val embedder: OnDeviceEmbedder
     if (embedParts.isEmpty()) return null
     if (embedParts.size == 1) {
       when (val single = embedParts.first()) {
-        is EmbedPart.Text -> return activeEmbedder.generateTextEmbedding(single.text)
-        is EmbedPart.Image -> return activeEmbedder.generateImageEmbedding(single.imageData)
+        is EmbedPart.Text -> return activeEmbedder.generateTextEmbedding(single.text, taskType)
+        is EmbedPart.Image ->
+          return activeEmbedder.generateImageEmbedding(single.imageData, taskType)
         is EmbedPart.Audio -> {}
       }
     }
     if (embedParts.all { it is EmbedPart.Image }) {
       val images = embedParts.map { (it as EmbedPart.Image).imageData }
-      return activeEmbedder.generateImagesEmbedding(images)
+      return activeEmbedder.generateImagesEmbedding(images, taskType)
     }
     return activeEmbedder.generateMultimodalEmbedding(embedParts)
   }
@@ -220,6 +233,9 @@ open class SemanticRetrievalService(
   companion object {
     const val DEFAULT_DATABASE_NAME = "semantic_retrieval.db"
     private val inMemoryVectorStores = ConcurrentHashMap<String, InMemoryVectorStore>()
+
+    /** Returns the sidecar path storing the last-indexed embedder model signature for [dbPath]. */
+    fun signatureFilePath(dbPath: String): String = "$dbPath.signature"
 
     /**
      * Column names used in MediaPipe's `SqliteVectorStore` (`rag_vector_store` table).
@@ -300,16 +316,15 @@ open class SemanticRetrievalService(
 
   private val onDeviceEmbedder: OnDeviceEmbedder? = customEmbedder
 
-  private val vectorStore: VectorStore by lazy {
+  private val vectorStoreLazy = lazy {
     customVectorStore
       ?: run {
         context?.let {
           try {
-            SqliteVectorStore(
-              it,
-              databaseName,
-              GemmaEmbeddingModelStore.DEFAULT_EMBEDDING_DIMENSION,
-            )
+            val dimension =
+              onDeviceEmbedder?.embeddingDimension?.takeIf { dim -> dim > 0 }
+                ?: GemmaEmbeddingModelStore.DEFAULT_EMBEDDING_DIMENSION
+            SqliteVectorStore(it, databaseName, dimension)
           } catch (t: Throwable) {
             Log.w(
               TAG,
@@ -321,11 +336,14 @@ open class SemanticRetrievalService(
       }
   }
 
+  private val vectorStore: VectorStore
+    get() = vectorStoreLazy.value
+
   private val embeddingProvider: DelegatingEmbeddingProvider by lazy {
     DelegatingEmbeddingProvider(onDeviceEmbedder)
   }
 
-  private val semanticRetriever: SemanticRetriever? by lazy {
+  private val semanticRetrieverLazy = lazy {
     customSemanticRetriever
       ?: context?.let { ctx ->
         try {
@@ -339,6 +357,9 @@ open class SemanticRetrievalService(
       }
   }
 
+  private val semanticRetriever: SemanticRetriever?
+    get() = semanticRetrieverLazy.value
+
   private val _indexedIds = MutableStateFlow<Set<String>>(emptySet())
   val indexedIds: StateFlow<Set<String>> = _indexedIds.asStateFlow()
 
@@ -346,6 +367,9 @@ open class SemanticRetrievalService(
   private val loadMutex = Mutex()
   @Volatile private var indexLoaded = false
   @Volatile private var isClosed = false
+  @Volatile private var signaturePersisted = false
+  private val signatureReconcileLock = Any()
+  private var lateStaleRecordsCleared = false
 
   /**
    * Initializes the on-device embedder.
@@ -383,7 +407,9 @@ open class SemanticRetrievalService(
    * indexing worker). Use [ensureIndexLoaded] instead when you only need the IDs to be present.
    */
   suspend fun loadFromDatabase() {
-    withContext(ioDispatcher) { loadIndexedIdsBlocking(replaceExisting = true) }
+    loadMutex.withLock {
+      withContext(ioDispatcher) { loadIndexedIdsBlocking(replaceExisting = true) }
+    }
   }
 
   /**
@@ -404,10 +430,9 @@ open class SemanticRetrievalService(
   /** Body of [loadFromDatabase]. Performs blocking disk I/O; call only from [ioDispatcher]. */
   private fun loadIndexedIdsBlocking(replaceExisting: Boolean = false) {
     if (isClosed) return
-    // Marked up front so a failed or empty load does not make every later call retry the query.
-    indexLoaded = true
-
     try {
+      reconcileModelSignatureBlocking()
+
       val ids = vectorStore.getAllRecordIds().toSet()
       if (replaceExisting) {
         _indexedIds.value = ids
@@ -417,6 +442,96 @@ open class SemanticRetrievalService(
       Log.d(TAG, "Loaded ${ids.size} vector records from database: $databaseName")
     } catch (e: Exception) {
       Log.d(TAG, "Table or database not initialized yet in $databaseName: ${e.message}")
+    } finally {
+      // Marked after reconciliation so concurrent callers stay serialized behind loadMutex while
+      // stale databases are being cleared, and failed/empty loads still don't retry every query.
+      indexLoaded = true
+    }
+  }
+
+  /**
+   * Invalidates the vector database when an AICore/ML Kit model updates in the background and
+   * reports a different [OnDeviceEmbedder.modelSignature]. Runs before [vectorStore] is lazily
+   * opened so SQLite recreates the table cleanly even if the embedding dimension changed.
+   */
+  private fun reconcileModelSignatureBlocking() {
+    val currentSignature = onDeviceEmbedder?.modelSignature?.takeIf { it.isNotBlank() } ?: return
+    val dbFile = File(databaseName)
+    if (!dbFile.isAbsolute) {
+      return
+    }
+    val signatureFile = File(signatureFilePath(databaseName))
+    try {
+      val storedSignature =
+        signatureFile.takeIf { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
+      val hasUntaggedDb = storedSignature == null && dbFile.exists()
+      if ((storedSignature != null && storedSignature != currentSignature) || hasUntaggedDb) {
+        Log.i(
+          TAG,
+          "Model signature changed for $databaseName; clearing stale vector index for re-indexing",
+        )
+        if (customVectorStore != null || vectorStoreLazy.isInitialized()) {
+          val activeStore = customVectorStore ?: vectorStore
+          val staleIds = activeStore.getAllRecordIds()
+          if (staleIds.isNotEmpty()) {
+            activeStore.delete(staleIds)
+          }
+        } else {
+          context?.deleteDatabase(databaseName)
+          dbFile.delete()
+          File("$databaseName-wal").delete()
+          File("$databaseName-shm").delete()
+          File("$databaseName-journal").delete()
+          inMemoryVectorStores.remove(databaseName)?.close()
+          if (dbFile.exists()) {
+            Log.w(
+              TAG,
+              "Failed to delete stale vector database $databaseName; skipping signature update",
+            )
+            return
+          }
+        }
+        _indexedIds.value = emptySet()
+      }
+      if (storedSignature != currentSignature) {
+        signatureFile.parentFile?.mkdirs()
+        signatureFile.writeText(currentSignature)
+      }
+      signaturePersisted = true
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to reconcile model signature for $databaseName", e)
+    }
+  }
+
+  private fun reconcileOrPersistModelSignatureBlocking(newlyAddedId: String) {
+    if (signaturePersisted) return
+    val currentSignature = onDeviceEmbedder?.modelSignature?.takeIf { it.isNotBlank() } ?: return
+    if (!File(databaseName).isAbsolute) {
+      return
+    }
+    val signatureFile = File(signatureFilePath(databaseName))
+    try {
+      val storedSignature =
+        signatureFile.takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
+      if (storedSignature != currentSignature) {
+        if (!lateStaleRecordsCleared) {
+          val staleIds = vectorStore.getAllRecordIds().filter { it != newlyAddedId }
+          if (staleIds.isNotEmpty()) {
+            Log.i(
+              TAG,
+              "Late model signature mismatch for $databaseName; clearing ${staleIds.size} stale vector records",
+            )
+            vectorStore.delete(staleIds)
+            _indexedIds.update { it - staleIds.toSet() }
+          }
+          lateStaleRecordsCleared = true
+        }
+        signatureFile.parentFile?.mkdirs()
+        signatureFile.writeText(currentSignature)
+      }
+      signaturePersisted = true
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to reconcile late model signature for $databaseName", e)
     }
   }
 
@@ -491,6 +606,24 @@ open class SemanticRetrievalService(
   }
 
   private fun upsertTaskParts(
+    id: String,
+    taskParts: List<Part>,
+    metadata: Map<String, String>,
+    fallbackEmbedding: () -> FloatArray,
+  ) {
+    if (!signaturePersisted && onDeviceEmbedder != null) {
+      synchronized(signatureReconcileLock) {
+        if (!signaturePersisted) {
+          upsertTaskPartsUnlocked(id, taskParts, metadata, fallbackEmbedding)
+          reconcileOrPersistModelSignatureBlocking(newlyAddedId = id)
+          return
+        }
+      }
+    }
+    upsertTaskPartsUnlocked(id, taskParts, metadata, fallbackEmbedding)
+  }
+
+  private fun upsertTaskPartsUnlocked(
     id: String,
     taskParts: List<Part>,
     metadata: Map<String, String>,
@@ -630,10 +763,12 @@ open class SemanticRetrievalService(
       if (retriever != null) {
         try {
           val records =
-            if (encodedFilter.isEmpty()) {
-              retriever.retrieve(queryText, limit)
-            } else {
-              retriever.retrieve(queryText, limit, encodedFilter)
+            embeddingProvider.withTaskType(EmbeddingTaskType.RETRIEVAL_QUERY) {
+              if (encodedFilter.isEmpty()) {
+                retriever.retrieve(queryText, limit)
+              } else {
+                retriever.retrieve(queryText, limit, encodedFilter)
+              }
             }
           // A retrieve that completes without throwing is authoritative, including when it matches
           // nothing. Falling through to the fallback below would re-run the on-device text
@@ -663,7 +798,7 @@ open class SemanticRetrievalService(
           )
         }
       }
-      val queryVec = generateEmbeddingForText(queryText)
+      val queryVec = generateEmbeddingForText(queryText, EmbeddingTaskType.RETRIEVAL_QUERY)
       val records =
         if (encodedFilter.isEmpty()) {
           vectorStore.search(queryVec, limit)
@@ -692,7 +827,7 @@ open class SemanticRetrievalService(
   ): List<SemanticRetrievalResult> {
     ensureIndexLoaded()
     return withContext(ioDispatcher) {
-      val queryVec = generateEmbeddingForImage(imageData)
+      val queryVec = generateEmbeddingForImage(imageData, EmbeddingTaskType.RETRIEVAL_QUERY)
       val records = vectorStore.search(queryVec, limit)
       val results =
         records
@@ -716,14 +851,20 @@ open class SemanticRetrievalService(
     }
   }
 
-  private fun generateEmbeddingForImage(imageData: ByteArray): FloatArray {
-    return generateEmbeddingForImages(listOf(imageData))
+  private fun generateEmbeddingForImage(
+    imageData: ByteArray,
+    taskType: EmbeddingTaskType = EmbeddingTaskType.RETRIEVAL_DOCUMENT,
+  ): FloatArray {
+    return generateEmbeddingForImages(listOf(imageData), taskType)
   }
 
-  private fun generateEmbeddingForImages(imageDataList: List<ByteArray>): FloatArray {
+  private fun generateEmbeddingForImages(
+    imageDataList: List<ByteArray>,
+    taskType: EmbeddingTaskType = EmbeddingTaskType.RETRIEVAL_DOCUMENT,
+  ): FloatArray {
     val embedder = checkNotNull(onDeviceEmbedder) { "On-device embedder is not configured." }
     check(embedder.isAvailable()) { "On-device embedder is not available on device." }
-    return checkNotNull(embedder.generateImagesEmbedding(imageDataList)) {
+    return checkNotNull(embedder.generateImagesEmbedding(imageDataList, taskType)) {
       "On-device embedder failed to generate image embedding"
     }
   }
@@ -736,10 +877,13 @@ open class SemanticRetrievalService(
     }
   }
 
-  private fun generateEmbeddingForText(text: String): FloatArray {
+  private fun generateEmbeddingForText(
+    text: String,
+    taskType: EmbeddingTaskType = EmbeddingTaskType.RETRIEVAL_QUERY,
+  ): FloatArray {
     val embedder = checkNotNull(onDeviceEmbedder) { "On-device embedder is not configured." }
     check(embedder.isAvailable()) { "On-device embedder is not available on device." }
-    return checkNotNull(embedder.generateTextEmbedding(text)) {
+    return checkNotNull(embedder.generateTextEmbedding(text, taskType)) {
       "On-device embedder failed to generate text embedding"
     }
   }
@@ -762,15 +906,19 @@ open class SemanticRetrievalService(
   override fun close() {
     if (isClosed) return
     isClosed = true
-    try {
-      semanticRetriever?.close()
-    } catch (e: Exception) {
-      Log.w(TAG, "Error closing SemanticRetriever", e)
+    if (customSemanticRetriever != null || semanticRetrieverLazy.isInitialized()) {
+      try {
+        semanticRetriever?.close()
+      } catch (e: Exception) {
+        Log.w(TAG, "Error closing SemanticRetriever", e)
+      }
     }
-    try {
-      vectorStore.close()
-    } catch (e: Exception) {
-      Log.w(TAG, "Error closing VectorStore", e)
+    if (customVectorStore != null || vectorStoreLazy.isInitialized()) {
+      try {
+        vectorStore.close()
+      } catch (e: Exception) {
+        Log.w(TAG, "Error closing VectorStore", e)
+      }
     }
   }
 }
