@@ -19,6 +19,7 @@ package com.google.ai.edge.gallery.data
 import android.content.Context
 import com.google.ai.edge.gallery.R
 import com.google.gson.annotations.SerializedName
+import java.io.File
 
 /**
  * Represents metadata about an additional or supplementary data file that must be downloaded
@@ -73,6 +74,30 @@ data class ModelDataFile(
       return false
     }
     return targetTaskTypes.contains(taskId)
+  }
+
+  /**
+   * Whether this extra data file is stored in a canonical shared directory under `modelsDir` rather
+   * than duplicated inside each model's version directory.
+   */
+  val isSharedAcrossModels: Boolean
+    get() = SHARED_SMART_ALBUM_TASK_ID in targetTaskTypes
+
+  /**
+   * Relative directory under `modelsDir` where this shared extra data file is stored, or `null`
+   * when the file belongs to the owning model's version directory.
+   */
+  fun sharedRelativeDir(): String? =
+    if (isSharedAcrossModels) {
+      SHARED_SMART_ALBUM_RELATIVE_DIR
+    } else {
+      null
+    }
+
+  companion object {
+    private const val SHARED_SMART_ALBUM_TASK_ID = "smart_album"
+    val SHARED_SMART_ALBUM_RELATIVE_DIR: String =
+      "$SHARED_EXTRA_DATA_DIR${File.separator}$SHARED_SMART_ALBUM_TASK_ID"
   }
 }
 

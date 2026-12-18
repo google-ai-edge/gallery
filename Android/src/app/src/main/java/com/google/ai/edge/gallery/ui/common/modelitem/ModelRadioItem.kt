@@ -125,7 +125,7 @@ fun ModelRadioItem(
   val showUnavailabilityPanel =
     downloadStatus?.status == ModelDownloadStatusType.UNAVAILABLE && unavailability != null
   val showAICoreAccessPanel =
-    model.autoDownloadsOnStartup && downloadStatus?.status == ModelDownloadStatusType.FAILED
+    model.isAiCore && downloadStatus?.status == ModelDownloadStatusType.FAILED
   val canShowDownloadPanel =
     !isMemoryLow &&
       selectable &&
@@ -339,7 +339,9 @@ fun ModelRadioItem(
         expanded &&
           task != null &&
           modelManagerViewModel != null &&
-          model.downloadInfo.hasOptionalComponents(task.id)
+          model.downloadInfo.hasOptionalComponents(task.id) &&
+          (model.downloadsViaRepository ||
+            downloadStatus?.status == ModelDownloadStatusType.SUCCEEDED)
       ) {
         OptionalComponentsPanel(
           model = model,

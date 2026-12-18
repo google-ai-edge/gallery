@@ -54,6 +54,7 @@ const val KEY_MODEL_DOWNLOAD_AUTH_ERROR = "KEY_MODEL_DOWNLOAD_AUTH_ERROR"
 const val KEY_MODEL_DOWNLOAD_ACCESS_TOKEN = "KEY_MODEL_DOWNLOAD_ACCESS_TOKEN"
 const val KEY_MODEL_EXTRA_DATA_URLS = "KEY_MODEL_EXTRA_DATA_URLS"
 const val KEY_MODEL_EXTRA_DATA_DOWNLOAD_FILE_NAMES = "KEY_MODEL_EXTRA_DATA_DOWNLOAD_FILE_NAMES"
+const val KEY_MODEL_EXTRA_DATA_OUTPUT_DIR = "KEY_MODEL_EXTRA_DATA_OUTPUT_DIR"
 const val KEY_MODEL_IS_ZIP = "KEY_MODEL_IS_ZIP"
 const val KEY_MODEL_UNZIPPED_DIR = "KEY_MODEL_UNZIPPED_DIR"
 const val KEY_MODEL_START_UNZIPPING = "KEY_MODEL_START_UNZIPPING"
@@ -99,6 +100,9 @@ const val TMP_FILE_EXT = "gallerytmp"
 
 // The extension of marker files indicating an extra data zip was already unpacked.
 const val UNPACKED_FILE_EXT = "unpacked"
+
+// Directory under modelsDir for extra data files shared across independent model cards.
+const val SHARED_EXTRA_DATA_DIR = "__shared_extra_data"
 
 // Current device's SOC in lowercase.
 val SOC: String =

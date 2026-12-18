@@ -62,10 +62,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.ai.edge.gallery.R
+import com.google.ai.edge.gallery.common.getModelStorageDir
 import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.data.ModelDownloadStatus
 import com.google.ai.edge.gallery.data.ModelDownloadStatusType
 import com.google.ai.edge.gallery.data.Task
+import com.google.ai.edge.gallery.data.UNPACKED_FILE_EXT
 import com.google.ai.edge.gallery.ui.common.formatZeroBytes
 import com.google.ai.edge.gallery.ui.common.humanReadableSize
 import com.google.ai.edge.gallery.ui.modelmanager.ModelManagerViewModel
@@ -88,21 +90,22 @@ internal fun areOptionalComponentsPresent(
   modelVariants: List<Model> = listOf(),
 ): Boolean {
   val modelsToCheck = listOf(model) + modelVariants
+  val modelsDir = getModelStorageDir(context)
   return modelsToCheck.any { m ->
     val extraFiles = m.downloadInfo.extraDataFiles(taskId)
     if (extraFiles.isEmpty()) return@any false
     val modelDir = getModelDirectory(context, m)
-    if (!modelDir.exists()) return@any false
 
     extraFiles.any { extraFile ->
-      val directFile = File(modelDir, extraFile.downloadFileName)
-      if (directFile.exists()) return@any true
-      val nameFile = File(modelDir, extraFile.name)
-      if (nameFile.exists()) return@any true
-      val folderName = extraFile.downloadFileName.substringBeforeLast(".")
-      val dirFile = File(modelDir, folderName)
-      if (dirFile.exists()) return@any true
-      false
+      val candidateDirs =
+        listOfNotNull(extraFile.sharedRelativeDir()?.let { File(modelsDir, it) }, modelDir)
+      candidateDirs.any { dir ->
+        if (!dir.exists()) return@any false
+        File(dir, extraFile.downloadFileName).exists() ||
+          File(dir, "${extraFile.downloadFileName}.$UNPACKED_FILE_EXT").exists() ||
+          File(dir, extraFile.name).exists() ||
+          File(dir, extraFile.downloadFileName.substringBeforeLast(".")).exists()
+      }
     }
   }
 }
@@ -117,6 +120,8 @@ private data class OptionalComponentsPanelState(
   val allExtraDataStatuses: List<ModelDownloadStatus>,
   /** The optional components download to show: an ongoing one first, then the model's own. */
   val extraDataStatus: ModelDownloadStatus?,
+  /** Whether another sharing model's main download is currently fetching the shared extra data. */
+  val isSharedExtraDataDownloadingViaMainModel: Boolean = false,
 )
 
 /**
@@ -150,10 +155,31 @@ fun OptionalComponentsPanel(
   // Only read this panel's slice of the UI state, so the progress updates of a download, which
   // replace the UI state several times a second, don't recompose the panel of every model.
   val panelState by
-    remember(model, allModels, downloadStatus, modelManagerViewModel) {
+    remember(model, allModels, task, downloadStatus, modelManagerViewModel) {
       derivedStateOf {
         val state = uiState
         val allExtraDataStatuses = allModels.mapNotNull { state.extraDataDownloadStatus[it.name] }
+        val sharedKeys =
+          allModels
+            .flatMap { it.downloadInfo.extraDataFiles(task?.id) }
+            .filter {
+              it.isSharedAcrossModels && it.url.isNotEmpty() && it.downloadFileName.isNotEmpty()
+            }
+            .map { it.url to it.downloadFileName }
+            .toSet()
+        val isSharedExtraDataDownloadingViaMainModel =
+          state.activeMainDownloadsWithExtraData.isNotEmpty() &&
+            (allModels.any { it.name in state.activeMainDownloadsWithExtraData } ||
+              (sharedKeys.isNotEmpty() &&
+                state.tasks
+                  .asSequence()
+                  .flatMap { it.models.asSequence() }
+                  .any { candidate ->
+                    candidate.name in state.activeMainDownloadsWithExtraData &&
+                      candidate.downloadInfo.extraDataFiles(task?.id).any {
+                        it.isSharedAcrossModels && (it.url to it.downloadFileName) in sharedKeys
+                      }
+                  }))
         OptionalComponentsPanelState(
           allDownloadStatuses =
             allModels.mapNotNull { m ->
@@ -172,6 +198,7 @@ fun OptionalComponentsPanel(
               it.status == ModelDownloadStatusType.IN_PROGRESS ||
                 it.status == ModelDownloadStatusType.UNZIPPING
             } ?: state.extraDataDownloadStatus[model.name] ?: allExtraDataStatuses.firstOrNull(),
+          isSharedExtraDataDownloadingViaMainModel = isSharedExtraDataDownloadingViaMainModel,
         )
       }
     }
@@ -390,8 +417,10 @@ fun OptionalComponentsPanel(
                 }
               }
             } else if (hasOptionalComponents) {
+              val isActionDisabled =
+                isDownloadStarted || panelState.isSharedExtraDataDownloadingViaMainModel
               TextButton(
-                enabled = !isDownloadStarted,
+                enabled = !isActionDisabled,
                 onClick = {
                   modelManagerViewModel.deleteExtraDataFiles(model, task, modelVariants) {
                     hasOptionalComponents = false
@@ -401,7 +430,7 @@ fun OptionalComponentsPanel(
                 Text(
                   text = stringResource(R.string.remove),
                   color =
-                    if (isDownloadStarted) {
+                    if (isActionDisabled) {
                       MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                     } else {
                       MaterialTheme.colorScheme.primary
@@ -410,8 +439,10 @@ fun OptionalComponentsPanel(
                 )
               }
             } else {
+              val isActionDisabled =
+                isDownloadStarted || panelState.isSharedExtraDataDownloadingViaMainModel
               TextButton(
-                enabled = !isDownloadStarted,
+                enabled = !isActionDisabled,
                 onClick = {
                   modelManagerViewModel.downloadExtraDataFilesAfterMobileDataCheck(
                     task,
@@ -423,7 +454,7 @@ fun OptionalComponentsPanel(
                 Text(
                   text = stringResource(R.string.download),
                   color =
-                    if (isDownloadStarted) {
+                    if (isActionDisabled) {
                       MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                     } else {
                       MaterialTheme.colorScheme.primary

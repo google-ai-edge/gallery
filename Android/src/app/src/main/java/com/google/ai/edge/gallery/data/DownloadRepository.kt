@@ -93,13 +93,17 @@ interface DownloadRepository {
    * the model and callback are replaced, and the latest status is replayed to the new callback. If
    * the download has ended since it was queried, its final status is replayed. The download's
    * outcome is logged once either way.
+   *
+   * @return `true` if attached to an active/observed download or a stored final status was
+   *   replayed, or `false` if [pendingDownload] was superseded or ended without a stored status and
+   *   ignored.
    */
   fun observePendingDownload(
     pendingDownload: PendingDownload,
     task: Task?,
     model: Model,
     onStatusUpdated: (model: Model, status: ModelDownloadStatus) -> Unit,
-  )
+  ): Boolean
 
   /**
    * Cancels [pendingDownload] because its model is no longer in the allowlist.
@@ -252,6 +256,12 @@ class DefaultDownloadRepository(
           KEY_MODEL_EXTRA_DATA_DOWNLOAD_FILE_NAMES,
           extraFiles.joinToString(",") { it.downloadFileName },
         )
+      if (extraFiles.any { it.sharedRelativeDir() != null }) {
+        inputDataBuilder.putString(
+          KEY_MODEL_EXTRA_DATA_OUTPUT_DIR,
+          extraFiles.joinToString(",") { it.sharedRelativeDir().orEmpty() },
+        )
+      }
     }
     if (model.downloadInfo.accessToken != null) {
       inputDataBuilder.putString(KEY_MODEL_DOWNLOAD_ACCESS_TOKEN, model.downloadInfo.accessToken)
@@ -266,6 +276,11 @@ class DefaultDownloadRepository(
         .addTag(modelNameTag(workName(model.name, isExtraDataOnly = false)))
         .addTag("$TASK_ID_TAG:${task?.id ?: ""}")
         .addTag("$VERSION_TAG:${model.downloadInfo.version}")
+        .apply {
+          if (extraFiles.isNotEmpty()) {
+            addTag(INCLUDES_EXTRA_DATA_TAG)
+          }
+        }
         .build()
 
     // Start!
@@ -304,6 +319,12 @@ class DefaultDownloadRepository(
           extraFiles.joinToString(",") { it.downloadFileName },
         )
         .apply {
+          if (extraFiles.any { it.sharedRelativeDir() != null }) {
+            putString(
+              KEY_MODEL_EXTRA_DATA_OUTPUT_DIR,
+              extraFiles.joinToString(",") { it.sharedRelativeDir().orEmpty() },
+            )
+          }
           if (model.downloadInfo.accessToken != null) {
             putString(KEY_MODEL_DOWNLOAD_ACCESS_TOKEN, model.downloadInfo.accessToken)
           }
@@ -564,13 +585,8 @@ class DefaultDownloadRepository(
     task: Task?,
     model: Model,
     onStatusUpdated: (model: Model, status: ModelDownloadStatus) -> Unit,
-  ) {
+  ): Boolean {
     val workerId = pendingDownload.workerId
-    if (workerId in endedWorkerIds) {
-      Log.d(TAG, "Worker $workerId has already ended. Replaying its final status.")
-      endedDownloadStatuses[workerId]?.let { onStatusUpdated(model, it) }
-      return
-    }
     val download =
       ObservedDownload(
         model = model,
@@ -580,12 +596,23 @@ class DefaultDownloadRepository(
     if (
       observedDownloads.any { (id, other) -> id != workerId && other.workName == download.workName }
     ) {
-      // A download this process started after the query replaced this one, which nothing observed,
-      // so log how it ended here. The new download reports the model's status.
+      // A download this process started after the query replaced this one, so do not replay any
+      // stale final status or observe it. Only log cancellation if this worker was not already
+      // recorded as ended.
       Log.d(TAG, "Worker $workerId was replaced by a newer download.")
-      endedWorkerIds.add(workerId)
-      logCancelled(workerId, download)
-      return
+      if (endedWorkerIds.add(workerId)) {
+        logCancelled(workerId, download)
+      }
+      return false
+    }
+    if (workerId in endedWorkerIds) {
+      Log.d(TAG, "Worker $workerId has already ended. Replaying its final status.")
+      val finalStatus = endedDownloadStatuses[workerId]
+      if (finalStatus != null) {
+        onStatusUpdated(model, finalStatus)
+        return true
+      }
+      return false
     }
     val observed = observedDownloads.putIfAbsent(workerId, download)
     if (observed != null) {
@@ -593,9 +620,10 @@ class DefaultDownloadRepository(
       observed.model = model
       observed.onStatusUpdated = onStatusUpdated
       observed.lastStatus?.let { onStatusUpdated(model, it) }
-      return
+      return true
     }
     observeWorkerProgress(workerId = workerId, download = download, task = task)
+    return true
   }
 
   override fun cancelPendingDownload(pendingDownload: PendingDownload) {
