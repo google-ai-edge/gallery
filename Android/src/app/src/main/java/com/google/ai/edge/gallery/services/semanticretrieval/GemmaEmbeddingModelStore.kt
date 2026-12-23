@@ -123,19 +123,43 @@ object GemmaEmbeddingModelStore {
   }
 
   /**
-   * Closes and clears all active [SemanticRetrievalService] instances for the given [modelPath].
+   * Closes and clears active [SemanticRetrievalService] instances for the given [modelPath]. When
+   * [databaseName] is non-null, only services whose database file matches [databaseName] are closed
+   * and removed.
    */
-  fun closeServices(modelPath: String) {
+  fun closeServices(modelPath: String, databaseName: String? = null) {
     val prefix = "$modelPath/"
     val colonPrefix = "$modelPath:"
     serviceCache.keys
       .filter { it == modelPath || it.startsWith(prefix) || it.startsWith(colonPrefix) }
       .forEach { key ->
-        serviceCache.remove(key)?.forEach { service ->
-          try {
-            service.close()
-          } catch (e: Exception) {
-            Log.w(TAG, "Error closing SemanticRetrievalService: ${e.message}")
+        if (databaseName == null) {
+          serviceCache.remove(key)?.forEach { service ->
+            try {
+              service.close()
+            } catch (e: Exception) {
+              Log.w(TAG, "Error closing SemanticRetrievalService: ${e.message}")
+            }
+          }
+        } else {
+          val services = serviceCache[key] ?: return@forEach
+          val toClose = services.filter { service ->
+            val fileName = File(service.databaseName).name
+            service.databaseName == databaseName ||
+              fileName == databaseName ||
+              fileName.endsWith("_$databaseName")
+          }
+          for (service in toClose) {
+            if (services.remove(service)) {
+              try {
+                service.close()
+              } catch (e: Exception) {
+                Log.w(TAG, "Error closing SemanticRetrievalService: ${e.message}")
+              }
+            }
+          }
+          if (services.isEmpty()) {
+            serviceCache.remove(key, services)
           }
         }
       }

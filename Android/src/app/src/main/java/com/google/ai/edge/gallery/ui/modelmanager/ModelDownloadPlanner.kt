@@ -117,6 +117,7 @@ internal class ModelDownloadPlanner(
   private val uiStateProvider: () -> ModelManagerUiState,
   private val availableStorageBytesProvider: () -> Long? =
     storageManager::defaultAvailableStorageBytes,
+  private val activeMainDownloadsWithExtraDataProvider: () -> Set<String> = { emptySet() },
 ) {
   /**
    * Returns all models belonging to [model]'s hierarchy family across [model], [modelVariants], and
@@ -137,24 +138,96 @@ internal class ModelDownloadPlanner(
     return family.ifEmpty { listOf(model) }
   }
 
-  /** Whether an extra data download is currently running or unzipping for [model]'s family. */
-  fun isExtraDataDownloading(model: Model, modelVariants: List<Model> = emptyList()): Boolean {
+  /**
+   * Returns all models that share extra data files with [model]: its hierarchy family plus any
+   * model across tasks referencing an extra data file with the same non-empty `(url,
+   * downloadFileName)`.
+   */
+  fun getExtraDataSharingModels(
+    model: Model,
+    taskId: String? = null,
+    modelVariants: List<Model> = emptyList(),
+    candidateModels: List<Model> = emptyList(),
+  ): List<Model> {
+    val family = getModelFamily(model, modelVariants)
+    val sharedKeys =
+      family
+        .flatMap { it.downloadInfo.extraDataFiles(taskId) }
+        .filter {
+          it.isSharedAcrossModels && it.url.isNotEmpty() && it.downloadFileName.isNotEmpty()
+        }
+        .map { it.url to it.downloadFileName }
+        .toSet()
+    if (sharedKeys.isEmpty()) {
+      return family
+    }
+    val taskModels = uiStateProvider().tasks.flatMap { it.models }
+    val allModels = (family + taskModels + candidateModels).distinctBy { it.name }
+    val familyNames = family.map { it.name }.toSet()
+    return allModels.filter { candidate ->
+      candidate.name in familyNames ||
+        candidate.downloadInfo.extraDataFiles(taskId).any {
+          it.isSharedAcrossModels && (it.url to it.downloadFileName) in sharedKeys
+        }
+    }
+  }
+
+  /**
+   * Whether an extra data download is currently running or unzipping for [model]'s family or any
+   * model sharing the same extra data files.
+   */
+  fun isExtraDataDownloading(
+    model: Model,
+    modelVariants: List<Model> = emptyList(),
+    excludedModelName: String? = null,
+  ): Boolean {
     val state = uiStateProvider()
-    return getModelFamily(model, modelVariants).any {
+    val activeMainDownloads = activeMainDownloadsWithExtraDataProvider()
+    return getExtraDataSharingModels(model, modelVariants = modelVariants).any {
       val extraDataStatus = state.extraDataDownloadStatus[it.name]?.status
-      extraDataStatus == ModelDownloadStatusType.IN_PROGRESS ||
+      (it.name != excludedModelName && it.name in activeMainDownloads) ||
+        extraDataStatus == ModelDownloadStatusType.IN_PROGRESS ||
         extraDataStatus == ModelDownloadStatusType.UNZIPPING
     }
   }
 
   /**
-   * Whether cancelling [model]'s download should keep its extra data files because an extra data
-   * download of its family is running or already succeeded.
+   * Whether another sharing model (or a standalone extra-data download on [model]) currently has a
+   * paused extra-data download whose `.gallerytmp` file must not be deleted by a main download.
+   */
+  fun hasPausedPeerExtraData(model: Model): Boolean {
+    val state = uiStateProvider()
+    return getExtraDataSharingModels(model).any { candidate ->
+      state.extraDataDownloadStatus[candidate.name]?.status ==
+        ModelDownloadStatusType.PARTIALLY_DOWNLOADED ||
+        (candidate.name != model.name &&
+          state.modelDownloadStatus[candidate.name]?.status ==
+            ModelDownloadStatusType.PARTIALLY_DOWNLOADED &&
+          state.isDownloadOptionalComponentsEnabled(candidate.name))
+    }
+  }
+
+  /**
+   * Whether cancelling [model]'s download should keep its extra data files because the download did
+   * not include them or an extra data download of its family or sharing models is running, paused,
+   * or already succeeded.
    */
   fun keepsExtraDataFilesOnCancel(model: Model): Boolean {
     val state = uiStateProvider()
-    val extraDataStatuses =
-      getModelFamily(model).map { state.extraDataDownloadStatus[it.name]?.status }
+    val activeMainDownloads = activeMainDownloadsWithExtraDataProvider()
+    if (
+      model.name !in activeMainDownloads && !state.isDownloadOptionalComponentsEnabled(model.name)
+    ) {
+      return true
+    }
+    val sharingModels = getExtraDataSharingModels(model)
+    if (sharingModels.any { it.name != model.name && it.name in activeMainDownloads }) {
+      return true
+    }
+    if (hasPausedPeerExtraData(model)) {
+      return true
+    }
+    val extraDataStatuses = sharingModels.map { state.extraDataDownloadStatus[it.name]?.status }
     return ModelDownloadStatusType.IN_PROGRESS in extraDataStatuses ||
       ModelDownloadStatusType.UNZIPPING in extraDataStatuses ||
       ModelDownloadStatusType.SUCCEEDED in extraDataStatuses
@@ -171,26 +244,35 @@ internal class ModelDownloadPlanner(
       uiStateProvider().isDownloadOptionalComponentsEnabled(model.name),
   ): ModelDownloadPlan {
     val state = uiStateProvider()
-    // Keep the partial files of an interrupted download of this model so that it resumes rather
-    // than starting over.
-    val family = getModelFamily(model)
     // An extra data download that is still running writes the extra data files itself, so this
     // download must neither include nor resume them.
-    val canResumeExtraDataFiles = includeExtraDataFiles && !isExtraDataDownloading(model)
+    val canResumeExtraDataFiles =
+      includeExtraDataFiles && !isExtraDataDownloading(model, excludedModelName = model.name)
+
+    val family = getModelFamily(model)
+    val extraFiles = model.downloadInfo.extraDataFiles(task?.id)
+    val isExtraDataAlreadyDownloaded =
+      model.downloadsViaRepository &&
+        extraFiles.isNotEmpty() &&
+        (family.any {
+          state.extraDataDownloadStatus[it.name]?.status == ModelDownloadStatusType.SUCCEEDED
+        } ||
+          extraFiles.all { extraFile ->
+            family.any { member -> storageManager.isExtraDataFilePresentOnDisk(member, extraFile) }
+          })
+    // System-managed runtimes do not bundle optional extra data into the main model download;
+    // their extra data is downloaded separately via extraDataDownloadPlan once the model is ready.
+    val actualIncludeExtraDataFiles =
+      model.downloadsViaRepository && canResumeExtraDataFiles && !isExtraDataAlreadyDownloaded
+    // Keep the partial files of an interrupted download of this model so that it resumes rather
+    // than starting over.
     val resumesPartialDownload =
       model.downloadsViaRepository &&
         storageManager.hasResumablePartialDownload(
           model = model,
           taskId = task?.id,
-          includeExtraDataFiles = canResumeExtraDataFiles,
+          includeExtraDataFiles = actualIncludeExtraDataFiles,
         )
-
-    val isExtraDataAlreadyDownloaded =
-      model.downloadsViaRepository &&
-        (family.any {
-          state.extraDataDownloadStatus[it.name]?.status == ModelDownloadStatusType.SUCCEEDED
-        } || family.any { storageManager.isExtraDataPresentOnDisk(it, task?.id) })
-    val actualIncludeExtraDataFiles = canResumeExtraDataFiles && !isExtraDataAlreadyDownloaded
 
     return ModelDownloadPlan(
       includeExtraDataFiles = actualIncludeExtraDataFiles,
@@ -214,11 +296,18 @@ internal class ModelDownloadPlanner(
     modelVariants: List<Model> = emptyList(),
   ): ExtraDataDownloadPlan? {
     val state = uiStateProvider()
+    val sharingModels =
+      getExtraDataSharingModels(model, taskId = task?.id, modelVariants = modelVariants)
     val family = getModelFamily(model, modelVariants)
-    val downloadedModels = family.filter {
+    val downloadedFamilyModels = family.filter {
       state.modelDownloadStatus[it.name]?.status == ModelDownloadStatusType.SUCCEEDED
     }
-    val targetModel = downloadedModels.firstOrNull() ?: model
+    val targetModel =
+      if (state.modelDownloadStatus[model.name]?.status == ModelDownloadStatusType.SUCCEEDED) {
+        model
+      } else {
+        downloadedFamilyModels.firstOrNull() ?: model
+      }
     val extraFiles = targetModel.downloadInfo.extraDataFiles(task?.id)
     if (extraFiles.isEmpty()) {
       return null
@@ -232,7 +321,7 @@ internal class ModelDownloadPlanner(
       (totalBytes - storageManager.bytesOnDisk(targetModel, fileNames)).coerceAtLeast(0L)
     }
     return ExtraDataDownloadPlan(
-      family = family,
+      family = sharingModels,
       targetModel = targetModel,
       totalBytes = totalBytes,
       remainingBytes = remainingBytes,
@@ -278,17 +367,27 @@ internal class ModelDownloadPlanner(
         .filterKeys { it !in excludedModelNames }
         .values
         .sumOf { remainingBytes(it) }
-    val familyByModelName =
+    val allKnownModels =
       (state.tasks.asSequence().flatMap { it.models.asSequence() } +
           state.supplementaryModels.asSequence())
-        .associate { model -> model.name to (model.hierarchy.parentModelName ?: model.name) }
-    // An extra data download reports its status to every model of its family, so count each
-    // model family once.
+        .associateBy { it.name }
+    // An extra data download reports its status to every model sharing those extra data files, so
+    // count each shared group (or model family) once.
     val extraDataBytes =
       state.extraDataDownloadStatus
         .filterKeys { it !in excludedExtraDataModelNames }
         .entries
-        .distinctBy { (modelName, _) -> familyByModelName[modelName] ?: modelName }
+        .distinctBy { (modelName, _) ->
+          val m = allKnownModels[modelName]
+          val sharedKey =
+            m?.downloadInfo
+              ?.extraDataFiles
+              ?.firstOrNull {
+                it.isSharedAcrossModels && it.url.isNotEmpty() && it.downloadFileName.isNotEmpty()
+              }
+              ?.let { "${it.url}|${it.downloadFileName}" }
+          sharedKey ?: (m?.hierarchy?.parentModelName ?: modelName)
+        }
         .sumOf { (_, status) -> remainingBytes(status) }
     return modelBytes + extraDataBytes
   }
@@ -480,7 +579,11 @@ internal class ModelDownloadPlanner(
     model: Model,
     modelVariants: List<Model> = emptyList(),
   ): Long? {
-    if (!networkStateProvider.isConnected() || !networkStateProvider.isOnMobileData()) {
+    if (
+      !networkStateProvider.isConnected() ||
+        !networkStateProvider.isOnMobileData() ||
+        isExtraDataDownloading(model, modelVariants)
+    ) {
       return null
     }
     val plan = extraDataDownloadPlan(task, model, modelVariants) ?: return null

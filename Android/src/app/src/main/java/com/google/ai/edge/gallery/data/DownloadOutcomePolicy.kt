@@ -23,6 +23,7 @@ import java.util.UUID
 internal const val MODEL_NAME_TAG = "modelName"
 internal const val TASK_ID_TAG = "taskId"
 internal const val VERSION_TAG = "version"
+internal const val INCLUDES_EXTRA_DATA_TAG = "includesExtraData"
 
 /** A model download that WorkManager has queued or is running. */
 data class PendingDownload(
@@ -39,6 +40,8 @@ data class PendingDownload(
   val taskId: String? = null,
   /** The version (commit hash) of the model being downloaded, or null if the work has no tag. */
   val version: String? = null,
+  /** Whether a main-model download also includes the model's extra data files. */
+  val includesExtraData: Boolean = false,
 ) {
   companion object {
     /**
@@ -55,6 +58,7 @@ data class PendingDownload(
         isExtraDataOnly = isExtraDataOnly,
         taskId = tags.tagValue(TASK_ID_TAG),
         version = tags.tagValue(VERSION_TAG),
+        includesExtraData = INCLUDES_EXTRA_DATA_TAG in tags,
       )
     }
 

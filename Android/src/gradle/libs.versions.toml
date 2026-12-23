@@ -47,7 +47,8 @@ tasksDecision = "1.2.3"
 media3 = "1.11.1"
 coil = "2.7.0"
 xrProjected = "1.0.0-alpha14"
-mlkitGenaiCommon = "1.0.0-beta5"
+mlkitGenaiCommon = "1.0.0"
+mlkitGenaiEmbedding = "1.0.0-alpha2"
 mlkitGenaiSpeechRecognition = "1.0.0-alpha2"
 mlkitGenaiTextToSpeech = "1.0.0-alpha1"
 mlkitGenaiSchema = "1.0.0-alpha2"
@@ -117,6 +118,7 @@ androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.re
 coil-compose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coil" }
 androidx-xr-projected = { group = "androidx.xr.projected", name = "projected", version.ref = "xrProjected" }
 mlkit-genai-common = { group = "com.google.mlkit", name = "genai-common", version.ref = "mlkitGenaiCommon" }
+mlkit-genai-embedding = { group = "com.google.mlkit", name = "genai-embedding", version.ref = "mlkitGenaiEmbedding" }
 mlkit-genai-speech-recognition = { group = "com.google.mlkit", name = "genai-speech-recognition", version.ref = "mlkitGenaiSpeechRecognition" }
 mlkit-genai-text-to-speech = { group = "com.google.mlkit", name = "genai-text-to-speech", version.ref = "mlkitGenaiTextToSpeech" }
 mlkit-genai-schema = { group = "com.google.mlkit", name = "genai-schema", version.ref = "mlkitGenaiSchema" }

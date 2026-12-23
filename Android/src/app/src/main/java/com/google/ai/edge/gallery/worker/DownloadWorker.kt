@@ -48,6 +48,7 @@ import com.google.ai.edge.gallery.data.KEY_MODEL_DOWNLOAD_RECEIVED_BYTES
 import com.google.ai.edge.gallery.data.KEY_MODEL_DOWNLOAD_REMAINING_MS
 import com.google.ai.edge.gallery.data.KEY_MODEL_EXTRA_DATA_DOWNLOAD_FILE_NAMES
 import com.google.ai.edge.gallery.data.KEY_MODEL_EXTRA_DATA_ONLY
+import com.google.ai.edge.gallery.data.KEY_MODEL_EXTRA_DATA_OUTPUT_DIR
 import com.google.ai.edge.gallery.data.KEY_MODEL_EXTRA_DATA_URLS
 import com.google.ai.edge.gallery.data.KEY_MODEL_IS_IMPORTED
 import com.google.ai.edge.gallery.data.KEY_MODEL_IS_ZIP
@@ -72,7 +73,12 @@ import kotlinx.coroutines.withContext
 
 private const val TAG = "AGDownloadWorker"
 
-data class UrlAndFileName(val url: String, val fileName: String)
+data class UrlAndFileName(
+  val url: String,
+  val fileName: String,
+  val isExtraData: Boolean = false,
+  val outputDirRelative: String? = null,
+)
 
 private const val FOREGROUND_NOTIFICATION_CHANNEL_ID = "model_download_channel_foreground"
 private var channelCreated = false
@@ -120,6 +126,8 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
     val extraDataFileUrls = inputData.getString(KEY_MODEL_EXTRA_DATA_URLS)?.split(",") ?: listOf()
     val extraDataFileNames =
       inputData.getString(KEY_MODEL_EXTRA_DATA_DOWNLOAD_FILE_NAMES)?.split(",") ?: listOf()
+    val extraDataOutputDirs =
+      inputData.getString(KEY_MODEL_EXTRA_DATA_OUTPUT_DIR)?.split(",") ?: listOf()
     val initialTotalBytes = inputData.getLong(KEY_MODEL_TOTAL_BYTES, 0L)
     var totalBytes = initialTotalBytes
     var discoveredMainModelBytes = 0L
@@ -145,11 +153,16 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
         // Collect data for all files.
         val allFiles: MutableList<UrlAndFileName> = mutableListOf()
         if (!isExtraDataOnly && fileUrl != null && fileName != null) {
-          allFiles.add(UrlAndFileName(url = fileUrl, fileName = fileName))
+          allFiles.add(UrlAndFileName(url = fileUrl, fileName = fileName, isExtraData = false))
         }
         for (index in extraDataFileUrls.indices) {
           allFiles.add(
-            UrlAndFileName(url = extraDataFileUrls[index], fileName = extraDataFileNames[index])
+            UrlAndFileName(
+              url = extraDataFileUrls[index],
+              fileName = extraDataFileNames[index],
+              isExtraData = true,
+              outputDirRelative = extraDataOutputDirs.getOrNull(index)?.takeIf { it.isNotEmpty() },
+            )
           )
         }
 
@@ -160,9 +173,15 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
           } else {
             File(modelsDir, listOf(modelDir, version).joinToString(separator = File.separator))
           }
+        fun targetDirOf(file: UrlAndFileName): File =
+          if (file.isExtraData && !file.outputDirRelative.isNullOrEmpty()) {
+            File(modelsDir, file.outputDirRelative)
+          } else {
+            outputDir
+          }
         // Returns the partial file that a file is written to until it's fully downloaded.
         fun tmpFileOf(file: UrlAndFileName): File =
-          File(outputDir, "${file.fileName}.$TMP_FILE_EXT")
+          File(targetDirOf(file), "${file.fileName}.$TMP_FILE_EXT")
         // Returns the failed result [failure] with the bytes on disk, if a partial file is left to
         // resume, so that the download shows as paused rather than failed when it stopped for a
         // transient reason.
@@ -170,7 +189,9 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
           withPartialBytes(
             result = failure,
             partialBytes =
-              partialDownloadBytes(allFiles.map { File(outputDir, it.fileName) to tmpFileOf(it) }),
+              partialDownloadBytes(
+                allFiles.map { File(targetDirOf(it), it.fileName) to tmpFileOf(it) }
+              ),
             totalBytes = totalBytes,
           )
 
@@ -242,16 +263,17 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
             }
           }
           for (file in allFiles) {
+            val fileOutputDir = targetDirOf(file)
             // Prepare output file's dir.
-            if (!outputDir.exists()) {
-              outputDir.mkdirs()
+            if (!fileOutputDir.exists()) {
+              fileOutputDir.mkdirs()
             }
 
             // Read the tmp file and see if it is partially downloaded.
             val outputTmpFile = tmpFileOf(file)
             currentTmpFile = outputTmpFile
-            val originalFile = File(outputDir, file.fileName)
-            val isMainModelFile = !isExtraDataOnly && file.fileName == fileName
+            val originalFile = File(fileOutputDir, file.fileName)
+            val isMainModelFile = !isExtraDataOnly && !file.isExtraData && file.fileName == fileName
             val shouldUnzip =
               (file.fileName == fileName && isZip) ||
                 file.fileName.endsWith(".zip", ignoreCase = true)
@@ -265,7 +287,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
                 unzippedDir =
                   if (shouldUnzip) {
                     unzipTargetDir(
-                      outputDir = outputDir,
+                      outputDir = fileOutputDir,
                       fileName = file.fileName,
                       mainFileName = fileName,
                       unzippedDir = unzippedDir,
@@ -429,7 +451,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
               // Fail before unzipping, rather than partway through, if the unzipped files don't
               // fit in the free storage.
               val unzippedBytes = zipUncompressedBytes(originalFile)
-              val availableBytes = availableBytesProvider(outputDir)
+              val availableBytes = availableBytesProvider(fileOutputDir)
               if (unzippedBytes > availableBytes) {
                 Log.w(
                   TAG,
@@ -449,7 +471,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
               setProgress(Data.Builder().putBoolean(KEY_MODEL_START_UNZIPPING, true).build())
               extractDownloadedZip(
                 originalFile = originalFile,
-                outputDir = outputDir,
+                outputDir = fileOutputDir,
                 fileName = file.fileName,
                 mainFileName = fileName,
                 unzippedDir = unzippedDir,
