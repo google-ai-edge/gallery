@@ -253,7 +253,7 @@ fun ModelItem(
                   unavailability = unavailability,
                   fallbackGuideUrl = model.learnMoreUrl,
                 )
-              model.autoDownloadsOnStartup && isDownloadFailed -> AICoreAccessPanel()
+              model.isAiCore && isDownloadFailed -> AICoreAccessPanel()
             }
             extraContent?.invoke()
           }
@@ -450,11 +450,18 @@ fun ModelItem(
           }
         }
       }
-      if (
+      val isAnyVariantReady =
+        downloadStatus?.status == ModelDownloadStatusType.SUCCEEDED ||
+          modelVariants.any {
+            modelManagerUiState.modelDownloadStatus[it.name]?.status ==
+              ModelDownloadStatusType.SUCCEEDED
+          }
+      val showOptionalComponentsPanel =
         isExpanded &&
           (model.downloadInfo.hasOptionalComponents(task?.id) ||
-            modelVariants.any { it.downloadInfo.hasOptionalComponents(task?.id) })
-      ) {
+            modelVariants.any { it.downloadInfo.hasOptionalComponents(task?.id) }) &&
+          (model.downloadsViaRepository || isAnyVariantReady)
+      if (showOptionalComponentsPanel) {
         OptionalComponentsPanel(
           model = model,
           task = task,
@@ -542,8 +549,8 @@ fun ModelItemActionMenu(
   showDeleteButton: Boolean,
   modifier: Modifier = Modifier,
 ) {
-  // Supplementary models without any menu action get no menu button.
-  if (model.isSupplementary && (!showBenchmarkButton || !model.isLlm) && !showDeleteButton) {
+  // Models without any menu action get no menu button.
+  if ((!showBenchmarkButton || !model.isLlm) && !showDeleteButton) {
     return
   }
   var showMenu by remember { mutableStateOf(false) }

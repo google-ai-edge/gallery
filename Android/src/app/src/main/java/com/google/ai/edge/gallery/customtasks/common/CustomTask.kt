@@ -122,8 +122,10 @@ interface CustomTask {
    *
    * @param context The application context.
    * @param model The `Model` object being deleted.
+   * @param preserveSharedExtraData Whether another ready model still shares this model's extra data
+   *   files, so shared extra data on disk should be preserved.
    */
-  fun onDeleteModelFn(context: Context, model: Model) {}
+  fun onDeleteModelFn(context: Context, model: Model, preserveSharedExtraData: Boolean = false) {}
 
   /**
    * Called when optional extra data files associated with this task's model are removed. Allows

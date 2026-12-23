@@ -270,7 +270,7 @@ class SmartAlbumSearchViewModel(
         currentRetrievalService.deleteAllRecords()
         currentRetrievalService.saveToDisk()
         if (_activeSource.value == SmartAlbumSource.SAMPLE_ALBUM) {
-          sampleAlbumStorageManager?.deleteSamplePhotos()
+          sampleAlbumStorageManager?.deleteSamplePhotos(closeAndDeleteDatabase = false)
         } else {
           val allIds = photoLibraryService.fetchAllAssetIdentifiers()
           photoLibraryService.removeAssets(allIds.toSet())

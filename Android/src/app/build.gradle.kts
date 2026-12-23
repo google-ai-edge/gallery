@@ -140,6 +140,7 @@ dependencies {
   implementation(libs.coil.compose)
   implementation(libs.androidx.xr.projected)
   implementation(libs.mlkit.genai.common)
+  implementation(libs.mlkit.genai.embedding)
   implementation(libs.mlkit.genai.speech.recognition)
   implementation(libs.mlkit.genai.text.to.speech)
   implementation(libs.mlkit.genai.schema)
