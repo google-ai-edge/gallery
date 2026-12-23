@@ -387,8 +387,9 @@ internal constructor(
   companion object {
     /**
      * Collects the top-level directory names under [modelsDir] managed for [models] (plus
-     * [IMPORTS_DIR]), excluding models whose paths are overridden outside managed model storage or
-     * that currently have an active WorkManager download in [activeDownloadModelNames].
+     * [IMPORTS_DIR] and [SHARED_EXTRA_DATA_DIR]), excluding models whose paths are overridden
+     * outside managed model storage or that currently have an active WorkManager download in
+     * [activeDownloadModelNames].
      */
     fun collectManagedModelDirNames(
       models: Iterable<Model>,
@@ -399,11 +400,21 @@ internal constructor(
           .filter { it.name in activeDownloadModelNames && isManagedModelDir(it) }
           .map { it.normalizedName }
           .toSet()
+      val knownModelNames = models.map { it.name }.toSet()
       val nonImportedModelNames =
         models.filter { !it.downloadInfo.imported }.map { it.name }.toSet()
       val hasActiveImportDownload = activeDownloadModelNames.any { it !in nonImportedModelNames }
       if (!hasActiveImportDownload) {
         add(IMPORTS_DIR)
+      }
+      val hasActiveSharedExtraDataDownload =
+        activeDownloadModelNames.any { it !in knownModelNames } ||
+          models.any { model ->
+            model.name in activeDownloadModelNames &&
+              model.downloadInfo.extraDataFiles.any { it.isSharedAcrossModels }
+          }
+      if (!hasActiveSharedExtraDataDownload) {
+        add(SHARED_EXTRA_DATA_DIR)
       }
       for (model in models) {
         if (isManagedModelDir(model) && model.normalizedName !in activeManagedDirNames) {

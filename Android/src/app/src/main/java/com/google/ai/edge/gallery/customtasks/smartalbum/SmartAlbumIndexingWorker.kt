@@ -34,6 +34,7 @@ import androidx.work.workDataOf
 import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.common.ImageUtils
 import com.google.ai.edge.gallery.data.Accelerator
+import com.google.ai.edge.gallery.data.RuntimeType
 import com.google.ai.edge.gallery.services.photolibrary.DefaultPhotoLibraryService
 import com.google.ai.edge.gallery.services.photolibrary.PhotoLibraryService
 import com.google.ai.edge.gallery.services.semanticretrieval.GemmaEmbeddingModelStore
@@ -107,6 +108,11 @@ constructor(
         return@withContext Result.failure()
       }
 
+      val runtimeType =
+        inputData.getString(KEY_RUNTIME_TYPE)?.let { raw ->
+          runCatching { RuntimeType.valueOf(raw) }.getOrNull()
+        } ?: RuntimeType.LITERT_LM
+
       val dbFileName =
         if (source == SmartAlbumSource.SAMPLE_ALBUM) {
           DefaultSemanticRetrievalServiceProvider.SAMPLE_DATABASE_NAME
@@ -118,6 +124,7 @@ constructor(
           modelPath = modelPath,
           databaseName = dbFileName,
           context = applicationContext,
+          migrateLegacyDb = runtimeType.downloadsViaRepository,
         )
 
       val accelerator =
@@ -143,7 +150,18 @@ constructor(
           visionTokenBudget = visionTokenBudget,
           visionAccelerator = visionAccelerator,
           audioAccelerator = audioAccelerator,
+          runtimeType = runtimeType,
         )
+      if (runtimeType == RuntimeType.MLKIT_EMBEDDING) {
+        try {
+          embedder.initialize()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.e(TAG, "Failed to initialize ML Kit embedding model for indexing", e)
+          return@withContext Result.failure()
+        }
+      }
       if (!embedder.isAvailable()) {
         Log.e(TAG, "Embedding model not available at path: $modelPath")
         return@withContext Result.failure()
@@ -574,6 +592,7 @@ constructor(
     const val KEY_VISION_TOKEN_BUDGET = "key_smart_album_vision_token_budget"
     const val KEY_VISION_ACCELERATOR = "key_smart_album_vision_accelerator"
     const val KEY_AUDIO_ACCELERATOR = "key_smart_album_audio_accelerator"
+    const val KEY_RUNTIME_TYPE = "key_smart_album_runtime_type"
     const val PROGRESS_KEY_PROCESSED = "progress_processed"
     const val PROGRESS_KEY_TOTAL = "progress_total"
     const val PROGRESS_KEY_RECENT_IDS = "progress_recent_ids"
@@ -592,6 +611,7 @@ constructor(
       visionTokenBudget: Int = SmartAlbumViewModel.DEFAULT_VISION_TOKEN_BUDGET,
       visionAccelerator: Accelerator? = null,
       audioAccelerator: Accelerator? = null,
+      runtimeType: RuntimeType = RuntimeType.LITERT_LM,
     ) {
       val dataPairs = buildList {
         add(KEY_MODEL_PATH to modelPath)
@@ -599,6 +619,7 @@ constructor(
         add(KEY_ACCELERATOR to accelerator.label)
         add(KEY_MAX_INPUT_SEQUENCE_LENGTH to maxInputSequenceLength)
         add(KEY_VISION_TOKEN_BUDGET to visionTokenBudget)
+        add(KEY_RUNTIME_TYPE to runtimeType.name)
         if (visionAccelerator != null) {
           add(KEY_VISION_ACCELERATOR to visionAccelerator.label)
         }

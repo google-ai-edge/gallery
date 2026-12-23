@@ -220,11 +220,10 @@ fun ModelNameAndStatus(
     }
     val showStatusForNonDownloadable =
       downloadStatus?.status == ModelDownloadStatusType.UNAVAILABLE ||
-        downloadStatus?.status == ModelDownloadStatusType.FAILED ||
-        downloadStatus?.status == ModelDownloadStatusType.IN_PROGRESS
+        downloadStatus?.status == ModelDownloadStatusType.IN_PROGRESS ||
+        (!model.isAiCore && downloadStatus?.status == ModelDownloadStatusType.FAILED)
     if (
       statusContent == null &&
-        !model.autoDownloadsOnStartup &&
         showModelSizeAndDownloadProgressLabel &&
         (model.supportsTopLevelDownload || showStatusForNonDownloadable)
     ) {

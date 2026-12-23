@@ -103,6 +103,14 @@ enum class RuntimeType(
     supportsDelete = false,
     installsLanguagePacks = false,
   ),
+  @SerializedName("mlkit_embedding")
+  MLKIT_EMBEDDING(
+    downloadsViaRepository = false,
+    autoDownloadsOnStartup = true,
+    supportsTopLevelDownload = false,
+    supportsDelete = false,
+    installsLanguagePacks = false,
+  ),
 }
 
 enum class AICoreModelReleaseStage {

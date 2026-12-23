@@ -32,8 +32,22 @@ import java.io.File
 
 private const val TAG = "AGOnDeviceEmbedder"
 
+/** Task role passed to embedding backends that distinguish search queries from indexed items. */
+enum class EmbeddingTaskType {
+  RETRIEVAL_QUERY,
+  RETRIEVAL_DOCUMENT,
+}
+
 /** Interface for on-device embedding inference models (e.g. MobileCLIP, EmbeddingGemma, LiteRT). */
 interface OnDeviceEmbedder : AutoCloseable {
+  /** Stable identifier for the active model revision, used to trigger automatic re-indexing. */
+  val modelSignature: String?
+    get() = null
+
+  /** Output vector dimension reported by the active model, or `null` if unknown. */
+  val embeddingDimension: Int?
+    get() = null
+
   /** Checks if the embedding model resources are available on the device. */
   fun isAvailable(): Boolean
 
@@ -43,11 +57,25 @@ interface OnDeviceEmbedder : AutoCloseable {
   /** Generates a vector embedding for the given image data. */
   fun generateImageEmbedding(imageData: ByteArray): FloatArray?
 
+  /** Generates a vector embedding for [imageData] using the specified [taskType]. */
+  fun generateImageEmbedding(imageData: ByteArray, taskType: EmbeddingTaskType): FloatArray? =
+    generateImageEmbedding(imageData)
+
   /** Generates a vector embedding for the given list of image data. */
   fun generateImagesEmbedding(imageDataList: List<ByteArray>): FloatArray?
 
+  /** Generates a vector embedding for [imageDataList] using the specified [taskType]. */
+  fun generateImagesEmbedding(
+    imageDataList: List<ByteArray>,
+    taskType: EmbeddingTaskType,
+  ): FloatArray? = generateImagesEmbedding(imageDataList)
+
   /** Generates a vector embedding for the given text. */
   fun generateTextEmbedding(text: String): FloatArray?
+
+  /** Generates a vector embedding for [text] using the specified [taskType]. */
+  fun generateTextEmbedding(text: String, taskType: EmbeddingTaskType): FloatArray? =
+    generateTextEmbedding(text)
 
   /**
    * Whether the underlying model declares support for audio input.
